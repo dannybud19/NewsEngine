@@ -106,6 +106,7 @@ class Backfiller:
         self.cap = timedelta(hours=cap_h)
         self._pending: dict[str, dict[int, tuple[AlertCandidate, datetime]]] = {}
         self._marks: list[str] = []
+        self._fixed_window = False
         self._report: BackfillReport | None = None
 
     # ------------------------------------------------------------ fetch
@@ -130,6 +131,10 @@ class Backfiller:
         return out
 
     async def _since_for(self, name: str, start: datetime) -> datetime:
+        if self._fixed_window:
+            # a frozen gap is fetched for its own window: live polling may have moved the
+            # watermarks past it, and the retry never depends on them
+            return start
         st = await self.store.get_ingest_state(state_key(name))
         if st is None or st.watermark is None:
             return start
@@ -233,6 +238,7 @@ class Backfiller:
         self._report = rep
         self._pending = {}
         self._marks = []
+        self._fixed_window = detached
         netgate = self.engine.netgate
         if netgate.offline:
             raise BackfillOffline(rep)
@@ -302,7 +308,10 @@ class Backfiller:
 
     async def _finish(self, rep: BackfillReport, until: datetime) -> BackfillReport:
         self._report = None
-        for name in self._marks:  # watermarks move only once the gap is replayed
+        detached, self._fixed_window = self._fixed_window, False
+        # watermarks move only once the gap is replayed; a late (frozen) gap never moves
+        # them, live polling already did
+        for name in [] if detached else self._marks:
             await self.mark(name, until)
         log.info("backfill.done", **rep.as_dict())
         return rep

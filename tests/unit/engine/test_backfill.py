@@ -261,3 +261,49 @@ async def test_catch_up_that_never_succeeds_stops_blocking_live_polling() -> Non
     assert digests and any(i["ticker"] == "NVDA" for i in digests[-1].payload["items"])
     assert len(await bus_events(eng, "alert")) == 1  # nothing from the gap went live
     await eng.stop()
+
+
+async def test_frozen_gap_retry_fetches_its_own_window_for_news() -> None:
+    """3 gap articles, the catch-up fails 4 times (live polling resumes after 3 and moves the
+    watermarks on), then works: all 3 articles reach the digest exactly once, none live."""
+    clock = FakeClock(START)
+    market = FakeMarket(clock)
+    market.set_move("NVDA", et(2026, 12, 16, 9, 0), 0.2)
+    titles = [
+        ("Reuters", "Nvidia preliminary quarterly revenue beats estimates"),
+        ("Bloomberg", "Nvidia says quarterly revenue came in above estimates"),
+        ("CNBC", "Nvidia preliminary earnings beat analyst estimates"),
+    ]
+    for i, (src, title) in enumerate(titles):
+        url = f"https://{src.lower()}.com/gap-{i}"
+        market.add_news(FakeNews("NVDA", et(2026, 12, 16, 10, 30), title, url, src))
+    eng = make_engine(clock, market)
+    real = eng.backfiller.run
+    calls: list[bool] = []
+
+    async def run(since: object, until: object, **kw: object) -> object:
+        calls.append(bool(kw.get("detached")))
+        if len(calls) <= 4:
+            raise RuntimeError("replay bug")
+        return await real(since, until, **kw)  # type: ignore[arg-type]
+
+    eng.backfiller.run = run  # type: ignore[method-assign]
+    await eng.start()
+    await clock.run_until(et(2026, 12, 16, 9, 40))
+    clock.advance(3 * 3600, sleep_gap=True)
+    wake = clock.now()
+    await clock.run_until(wake + timedelta(minutes=15))
+    assert calls[:3] == [False, False, False] and calls[3:] == [True, True]  # 4 fail, 1 ok
+    assert eng._catchup is None
+    assert eng.book.state("NVDA").observed_at > wake  # live polling ran meanwhile
+    gap_ids = {a.id for a in await eng.store.recent_articles("NVDA", et(2026, 12, 16, 10, 0))}
+    assert len(gap_ids) == 3
+    stories = [s for s in eng.clusterer.stories("NVDA") if set(s.article_ids) & gap_ids]
+    assert len(stories) == 1 and set(stories[0].article_ids) == gap_ids  # ingested once
+    digests = await bus_events(eng, "digest")
+    items = [i for d in digests for i in d.payload["items"] if i["story_id"] == stories[0].id]
+    assert len(items) == 1
+    assert await bus_events(eng, "alert", "alert_deferred") == []
+    rows = [a for a in await eng.store.alerts(limit=100) if a.story_id == stories[0].id]
+    assert rows and all(r.is_backfill for r in rows)
+    await eng.stop()
