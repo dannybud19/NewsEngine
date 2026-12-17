@@ -39,7 +39,7 @@ test-integration:
 check: lint typecheck test
 
 secrets:
-	$(BIN)/detect-secrets scan --baseline .secrets.baseline
+	$(PY) scripts/check_secrets.py
 
 run:
 	$(PY) -m newsengine serve
