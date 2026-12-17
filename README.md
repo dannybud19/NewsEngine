@@ -27,6 +27,11 @@ make feed       # in a second terminal: live terminal feed of GET /stream (recon
 make run        # the real engine (keys from .env)
 ```
 
+Storage: with `MONGODB_URI` set in `.env` the engine keeps everything in MongoDB behind a
+local SQLite outbox (a Mongo outage never blocks an alert); without it, it runs in memory.
+`python -m newsengine db init` prepares the database. Local testing with the
+`mongodb/mongodb-atlas-local` Docker image and Atlas setup: [docs/MONGO.md](docs/MONGO.md).
+
 The API binds 127.0.0.1 only. `GET /stream` is a Server-Sent Events feed (resume with
 `Last-Event-ID`); `make feed` is a client of it, like the future notch UI.
 
