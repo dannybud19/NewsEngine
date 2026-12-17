@@ -141,9 +141,10 @@ _PREFIX = re.compile(
     r"|INSIGHT|ANALYSIS|FACTBOX|EXPLAINER|BUZZ)(?:\s*\d+)?\s*[-:]\s*",
     re.IGNORECASE,
 )
-_DATELINE = re.compile(
-    r"^\s*(?:[A-Z][A-Za-z.,' ]{0,40}\s)?\((?:Reuters|AP|Bloomberg|AFP)\)\s*[-\u2013\u2014]+\s*"
-)
+# "SAN FRANCISCO (Reuters) -", "SANTA CLARA, Calif. (AP) --": an upper-case city, an
+# optional state abbreviation, then the wire in brackets.
+_DATELINE_CITY = r"^\s*(?:[A-Z][A-Z.' ]{1,30}(?:,\s*[A-Z][A-Za-z.]{1,10})?\s)?"
+_DATELINE = re.compile(_DATELINE_CITY + r"\((?:Reuters|AP|Bloomberg|AFP)\)\s*[-\u2013\u2014]+\s*")
 _TICKER_TAG = re.compile(
     r"\(\s*(?:NASDAQ|NYSE|NYSEARCA|NYSEAMERICAN|AMEX|OTC|TSX|LSE)\s*:\s*[A-Z.]{1,6}\s*\)",
     re.IGNORECASE,
@@ -227,7 +228,7 @@ def title_key(outlet_id: str, title_norm: str, d: date) -> str:
 
 # Wire credit at the start of a snippet ("WASHINGTON (AP) -- ...") marks a syndicated copy
 # whose original publisher is the wire, not the local site carrying it.
-_CREDIT = re.compile(r"^\s*(?:[A-Z][A-Za-z.,' ]{0,40}\s)?\((AP|Reuters)\)\s*[-\u2013\u2014]+")
+_CREDIT = re.compile(_DATELINE_CITY + r"\((AP|Reuters)\)\s*[-\u2013\u2014]+")
 _CREDIT_OUTLET = {"ap": "ap", "reuters": "reuters"}
 
 
