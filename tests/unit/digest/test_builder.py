@@ -1,0 +1,252 @@
+"""Digest builder: items from stored Alert rows, order, delivery timing (BUILD_PLAN P6b)
+[D-10, O-01, O-16, O-32, O-38, O-41, O-47]."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+import pytest
+
+from newsengine.digest.builder import DigestBuilder, headline_items
+from newsengine.market.quiet import QuietHours
+from newsengine.models import AlertKind, Corroboration, DigestReason, SourceRef, Story, Tier
+from newsengine.scoring.candidates import AlertCandidate
+from newsengine.scoring.gates import DIGEST_DELIVERED, AlertGates
+from newsengine.store.memory import InMemoryStore
+from newsengine.taxonomy import EventType
+from tests.fakes.prices import et
+from tests.fakes.scenarios import bare_gates, cand, settings, uk
+from tests.fakes.stories import story
+
+E = EventType
+CFG = settings()
+QUIET = QuietHours(CFG.quiet_hours)
+NIGHT = uk(2026, 12, 17, 21, 30)  # outside the work window
+M = timedelta(minutes=1)
+
+
+def news_cand(
+    s: Story,
+    at: datetime,
+    *,
+    tier: Tier,
+    score: float,
+    move: float = 0.5,
+    kind: AlertKind = AlertKind.NEWS_AND_MOVE,
+) -> AlertCandidate:
+    return cand(
+        s.ticker,
+        at=at,
+        move=move,
+        tier=tier,
+        kind=kind,
+        origin="news",
+        level=None,
+        story_id=s.id,
+        priority=1 if tier is Tier.INTERRUPT else 3,
+        corroboration=s.corroboration,
+        event_type=s.event_type.value,
+    ).with_(score=score)
+
+
+def with_source(s: Story) -> Story:
+    s.sources = [SourceRef(url=f"https://www.reuters.com/{s.id}", headline=s.headline)]
+    return s
+
+
+class Setup:
+    def __init__(self) -> None:
+        self.store = InMemoryStore()
+        self.gates: AlertGates = bare_gates(CFG)
+        self.builder = DigestBuilder(self.store, QUIET, CFG, gates=self.gates)
+
+    async def add(self, c: AlertCandidate, at: datetime) -> None:
+        res = await self.gates.submit(c, at, self.store)
+        assert res.action in ("new", "update"), res.trace
+
+    async def stories(self, *ss: Story) -> None:
+        for s in ss:
+            await self.store.upsert_story(with_source(s))
+
+
+async def test_digest_built_from_alert_rows() -> None:
+    st = Setup()
+    earn = story(E.EARNINGS, ticker="MSFT", story_id="earn", primary=True, first_seen=NIGHT)
+    legal = story(E.MAJOR_LEGAL, ticker="GOOGL", story_id="doj", first_seen=NIGHT)
+    ambient = story(E.PRODUCT, story_id="amb", first_seen=NIGHT)  # no Alert row
+    await st.stories(earn, legal, ambient)
+    await st.add(news_cand(earn, NIGHT, tier=Tier.INTERRUPT, score=74, move=2.0), NIGHT)
+    await st.add(news_cand(legal, NIGHT + M, tier=Tier.DIGEST, score=56), NIGHT + M)
+    stored = await st.store.alerts(tiers=[Tier.DIGEST_PRIORITY, Tier.DIGEST])
+    assert {a.tier for a in stored} == {Tier.DIGEST_PRIORITY, Tier.DIGEST}
+
+    work = uk(2026, 12, 18, 9, 0)
+    d = await st.builder.build("work_start", NIGHT - timedelta(hours=1), work, work)
+    assert [i.story_id for i in d.items] == ["earn", "doj"]
+    assert "amb" not in {i.story_id for i in d.items}
+    assert d.reason is DigestReason.WORK_START
+    assert set(d.alert_ids) == {a.id for a in stored}
+    assert d.tickers == ["GOOGL", "MSFT"]
+    assert await st.store.latest_digest() == d
+    # rows are stamped and never delivered twice
+    again = await st.store.alerts(tiers=[Tier.DIGEST_PRIORITY, Tier.DIGEST])
+    assert all(DIGEST_DELIVERED in a.delivered for a in again)
+    d2 = await st.builder.build("wake", NIGHT - timedelta(hours=1), work + M, work + M)
+    assert d2.items == []
+    # stories were marked digested in the gates [O-41]
+    assert st.gates.stories["earn"].digested_at == work
+
+
+async def test_digest_order() -> None:
+    st = Setup()
+    t = NIGHT
+    earn = story(E.EARNINGS, ticker="MSFT", story_id="earn", primary=True, first_seen=t)
+    crit = story(E.GOV_ACTION, story_id="ban", primary=True, first_seen=t)
+    d_hi = story(E.MAJOR_LEGAL, ticker="GOOGL", story_id="hi", first_seen=t)
+    d_lo = story(E.ANALYST, ticker="AMZN", story_id="lo", first_seen=t)
+    d_earn = story(E.EARNINGS, ticker="AAPL", story_id="aearn", confidence=0.36, first_seen=t)
+    await st.stories(earn, crit, d_hi, d_lo, d_earn)
+    # deferred interrupts become DIGEST_PRIORITY rows; the critical one has the higher score
+    await st.add(news_cand(crit, t, tier=Tier.INTERRUPT, score=80), t)
+    await st.add(news_cand(earn, t + M, tier=Tier.INTERRUPT, score=74), t + M)
+    await st.add(news_cand(d_lo, t + 2 * M, tier=Tier.DIGEST, score=31), t + 2 * M)
+    await st.add(news_cand(d_earn, t + 3 * M, tier=Tier.DIGEST, score=20), t + 3 * M)
+    await st.add(news_cand(d_hi, t + 4 * M, tier=Tier.DIGEST, score=58), t + 4 * M)
+    # a price-only 2.6% DIGEST row (no score) goes after the scored DIGEST rows
+    price = cand("NVDA", at=t + 5 * M, move=2.6, tier=Tier.DIGEST, level=0, priority=3)
+    await st.add(price, t + 5 * M)
+    work = uk(2026, 12, 18, 9, 0)
+    d = await st.builder.build("work_start", t - M, work, work)
+    order = [i.story_id or i.ticker for i in d.items]
+    assert order == ["earn", "ban", "hi", "lo", "aearn", "NVDA"]
+    assert [i.tier for i in d.items[:2]] == [Tier.DIGEST_PRIORITY, Tier.DIGEST_PRIORITY]
+    assert [i.story_id for i in headline_items(d, n=3)] == ["earn", "ban", "hi"]
+    assert d.items[-1].headline.startswith("NVDA +2.6%")
+
+
+async def test_one_item_per_story_and_pushed_stories_left_out() -> None:
+    st = Setup()
+    s = story(E.MAJOR_LEGAL, story_id="s", first_seen=NIGHT)
+    pushed = story(E.GUIDANCE, ticker="AAPL", story_id="p", primary=True)
+    await st.stories(s, pushed)
+    await st.add(news_cand(s, NIGHT, tier=Tier.DIGEST, score=56), NIGHT)
+    await st.add(news_cand(s, NIGHT + M, tier=Tier.INTERRUPT, score=60, move=2.0), NIGHT + M)
+    day = et(2026, 12, 17, 10, 0)  # inside the window: a real push
+    await st.add(news_cand(pushed, day, tier=Tier.DIGEST, score=50), day)
+    await st.add(news_cand(pushed, day + M, tier=Tier.INTERRUPT, score=70), day + M)
+    work = uk(2026, 12, 18, 9, 0)
+    d = await st.builder.build("work_start", day - M, work, work)
+    assert [(i.story_id, i.tier) for i in d.items] == [("s", Tier.DIGEST_PRIORITY)]
+
+
+async def test_due_at_work_start() -> None:
+    b = DigestBuilder(InMemoryStore(), QUIET, CFG)
+    last = uk(2026, 12, 17, 9, 0)
+    first_tick = uk(2026, 12, 18, 9, 0, 5)
+    assert b.due(first_tick, last, deferred_count=3) == "work_start"
+    assert b.due(first_tick, last, deferred_count=0) is None
+    assert b.due(uk(2026, 12, 18, 9, 1), first_tick, deferred_count=3) is None  # delivered
+    assert b.due(uk(2026, 12, 18, 7, 0), last, deferred_count=3) is None  # still quiet
+    assert b.due(uk(2026, 12, 19, 9, 0, 5), last, deferred_count=3) is None  # Saturday
+    assert b.due(uk(2026, 12, 21, 9, 0, 5), last, deferred_count=3) == "work_start"  # Monday
+
+
+async def test_due_on_wake_and_restart() -> None:
+    b = DigestBuilder(InMemoryStore(), QUIET, CFG)
+    last = uk(2026, 12, 18, 9, 0)
+    t = uk(2026, 12, 18, 23, 0)  # quiet hours: wake still delivers [D-10]
+    assert b.due(t, last, 2, woke=True) == "wake"
+    assert b.due(t, last, 2, restarted=True) == "restart"
+    assert b.due(t, last, 0, woke=True) is None
+    assert b.due(t, last, 0, restarted=True) is None
+
+
+async def test_pending_count_counts_deferred_and_backfill() -> None:
+    st = Setup()
+    s = story(E.MAJOR_LEGAL, story_id="s", first_seen=NIGHT)
+    b = story(E.MAJOR_LEGAL, ticker="AAPL", story_id="b", first_seen=NIGHT)
+    day = story(E.MAJOR_LEGAL, ticker="MSFT", story_id="d")
+    await st.stories(s, b, day)
+    await st.add(news_cand(s, NIGHT, tier=Tier.INTERRUPT, score=60, move=2.0), NIGHT)
+    await st.add(news_cand(b, NIGHT, tier=Tier.DIGEST, score=40).with_(is_backfill=True), NIGHT)
+    noon = et(2026, 12, 17, 7, 0)
+    await st.add(news_cand(day, noon, tier=Tier.DIGEST, score=40), noon)  # neither
+    n = await st.builder.pending_count(None, uk(2026, 12, 18, 9, 0))
+    assert n == 2
+
+
+async def test_digest_links_present() -> None:
+    st = Setup()
+    stories = [
+        story(
+            E.MAJOR_LEGAL,
+            ticker=tk,
+            story_id=f"s{i}",
+            outlets=("reuters", "bloomberg"),
+            first_seen=NIGHT,
+        )
+        for i, tk in enumerate(("NVDA", "AAPL", "MSFT"))
+    ]
+    await st.stories(*stories)
+    for i, s in enumerate(stories):
+        await st.add(news_cand(s, NIGHT + i * M, tier=Tier.DIGEST, score=50), NIGHT + i * M)
+    rumour = story(E.TAKEOVER_TARGET, ticker="AMZN", story_id="r", outlets=("unknown.example",))
+    assert rumour.corroboration is Corroboration.SINGLE_SOURCE
+    await st.stories(rumour)
+    await st.add(news_cand(rumour, NIGHT + 5 * M, tier=Tier.DIGEST, score=45), NIGHT + 5 * M)
+    work = uk(2026, 12, 18, 9, 0)
+    d = await st.builder.build("work_start", NIGHT - M, work, work)
+    assert len(d.items) == 4
+    for it in d.items:
+        assert it.url and it.url.startswith("https://")
+        assert it.headline and it.one_line
+    flagged = {i.story_id: i.unconfirmed for i in d.items}
+    assert flagged["r"] is True and flagged["s0"] is False
+    lines = DigestBuilder.as_lines(d)
+    assert any("(unconfirmed)" in line for line in lines)
+
+
+async def test_price_only_items_have_headline_and_line() -> None:
+    st = Setup()
+    t = NIGHT
+    await st.add(cand("NVDA", at=t, move=2.7, tier=Tier.DIGEST, level=0, priority=3), t)
+    work = uk(2026, 12, 18, 9, 0)
+    d = await st.builder.build("work_start", t - M, work, work)
+    (it,) = d.items
+    assert it.headline == "NVDA +2.7% (regular)"
+    assert it.one_line == "No clear news yet."
+    assert it.url is None  # no story, no link to give
+
+
+async def test_digested_level_from_rows_feeds_carry_over() -> None:
+    """The step the digest showed is the carry-over baseline [O-41, O-63]."""
+    st = Setup()
+    s = story(E.EARNINGS, ticker="MSFT", story_id="e", primary=True, first_seen=NIGHT)
+    await st.stories(s)
+    await st.add(news_cand(s, NIGHT, tier=Tier.INTERRUPT, score=74, move=7.4), NIGHT)
+    work = uk(2026, 12, 18, 9, 0)
+    await st.builder.build("work_start", NIGHT - M, work, work)
+    assert st.gates.stories["e"].digested_level == 7
+    r = st.gates.apply(news_cand(s, work + M, tier=Tier.INTERRUPT, score=74, move=10.5), work + M)
+    assert r.action == "new" and r.alert is not None and r.alert.tier is Tier.INTERRUPT
+
+
+async def test_rebuild_keeps_digested_state() -> None:
+    st = Setup()
+    s = story(E.EARNINGS, ticker="MSFT", story_id="e", primary=True, first_seen=NIGHT)
+    await st.stories(s)
+    await st.add(news_cand(s, NIGHT, tier=Tier.INTERRUPT, score=74, move=7.4), NIGHT)
+    work = uk(2026, 12, 18, 9, 0)
+    await st.builder.build("work_start", NIGHT - M, work, work)
+    fresh = bare_gates(CFG)
+    fresh.rebuild_from_alerts(await st.store.alerts(), fresh.calendar.session_day(work))
+    assert fresh.stories["e"].digested_level == 7
+    r = fresh.apply(news_cand(s, work + M, tier=Tier.INTERRUPT, score=74, move=7.9), work + M)
+    assert r.action == "update"
+
+
+@pytest.mark.parametrize("reason", ["work_start", "wake", "restart"])
+async def test_reason_values(reason: str) -> None:
+    st = Setup()
+    d = await st.builder.build(reason, None, NIGHT, NIGHT)
+    assert d.reason.value == reason and d.items == []
