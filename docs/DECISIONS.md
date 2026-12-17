@@ -41,3 +41,7 @@ Every decision, who made it, and why. `D-xx` = decided by Danny in the planning 
 | O-04 | Borderline classification | Optional Haiku 5.5 classifier for unclear news, behind a flag OFF by default | Extends beyond D-13, so off unless Danny enables it |
 | O-05 | Live stream | SSE (FastAPI built-in, sse-starlette fallback), monotonic `seq` ids, Last-Event-ID replay, bind 127.0.0.1 only | One-way push, auto-reconnect; research #9 |
 | O-06 | Time and replay | Injected clock everywhere (no wall-clock calls in core), raw provider responses recorded to JSONL per day, replays use same parsers and never call Claude | Deterministic tests and threshold tuning (D-14) |
+| O-07 | Process model | One process, one asyncio loop (FastAPI + supervised pollers; a crashed poller restarts alone). Plain asyncio loops, sleep <=5 s, due times on wall clock | Survives macOS sleep; research #6 |
+| O-08 | Resilience libs | aiolimiter per provider at ~80% of free limit, tenacity retries (timeouts/5xx), own circuit breaker, scored failover chain with hysteresis, persisted daily quota counters | Availability first (D-02, D-05) |
+| O-09 | Sleep/wake | Heartbeat detects gaps; on wake backfill from last-fetched marks, build digest, no live alerts for backfilled items | D-10 |
+| O-10 | Calendar | pandas_market_calendars behind own wrapper; store UTC, sessions in New York time, quiet hours in London time; DST tests | Research #6 and #8 |
