@@ -118,7 +118,7 @@ _POSITIVE: Final[tuple[tuple[EventType, re.Pattern[str]], ...]] = (
         _E.GUIDANCE,
         _rx(
             r"\b(?:cuts?|raises?|lowers?|withdraws?|reaffirms?|boosts?|hikes?|slashes|trims?|"
-            r"ups|maintains?|reiterates?|issues?|pulls?|suspends?)\s+"
+            r"ups|lifts?|maintains?|reiterates?|issues?|pulls?|suspends?)\s+"
             r"(?:its\s+|full[- ]year\s+|annual\s+|quarterly\s+|fiscal(?:\s+\d{4})?\s+|"
             r"\d{4}\s+|(?:first|second|third|fourth)[- ]quarter\s+|q[1-4]\s+)*"
             r"(?:guidance|outlook|forecasts?)\b",

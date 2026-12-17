@@ -9,6 +9,8 @@ Any guard firing blocks a merge at layers 2 and 3, whatever the similarity:
 | money        | both name money amounts and no pair is within 5% ($490M == $0.49B)      |
 | direction    | both are price-move style and the directions are opposite               |
 | counterparty | both name a deal counterparty and they differ (Peloton vs iRobot)       |
+| role         | executive news naming different roles (CEO vs CFO) [review #17]         |
+| direction    | also guidance moving opposite ways (raises vs cuts) [review #17]        |
 | roundup      | either side is a roundup (they never seed or join a story)              |
 
 Percentages alone never conflict: outlets report "up 3%" and "up 4%" for the same move.
@@ -176,6 +178,61 @@ def counterparty(text: str) -> str | None:
     return None
 
 
+# ------------------------------------------------------------------ executive roles
+
+_ROLES: Final[tuple[tuple[str, re.Pattern[str]], ...]] = tuple(
+    (name, re.compile(rx, re.IGNORECASE))
+    for name, rx in (
+        ("ceo", r"\bceo\b|\bchief executive\b"),
+        ("cfo", r"\bcfo\b|\bchief financial\b|\bfinance chief\b"),
+        ("coo", r"\bcoo\b|\bchief operating\b"),
+        ("cto", r"\bcto\b|\bchief technology\b"),
+        ("chair", r"\bchair(?:man|woman|person)?\b"),
+        ("president", r"\bpresident\b"),
+        ("counsel", r"\bgeneral counsel\b|\bchief legal\b"),
+    )
+)
+EXEC_TYPES: Final[frozenset[EventType]] = frozenset(
+    {EventType.EXEC_EXIT, EventType.EXEC_CHANGE_PLANNED}
+)
+
+
+def exec_roles(text: str) -> frozenset[str]:
+    """Executive roles named in ``text`` ("ceo", "cfo", ...) [review #17]."""
+    return frozenset(name for name, rx in _ROLES if rx.search(text))
+
+
+# ------------------------------------------------------------------ guidance direction
+
+_GUIDE_OBJ = (
+    r"(?:its\s+|the\s+)?(?:full[- ]year\s+|annual\s+|quarterly\s+|fiscal(?:\s+\d{4})?\s+|"
+    r"\d{4}\s+|(?:first|second|third|fourth)[- ]quarter\s+|q[1-4]\s+|revenue\s+|sales\s+|"
+    r"profit\s+|earnings\s+)*(?:guidance|outlook|forecasts?)"
+)
+_GUIDE_UP = re.compile(
+    rf"\b(?:raises?|raised|boosts?|boosted|hikes?|hiked|lifts?|lifted|ups|upgrades?)\s+{_GUIDE_OBJ}",
+    re.IGNORECASE,
+)
+_GUIDE_DOWN = re.compile(
+    rf"\b(?:cuts?|lowers?|lowered|slashes|slashed|trims?|trimmed|withdraws?|withdrew|pulls?|"
+    rf"pulled|suspends?|suspended|reduces?|reduced)\s+{_GUIDE_OBJ}|\bprofit warning\b",
+    re.IGNORECASE,
+)
+_GUIDE_FLAT = re.compile(
+    rf"\b(?:reaffirms?|reaffirmed|maintains?|maintained|reiterates?|reiterated|keeps?|kept)\s+"
+    rf"{_GUIDE_OBJ}|\b(?:guidance|outlook|forecast) unchanged\b",
+    re.IGNORECASE,
+)
+
+
+def guidance_direction(text: str) -> str | None:
+    """ "up" (raises guidance), "down" (cuts), "flat" (reaffirms), else None [review #17]."""
+    for name, rx in (("up", _GUIDE_UP), ("down", _GUIDE_DOWN), ("flat", _GUIDE_FLAT)):
+        if rx.search(text):
+            return name
+    return None
+
+
 # ------------------------------------------------------------------ features and conflicts
 
 _ROUNDUP_TEXT = re.compile(
@@ -205,6 +262,8 @@ class Features:
     direction: Direction | None
     counterparty: str | None
     roundup: bool = False
+    roles: frozenset[str] = frozenset()
+    guidance: str | None = None
 
     @classmethod
     def of_text(
@@ -217,6 +276,8 @@ class Features:
             direction=direction(text),
             counterparty=counterparty(text),
             roundup=roundup,
+            roles=exec_roles(text),
+            guidance=guidance_direction(text),
         )
 
     @classmethod
@@ -247,6 +308,15 @@ def hard_conflict(
         return "money"
     if fa.direction and fb.direction and fa.direction is not fb.direction:
         return "direction"
+    if fa.guidance and fb.guidance and fa.guidance != fb.guidance:
+        return "direction"
+    if (
+        fa.roles
+        and fb.roles
+        and not fa.roles & fb.roles
+        and (fa.event_type in EXEC_TYPES or fb.event_type in EXEC_TYPES)
+    ):
+        return "role"
     if fa.counterparty and fb.counterparty and fa.counterparty != fb.counterparty:
         return "counterparty"
     return None

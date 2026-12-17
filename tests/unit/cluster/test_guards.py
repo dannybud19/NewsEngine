@@ -9,6 +9,7 @@ from newsengine.cluster.guards import (
     counterparty,
     direction,
     fiscal_periods,
+    guidance_direction,
     hard_conflict,
     is_roundup,
     money_conflict,
@@ -134,3 +135,23 @@ def test_roundup_guard_and_detection() -> None:
     assert not is_roundup(single)
     assert hard_conflict(r, single) == "roundup"
     assert hard_conflict(single, r) == "roundup"
+
+
+def test_role_guard_for_executive_news() -> None:
+    ceo = _f("Apple CEO Tim Cook to step down", E.EXEC_EXIT)
+    cfo = _f("Apple CFO Luca Maestri resigns", E.EXEC_EXIT)
+    assert hard_conflict(ceo, cfo) == "role" and hard_conflict(cfo, ceo) == "role"
+    same = _f("Tim Cook stepping down as Apple chief executive", E.EXEC_EXIT)
+    assert hard_conflict(ceo, same) is None
+    # roles only matter for executive news
+    assert hard_conflict(_f("Apple CEO unveils iPhone", E.PRODUCT), _f("CFO talk", None)) is None
+
+
+def test_guidance_direction_guard() -> None:
+    assert guidance_direction("Microsoft raises full-year guidance") == "up"
+    assert guidance_direction("Microsoft cuts its fiscal 2027 outlook") == "down"
+    assert guidance_direction("Microsoft reaffirms guidance") == "flat"
+    assert guidance_direction("Nvidia CFO leaves guidance unchanged") == "flat"
+    assert guidance_direction("Nvidia forecasts revenue above estimates") is None
+    raise_, cut = _f("raises guidance", E.GUIDANCE), _f("cuts guidance", E.GUIDANCE)
+    assert hard_conflict(raise_, cut) == "direction" == hard_conflict(cut, raise_)
