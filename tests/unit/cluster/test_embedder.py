@@ -136,3 +136,38 @@ def test_real_minilm_paraphrase_scores_high() -> None:
         ]
     )
     assert float(v[0] @ v[1]) > 0.62
+
+
+def test_fixture_script_keys_match_what_the_clusterer_embeds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """scripts/gen_embedding_fixtures.py with a stub model: every merge-case headline can then be
+    encoded by FixtureEmbedder, so the needs_model tests will find their vectors."""
+    import importlib.util as iu
+
+    from newsengine.news.normalise import normalise_title
+    from tests.conftest import REPO_ROOT
+    from tests.unit.cluster.merge_cases import all_texts
+
+    class StubModel:
+        def __init__(self, name: str, device: str) -> None:
+            pass
+
+        def encode(self, texts: list[str], **kw: Any) -> np.ndarray:
+            return HashingEmbedder().encode(texts)
+
+    stub = types.ModuleType("sentence_transformers")
+    stub.SentenceTransformer = StubModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sentence_transformers", stub)
+    monkeypatch.setattr(MiniLMEmbedder, "available", staticmethod(lambda: True))
+    spec = iu.spec_from_file_location("gen_fx", REPO_ROOT / "scripts" / "gen_embedding_fixtures.py")
+    assert spec is not None and spec.loader is not None
+    mod = iu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    out = tmp_path / "fx.json"
+    assert mod.main(["--out", str(out)]) == 0
+    fx = FixtureEmbedder(out)
+    texts = [embed_text(normalise_title(h)[0], None) for h in all_texts()]
+    assert fx.encode(texts).shape == (len(texts), 384)
+    monkeypatch.setattr(MiniLMEmbedder, "available", staticmethod(lambda: False))
+    assert mod.main(["--out", str(out)]) == 1
