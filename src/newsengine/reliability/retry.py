@@ -3,7 +3,7 @@
 ``tenacity`` keeps its own time unless told otherwise, so:
 
 - backoff sleeps go through the Clock, chunked to at most 5 s each (O-30);
-- the "give up after 20 s" stop reads ``clock.mono()``, not ``time.monotonic()``;
+- the "give up after 20 s" stop reads ``clock.mono()``, not the process monotonic clock;
 - the random jitter comes from a seeded ``random.Random`` so replays are identical (P6).
 
 Only :class:`TransientError` (timeouts, connect errors, 5xx) is retried. 429, auth and bad

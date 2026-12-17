@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -12,8 +13,10 @@ from newsengine.reliability.limiter import ProviderLimiter, QuotaCounter
 
 
 @pytest.fixture
-def db() -> LocalDB:
-    return LocalDB(":memory:")
+def db() -> Iterator[LocalDB]:
+    conn = LocalDB(":memory:")
+    yield conn
+    conn.close()
 
 
 def test_quota_persists_across_instances(db: LocalDB, fake_clock: FakeClock) -> None:
@@ -30,7 +33,9 @@ def test_quota_persists_across_reopen(tmp_path, fake_clock: FakeClock) -> None: 
     first = LocalDB(path)
     QuotaCounter(first, "massive", 50, clock=fake_clock).try_consume(7)
     first.close()
-    assert QuotaCounter(LocalDB(path), "massive", 50, clock=fake_clock).used == 7
+    second = LocalDB(path)
+    assert QuotaCounter(second, "massive", 50, clock=fake_clock).used == 7
+    second.close()
 
 
 def test_reserve_kept_for_backfill(db: LocalDB, fake_clock: FakeClock) -> None:

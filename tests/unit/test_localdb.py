@@ -20,6 +20,7 @@ def test_tables_created() -> None:
     db = LocalDB(":memory:")
     names = {r[0] for r in db.fetch_sync("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"quota", "bus_events", "outbox", "kv"} <= names
+    db.close()
 
 
 async def test_async_execute_and_fetch(tmp_path: Path) -> None:

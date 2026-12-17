@@ -1,7 +1,7 @@
 """Rate limits and daily quotas per provider (ARCH 6) [O-08, O-26, O-38, O-46].
 
 - :class:`ProviderLimiter` paces calls with ``aiolimiter`` at about 80% of a provider's free
-  limit. aiolimiter reads ``loop.time()``, which a fake clock cannot drive, so under anything
+  limit. aiolimiter reads the event loop clock, which a fake clock cannot drive, so under anything
   other than :class:`SystemClock` it is a pass-through (replay answers from disk; no provider
   limit applies). Quota counting still runs in replay.
 - :class:`QuotaCounter` counts calls per provider per UTC day in :class:`LocalDB`, so a restart

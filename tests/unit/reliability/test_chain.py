@@ -154,6 +154,7 @@ async def test_quota_exhausted_skips_provider(fake_clock: FakeClock) -> None:
     with pytest.raises(AllProvidersFailed) as info:
         await chain(fake_clock, a, quotas={"A": qa}).call(fetch, "quote")
     assert isinstance(info.value.errors["A"], QuotaExhausted)
+    db.close()
 
 
 async def test_open_breaker_skipped_and_half_open_probe(fake_clock: FakeClock) -> None:
