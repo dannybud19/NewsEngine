@@ -5,7 +5,7 @@ BIN    := $(VENV)/bin
 PY     := $(BIN)/python
 UV     := $(shell command -v uv 2>/dev/null || echo $(HOME)/.local/bin/uv)
 
-.PHONY: install lint format typecheck test test-integration check secrets run demo feed docker-lint clean
+.PHONY: install lint format typecheck test test-integration check secrets run demo replay-demo compare-demo feed docker-lint clean
 
 install:
 	@if [ -x "$(UV)" ]; then \
@@ -47,6 +47,16 @@ run:
 # Keyless demo: replays the recorded fixture day at 60x on http://127.0.0.1:8787 (P8a)
 demo:
 	$(PY) -m newsengine serve --demo --speed 60
+
+# Replay the recorded fixture day on simulated time and score it against its labels (P9a, D-14)
+replay-demo:
+	$(PY) -m newsengine replay --dir tests/fixtures/recorded/fixture-day \
+		--labels tests/fixtures/labels/fixture-day.yaml
+
+# "Change 4% to 3%, replay, compare" on the fixture day (P9a, D-14; grid sweep cut by O-46)
+compare-demo:
+	$(PY) -m newsengine compare --dir tests/fixtures/recorded/fixture-day \
+		--labels tests/fixtures/labels/fixture-day.yaml --set price.trigger_pct=3
 
 feed:
 	$(PY) -m newsengine feed

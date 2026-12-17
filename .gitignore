@@ -12,3 +12,4 @@ state/
 data/recordings/
 dist/
 build/
+runs/

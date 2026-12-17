@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 EXCLUDE = (
-    r"^(\.venv|\.git|\.mypy_cache|\.ruff_cache|\.pytest_cache|htmlcov|state|data)/"
+    r"^(\.venv|\.git|\.mypy_cache|\.ruff_cache|\.pytest_cache|htmlcov|state|data|runs)/"
     r"|^\.secrets\.baseline$"
 )
 
