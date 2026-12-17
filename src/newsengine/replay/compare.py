@@ -192,10 +192,7 @@ async def compare(
     skipped: list[str] = []
     for name, cfg, path in zip(names, cfgs, paths, strict=True):
         sub = Path(out_dir) / name if out_dir is not None else None
-        multi: MultiRun = await run_days(
-            days, cfg, sub, labels=list(labels or []), config_path=path
-        )
-        assert multi.metrics is not None
+        multi: MultiRun = await run_days(days, cfg, sub, labels=labels, config_path=path)
         skipped = multi.skipped
         rows.append(
             CompareRow(

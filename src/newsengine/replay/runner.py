@@ -323,14 +323,13 @@ async def replay_dir(
         providers=providers,
         settings=cfg,
     )
-    if labels is not None:
-        result.metrics = compute(
-            result.alerts,
-            labels,
-            days=1,
-            claude_calls=result.claude_calls,
-            windows=[result.window],
-        )
+    result.metrics = compute(
+        result.alerts,
+        labels,
+        days=1,
+        claude_calls=result.claude_calls,
+        windows=[result.window],
+    )
     log.info("replay.done", source=str(source), alerts=len(alerts), misses=transport.misses)
     return result
 
@@ -360,7 +359,7 @@ async def run_replay(
 class MultiRun:
     runs: list[RunResult]
     skipped: list[str]
-    metrics: Metrics | None
+    metrics: Metrics
 
 
 async def run_days(
@@ -385,15 +384,13 @@ async def run_days(
         runs.append(res)
     if not runs:
         raise ReplayError("no recorded days found: " + ", ".join(skipped))
-    metrics = None
-    if labels is not None:
-        metrics = compute(
-            [a for r in runs for a in r.alerts],
-            labels,
-            days=len(runs),
-            claude_calls=sum(r.claude_calls for r in runs),
-            windows=[r.window for r in runs],
-        )
+    metrics = compute(
+        [a for r in runs for a in r.alerts],
+        labels,
+        days=len(runs),
+        claude_calls=sum(r.claude_calls for r in runs),
+        windows=[r.window for r in runs],
+    )
     multi = MultiRun(runs, skipped, metrics)
     if out_dir is not None and len(sources) > 1:
         _write_combined(multi, Path(out_dir))
@@ -406,7 +403,7 @@ def _write_combined(multi: MultiRun, out_dir: Path) -> None:
         "days": [r.name for r in multi.runs],
         "skipped": multi.skipped,
         "runs": [_report_json(r) for r in multi.runs],
-        "metrics": multi.metrics.as_dict() if multi.metrics is not None else None,
+        "metrics": multi.metrics.as_dict(),
     }
     (out_dir / "report.json").write_text(
         json.dumps(report, sort_keys=True, indent=2) + "\n", encoding="utf-8"
@@ -414,8 +411,5 @@ def _write_combined(multi: MultiRun, out_dir: Path) -> None:
     lines = [f"# Replay {multi.runs[0].name} .. {multi.runs[-1].name}", ""]
     if multi.skipped:
         lines += [f"Skipped (no recordings): {', '.join(multi.skipped)}", ""]
-    if multi.metrics is not None:
-        lines.append(render_markdown(multi.metrics, title="All days").partition("\n")[2])
-    else:
-        lines += [f"- {r.name}: {len(r.alerts)} stored alerts" for r in multi.runs]
+    lines.append(render_markdown(multi.metrics, title="All days").partition("\n")[2])
     (out_dir / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
