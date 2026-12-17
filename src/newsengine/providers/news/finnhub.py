@@ -3,7 +3,8 @@
 - ``GET https://finnhub.io/api/v1/company-news?symbol=NVDA&from=YYYY-MM-DD&to=YYYY-MM-DD``:
   one call per ticker; ``from``/``to`` are dates, so every poll returns the whole day and
   items are de-duplicated on Finnhub's ``id`` (across tickers in one call, and across polls).
-- ``GET /api/v1/news?category=merger&minId=N``: market feed, incremental via ``minId``.
+- ``GET /api/v1/news?category=general|merger&minId=N``: market feeds, incremental via
+  ``minId``, at most every 5 min (research 02 s5).
 - The key goes in the ``X-Finnhub-Token`` header, never the URL, so recordings stay clean.
 
 Response item: ``{category, datetime (unix s), headline, id, image, related, source, summary,
@@ -14,17 +15,20 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
 
 from newsengine.clock import Clock
+from newsengine.logging import get_logger
 from newsengine.models import NewsItem, ny_date
 from newsengine.providers.base import Capability
 from newsengine.providers.http import fetch
 from newsengine.providers.parsing import parse_ts, trim_snippet
-from newsengine.reliability.errors import BadData
+from newsengine.reliability.errors import BadData, ProviderError
+
+log = get_logger(__name__)
 
 BASE_URL = "https://finnhub.io/api/v1"
 SEEN_IDS_MAX = 5000
@@ -39,7 +43,8 @@ class FinnhubNews:
         api_key: str | None,
         *,
         clock: Clock,
-        market_categories: Sequence[str] = ("merger",),
+        market_categories: Sequence[str] = ("general", "merger"),
+        market_interval_s: float = 300.0,
         base_url: str = BASE_URL,
     ) -> None:
         self._client = client
@@ -47,6 +52,8 @@ class FinnhubNews:
         self._clock = clock
         self._base = base_url.rstrip("/")
         self.market_categories = tuple(market_categories)
+        self.market_interval_s = market_interval_s  # research 02 s5: every 5 min
+        self._market_due: datetime | None = None
         self._seen: OrderedDict[str, None] = OrderedDict()
         self._min_id: dict[str, int] = {}
         self.capabilities: frozenset[Capability] = (
@@ -112,17 +119,21 @@ class FinnhubNews:
     async def get_news(
         self, tickers: Sequence[str], since: datetime, until: datetime | None = None
     ) -> list[NewsItem]:
-        until = until or self._clock.now()
+        """Company news for ``tickers`` plus, every ``market_interval_s``, the market feeds.
+
+        Ids are committed to the seen-set only after the company-news calls all succeeded, so
+        a failed poll is repeated in full next time. A market-feed failure is logged and
+        isolated: the company items are still returned and the feed's ``minId`` is not moved,
+        so the market items come back on the next poll [review #15].
+        """
+        now = self._clock.now()
+        to_day = ny_date(until or now)
         by_id: dict[str, tuple[dict[str, Any], set[str]]] = {}
         order: list[str] = []
         for ticker in tickers:
             rows = await self._get_list(
                 "/company-news",
-                {
-                    "symbol": ticker,
-                    "from": ny_date(since).isoformat(),
-                    "to": ny_date(until).isoformat(),
-                },
+                {"symbol": ticker, "from": ny_date(since).isoformat(), "to": to_day.isoformat()},
             )
             for raw in rows:
                 key = str(raw.get("id") or raw.get("url") or "")
@@ -133,32 +144,60 @@ class FinnhubNews:
                     order.append(key)
                 by_id[key][1].add(ticker.upper())
         out: list[NewsItem] = []
+        keys: list[str] = []
         for key in order:
             raw, tagged = by_id[key]
             item = self._to_item(raw, tuple(sorted(tagged)))
-            if item is None or item.published_at < since or item.published_at > until:
+            if item is None or item.published_at < since:
                 continue
-            if self._remember(key):
+            # no upper bound when ``until`` is None: future-dated items reach to_article, which
+            # keeps them within 5 min and rejects them with a warning beyond that [O-32]
+            if until is not None and item.published_at > until:
+                continue
+            if key not in self._seen:
                 out.append(item)
-        for category in self.market_categories:
-            for item in await self.market_news(category):
-                if item.published_at >= since:
-                    out.append(item)
+                keys.append(key)
+        self._commit(keys)
+        if self.market_categories and (self._market_due is None or now >= self._market_due):
+            ok = True
+            for category in self.market_categories:
+                try:
+                    items = await self.market_news(category)
+                except ProviderError as exc:
+                    ok = False
+                    log.warning(
+                        "finnhub_news.market_failed", category=category, error=type(exc).__name__
+                    )
+                    continue
+                out.extend(i for i in items if i.published_at >= since)
+            if ok:
+                self._market_due = now + timedelta(seconds=self.market_interval_s)
         return out
 
+    def _commit(self, keys: Sequence[str]) -> None:
+        for key in keys:
+            self._remember(key)
+
     async def market_news(self, category: str = "general") -> list[NewsItem]:
-        """Market feed (no ticker tags; the relevance gate decides). Second call sends
-        ``minId`` so only newer items come back."""
+        """Market feed (no ticker tags; the relevance gate decides). Later calls send
+        ``minId``; the cursor and the seen-set move only after the call succeeded."""
         params: dict[str, Any] = {"category": category}
         if category in self._min_id:
             params["minId"] = self._min_id[category]
         rows = await self._get_list("/news", params)
         out: list[NewsItem] = []
+        keys: list[str] = []
+        max_id = self._min_id.get(category, 0)
         for raw in rows:
             rid = raw.get("id")
             if isinstance(rid, int):
-                self._min_id[category] = max(self._min_id.get(category, 0), rid)
+                max_id = max(max_id, rid)
             item = self._to_item(raw, ())
-            if item is not None and self._remember(str(rid or item.url)):
+            key = str(rid or (item.url if item else ""))
+            if item is not None and key not in self._seen and key not in keys:
                 out.append(item)
+                keys.append(key)
+        self._commit(keys)
+        if max_id:
+            self._min_id[category] = max_id
         return out

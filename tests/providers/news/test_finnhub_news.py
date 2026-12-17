@@ -126,3 +126,69 @@ async def test_items_outside_window_dropped(client: httpx.AsyncClient, clock: Fa
     # 20:05 UTC: the 19:20 preview is older and dropped
     items = await fh.get_news(["NVDA"], clock.now() - timedelta(minutes=85))
     assert [i.provider_id for i in items] == ["131000001", "131000002"]
+
+
+@respx.mock
+async def test_market_feed_failure_never_loses_company_items(
+    client: httpx.AsyncClient, clock: FakeClock
+) -> None:
+    fh = FinnhubNews(client, KEY, clock=clock)
+    respx.get(COMPANY).mock(return_value=_json("company_news_nvda_repeat.json"))
+    market = respx.get(MARKET).mock(return_value=httpx.Response(429))
+    since = clock.now() - timedelta(hours=3)
+    first = await fh.get_news(["NVDA"], since)
+    assert [i.provider_id for i in first] == ["131000001"]  # company items survive the 429
+    # the market cursor did not move, so the feed is retried next poll and delivers
+    market.mock(return_value=_json("market_news_merger.json"))
+    second = await fh.get_news(["NVDA"], since)
+    assert {i.provider_id for i in second} == {"7000", "7001"}
+    assert "minId" not in market.calls[-1].request.url.params
+
+
+@respx.mock
+async def test_failed_poll_is_repeated_in_full(client: httpx.AsyncClient, clock: FakeClock) -> None:
+    fh = FinnhubNews(client, KEY, clock=clock, market_categories=())
+
+    def company(req: httpx.Request) -> httpx.Response:
+        if req.url.params["symbol"] == "MSFT":
+            return httpx.Response(503)
+        return _json("company_news_nvda_repeat.json")
+
+    route = respx.get(COMPANY).mock(side_effect=company)
+    since = clock.now() - timedelta(hours=3)
+    with pytest.raises(TransientError):
+        await fh.get_news(["NVDA", "MSFT"], since)
+    route.mock(side_effect=None, return_value=_json("company_news_nvda_repeat.json"))
+    again = await fh.get_news(["NVDA", "MSFT"], since)
+    assert [i.provider_id for i in again] == ["131000001"]  # not lost to the failed poll
+
+
+@respx.mock
+async def test_market_general_and_merger_every_five_minutes(
+    client: httpx.AsyncClient, clock: FakeClock
+) -> None:
+    fh = FinnhubNews(client, KEY, clock=clock)
+    assert fh.market_categories == ("general", "merger")
+    respx.get(COMPANY).mock(return_value=httpx.Response(200, json=[]))
+    market = respx.get(MARKET).mock(return_value=httpx.Response(200, json=[]))
+    since = clock.now() - timedelta(hours=1)
+    await fh.get_news(["NVDA"], since)
+    assert [c.request.url.params["category"] for c in market.calls] == ["general", "merger"]
+    clock.advance(120)  # company news every 2 min, market not yet due
+    await fh.get_news(["NVDA"], since)
+    assert market.call_count == 2
+    clock.advance(200)
+    await fh.get_news(["NVDA"], since)
+    assert market.call_count == 4
+
+
+@respx.mock
+async def test_future_items_passed_on_when_open_ended(
+    client: httpx.AsyncClient, clock: FakeClock
+) -> None:
+    rows = json.loads(fixture_bytes("finnhub_news", "company_news_nvda_repeat.json"))
+    rows[0]["datetime"] = int((clock.now() + timedelta(hours=5)).timestamp())
+    respx.get(COMPANY).mock(return_value=httpx.Response(200, json=rows))
+    fh = FinnhubNews(client, KEY, clock=clock, market_categories=())
+    items = await fh.get_news(["NVDA"], clock.now() - timedelta(hours=1))
+    assert len(items) == 1  # left for to_article to log and reject [O-32]
