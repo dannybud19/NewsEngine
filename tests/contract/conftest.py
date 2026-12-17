@@ -39,15 +39,15 @@ async def _memory() -> Store:
 
 
 async def _mongo_fake() -> Store:
-    return MongoStore("mongodb://fake", "contract", client_factory=FakeMongo())
+    return MongoStore("mongodb://fake", "newsengine", client_factory=FakeMongo())
 
 
 async def _mongo_fake_vs() -> Store:
-    return MongoStore("mongodb://fake", "contract", client_factory=FakeMongo(vector_index=True))
+    return MongoStore("mongodb://fake", "newsengine", client_factory=FakeMongo(vector_index=True))
 
 
 async def _durable() -> Store:
-    remote = MongoStore("mongodb://fake", "contract", client_factory=FakeMongo())
+    remote = MongoStore("mongodb://fake", "newsengine", client_factory=FakeMongo())
     return DurableStore(remote, InMemoryStore(), LocalDB(":memory:"), FakeClock(CONTRACT_NOW))
 
 
@@ -75,6 +75,8 @@ def _param(name: str) -> object:
 @pytest.fixture(params=[_param(n) for n in sorted(BACKENDS)])
 async def store(request: pytest.FixtureRequest) -> AsyncIterator[Store]:
     s = await BACKENDS[request.param]()
+    if isinstance(s, MongoStore) and request.param == "mongo":
+        await s.setup()  # the `db init` step (fakes start prepared)
     await s.init()
     try:
         yield s

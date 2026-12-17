@@ -434,8 +434,8 @@ async def db_init(
         if not await store.ping():
             print("db init: cannot reach MongoDB (check the URI and network)", file=sys.stderr)
             return 1
-        await store.init()
-        for action in store.init_actions:
+        await store.setup()
+        for action in store.setup_actions:
             print(action)
         if vector_index:
             print(f"vector index {await store.create_vector_index()} requested")

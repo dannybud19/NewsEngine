@@ -41,6 +41,8 @@ from pymongo import ASCENDING, DESCENDING, AsyncMongoClient, ReplaceOne
 from pymongo.errors import CollectionInvalid, DuplicateKeyError, OperationFailure
 from pymongo.operations import SearchIndexModel
 
+from newsengine.clock import Clock
+from newsengine.logging import get_logger
 from newsengine.models import (
     Alert,
     Article,
@@ -58,6 +60,7 @@ from newsengine.store.base import AGE_FIELD, TICK_TTL_DAYS, TIER_FIELD, check_co
 from newsengine.store.vectors import check_query, rank_by_cosine
 
 VECTOR_INDEX: Final[str] = "articles_embedding"
+RECHECK_CALLS: Final[int] = 50  # without a clock: probe a missing index every 50 calls
 DEFAULT_DIMS: Final[int] = 384  # MiniLM and the hashing embedder [O-19]
 TICK_TTL_S: Final[int] = TICK_TTL_DAYS * 86_400  # 1209600
 RUN_TTL_S: Final[int] = 90 * 86_400
@@ -73,6 +76,7 @@ ARTICLE_EXTRA: Final[tuple[str, ...]] = ("title_key",)
 ARTICLE_RENAMES: Final[dict[str, str]] = {"canonical_url": "url", "title": "headline"}
 
 ClientFactory = Callable[..., Any]
+log = get_logger(__name__)
 
 # ---------------------------------------------------------------- validators [O-12, D-12]
 _SOURCE_ITEM: Final[dict[str, Any]] = {
@@ -332,6 +336,8 @@ class MongoStore:
         vector_index: str = VECTOR_INDEX,
         vector_dims: int = DEFAULT_DIMS,
         client_kwargs: Mapping[str, Any] | None = None,
+        clock: Clock | None = None,
+        vector_recheck_s: float = 600.0,
     ) -> None:
         self._uri = uri
         self.db_name = db
@@ -346,7 +352,14 @@ class MongoStore:
         }
         self._client: Any = None
         self._vector_ready: bool | None = None  # None = not probed yet
-        self.init_actions: list[str] = []  # what the last init() did (for `db init`)
+        # a missing or failing vector index is probed again after ``vector_recheck_s`` of
+        # ``clock`` time (or every RECHECK_CALLS similar() calls without a clock)
+        self._clock = clock
+        self.vector_recheck_s = vector_recheck_s
+        self._vector_checked: float | None = None
+        self._vector_calls = 0
+        self.setup_actions: list[str] = []  # what the last setup() did (for `db init`)
+        self.missing: list[str] = []  # what init() found missing (needs `db init`)
 
     # ------------------------------------------------------------ plumbing
     @property
@@ -368,9 +381,32 @@ class MongoStore:
 
     # ------------------------------------------------------------ lifecycle
     async def init(self) -> None:
-        """Collections, validators and indexes, idempotently: existing collections get their
-        validator re-applied with ``collMod`` (never a second create); ``create_index`` with
-        the same name and keys is a no-op on the server."""
+        """Engine start: read-only check that ``db init`` was run. Needs only ``readWrite``
+        (listCollections, listIndexes); creates nothing, so a plain Atlas user works. Missing
+        collections or indexes are logged loudly and listed in ``missing``."""
+        db = self.db
+        existing = set(await db.list_collection_names())
+        missing: list[str] = []
+        for name, specs in INDEXES.items():
+            if name not in existing:
+                missing.append(f"collection {name}")
+                continue
+            info = await db[name].index_information()
+            missing += [f"index {name}.{o['name']}" for _, o in specs if o["name"] not in info]
+        self.missing = missing
+        self._vector_ready = None
+        if missing:
+            log.warning(
+                "mongo.setup_missing",
+                missing=missing[:20],
+                hint="run `python -m newsengine db init` once with an admin user",
+            )
+
+    async def setup(self) -> None:
+        """Admin step (``db init``, run once by Danny with a dbAdmin user): collections,
+        validators and indexes, idempotently. Existing collections get their validator
+        re-applied with ``collMod`` (never a second create); ``create_index`` with the same
+        name and keys is a no-op on the server."""
         db = self.db
         actions: list[str] = []
         existing = set(await db.list_collection_names())
@@ -397,7 +433,8 @@ class MongoStore:
             for keys, opts in specs:
                 await coll.create_index(keys, **opts)
                 actions.append(f"index {name}.{opts['name']}")
-        self.init_actions = actions
+        self.setup_actions = actions
+        self.missing = []
         self._vector_ready = None
 
     async def close(self) -> None:
@@ -511,10 +548,21 @@ class MongoStore:
             {"$set": {"_score": {"$meta": "vectorSearchScore"}}},
         ]
 
+    def _recheck_due(self) -> bool:
+        if self._vector_ready is not False:
+            return False
+        if self._clock is None:
+            return self._vector_calls % RECHECK_CALLS == 0
+        last = self._vector_checked
+        return last is None or self._clock.mono() - last >= self.vector_recheck_s
+
     async def vector_index_ready(self, *, refresh: bool = False) -> bool:
-        """Whether the Atlas vector index exists and is queryable (cached; ``refresh`` and
-        ``init()`` probe again). Plain mongod without Atlas Search answers with an error."""
-        if self._vector_ready is None or refresh:
+        """Whether the Atlas vector index exists and is queryable. Cached; probed again on
+        ``refresh``, after ``init()``, and periodically while it is missing or failed, so an
+        index created (or fixed) after start is picked up. Plain mongod answers an error."""
+        if self._vector_ready is None or refresh or self._recheck_due():
+            if self._clock is not None:
+                self._vector_checked = self._clock.mono()
             try:
                 cursor = await self._coll("articles").list_search_indexes(self.vector_index)
                 found = await self._to_list(cursor)
@@ -529,14 +577,19 @@ class MongoStore:
         if k <= 0:
             return []
         check_query(vector)
+        self._vector_calls += 1
         if await self.vector_index_ready():
             try:
                 cursor = await self._coll("articles").aggregate(
                     self.vector_pipeline(ticker, vector, since, k)
                 )
                 docs = await self._to_list(cursor)
-            except OperationFailure:
-                self._vector_ready = False  # e.g. dims mismatch or index dropped: fall back
+            except OperationFailure as exc:
+                # e.g. dims mismatch or index dropped: fall back now, probe again later
+                self._vector_ready = False
+                if self._clock is not None:
+                    self._vector_checked = self._clock.mono()
+                log.warning("mongo.vector_search_failed", code=exc.code, detail=str(exc)[:200])
             else:
                 # Atlas cosine score is (1 + cos) / 2; report the plain cosine like numpy
                 hits = [(article_from_doc(d), 2.0 * float(d["_score"]) - 1.0) for d in docs]

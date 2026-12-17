@@ -263,6 +263,12 @@ class FakeCollection:
         self.indexes[name] = (list(keys), dict(opts))
         return str(name)
 
+    async def index_information(self) -> dict[str, Any]:
+        self._log("index_information")
+        out: dict[str, Any] = {"_id_": {"key": [("_id", 1)]}} if self.created or self.docs else {}
+        out.update({n: {"key": k, **o} for n, (k, o) in self.indexes.items()})
+        return out
+
     async def list_search_indexes(self, name: str | None = None) -> FakeCursor:
         self._log("list_search_indexes", name=name)
         if not self.server.atlas:
@@ -412,12 +418,17 @@ class FakeServer:
     calls: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
     databases: dict[str, FakeDatabase] = field(default_factory=dict)
     on_call: Callable[[str, str], None] | None = None  # sees every call, even while down
+    # ops answered with an OperationFailure as (code, message), e.g. {"collMod": (13, ...)}
+    deny: dict[str, tuple[int, str]] = field(default_factory=dict)
 
     def check(self, op: str = "", collection: str = "") -> None:
         if self.on_call is not None:
             self.on_call(op, collection)
         if self.down:
             raise ConnectionFailure("fake mongo is down")
+        if op in self.deny:
+            code, msg = self.deny[op]
+            raise OperationFailure(msg, code)
 
     def ops(self, op: str, collection: str | None = None) -> list[dict[str, Any]]:
         return [a for o, c, a in self.calls if o == op and (collection is None or c == collection)]
@@ -438,12 +449,12 @@ class FakeDatabase:
     get_collection = __getitem__
 
     async def list_collection_names(self) -> list[str]:
-        self.server.check()
+        self.server.check("list_collection_names")
         self.server.calls.append(("list_collection_names", "", {}))
         return [n for n, c in self.collections.items() if c.docs or c.indexes or c.created]
 
     async def create_collection(self, name: str, **opts: Any) -> FakeCollection:
-        self.server.check()
+        self.server.check("create_collection", name)
         self.server.calls.append(("create_collection", name, dict(opts)))
         existing = self.collections.get(name)
         if existing is not None and existing.created:
@@ -456,7 +467,7 @@ class FakeDatabase:
         return coll
 
     async def command(self, cmd: Mapping[str, Any]) -> dict[str, Any]:
-        self.server.check()
+        self.server.check(str(next(iter(cmd))))
         self.server.calls.append(("command", str(next(iter(cmd))), dict(cmd)))
         if "collMod" in cmd:
             coll = self[str(cmd["collMod"])]
@@ -509,9 +520,19 @@ class FakeMongo:
     """``client_factory`` for ``MongoStore``: every client it makes shares one server, so a
     "restart" (a new MongoStore) sees the same data."""
 
-    def __init__(self, *, atlas: bool = True, vector_index: bool = False) -> None:
+    def __init__(
+        self, *, atlas: bool = True, vector_index: bool = False, prepared: bool = True
+    ) -> None:
+        """``prepared``: ``db init`` already ran (collections, validators, indexes), as on
+        Danny's cluster; the engine's own ``init()`` only checks."""
         self.server = FakeServer(atlas=atlas, vector_index=vector_index)
         self.clients: list[FakeMongoClient] = []
+        if prepared:
+            from newsengine.store.mongo import MongoStore
+
+            run_sync(MongoStore("mongodb://fake", "newsengine", client_factory=self).setup())
+            self.server.calls.clear()
+            self.clients.clear()
 
     def __call__(self, uri: str, **kwargs: Any) -> FakeMongoClient:
         c = FakeMongoClient(self.server, uri, **kwargs)
@@ -528,6 +549,16 @@ class FakeMongo:
 
     def db(self, name: str = "newsengine") -> FakeDatabase:
         return self.server.databases[name]
+
+
+def run_sync(coro: Any) -> Any:
+    """Drive a coroutine that never really suspends (the fake has no I/O)."""
+    try:
+        coro.send(None)
+    except StopIteration as stop:
+        return stop.value
+    coro.close()
+    raise RuntimeError("coroutine suspended; it needs an event loop")
 
 
 def utc_ms(t: datetime) -> datetime:

@@ -104,7 +104,7 @@ async def test_engine_without_mongo_has_no_outbox_child() -> None:
 async def test_db_init_creates_everything_and_prints_index(
     clean_env: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    fake = FakeMongo()
+    fake = FakeMongo(prepared=False)
     s = settings(mongodb_uri=URI)
     assert await cli.db_init(s, client_factory=fake) == 0
     out = capsys.readouterr().out
