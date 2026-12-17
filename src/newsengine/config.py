@@ -209,13 +209,35 @@ class NetworkSettings(_Section):
     wake_probe_max_s: float = 120.0
 
 
+class EmbedderThresholds(_Section):
+    """Cosine thresholds for one embedder (research 04 s5.3). ``t_high`` merges on its own;
+    ``t_low`` merges only when corroborated."""
+
+    t_high: float = Field(default=0.80, gt=0, le=1)
+    t_low: float = Field(default=0.62, gt=0, le=1)
+
+
 class ClusteringSettings(_Section):
-    embedder: str = "minilm"  # falls back to "hashing" with a warning (O-19)
-    # untuned starting points, calibrated by replay (O-31)
-    thresholds: dict[str, float] = Field(default_factory=lambda: {"minilm": 0.72, "hashing": 0.60})
-    idle_window_h: int = 24
-    max_window_h: int = 72
+    """Three-layer clusterer (ARCH 9.5) [O-17, O-19, O-22, O-31, O-46].
+
+    Every number is an untuned starting point, to be calibrated by replay (O-31, D-14).
+    """
+
+    embedder: str = "minilm"  # minilm | hashing | fixture; minilm falls back to hashing (O-19)
+    fixture_path: str | None = None  # FixtureEmbedder JSON, only for embedder="fixture"
+    thresholds: dict[str, EmbedderThresholds] = Field(
+        default_factory=lambda: {"minilm": EmbedderThresholds(t_high=0.80, t_low=0.62)}
+    )
+    idle_window_h: int = 24  # a story accepts members while last activity is this recent
+    max_window_h: int = 72  # ... and while it is younger than this (lifespan)
+    late_copy_lookback_h: int = 72  # layer 2 also checks recently closed stories
+    follows_lookback_h: int = 168  # how far back a new story looks for the story it follows
     syndicated_jaccard: float = 0.80  # O-17
+    shingle_n: int = 3  # word n-grams on title + snippet; titles alone use 2-grams
+    centroid_margin: float = 0.10  # anti-chaining: centroid cos >= t_low - margin
+    money_tolerance: float = 0.05
+    similar_k: int = 10  # Store.similar candidates per article [O-22]
+    embed_snippet_chars: int = 300
 
 
 class SummariserSettings(_Section):

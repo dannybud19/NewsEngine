@@ -104,11 +104,16 @@ enrichers = ["google_news"]
 offline_probe_interval_s = 10.0
 wake_probe_max_s = 120.0
 
-[clustering]           # O-17, O-19, O-31
-embedder = "minilm"
+[clustering]           # O-17, O-19, O-22, O-31 (untuned starting points, calibrate by replay)
+embedder = "minilm"    # falls back to "hashing" (lexical mode) with one warning without the ml extra
 idle_window_h = 24
 max_window_h = 72
 syndicated_jaccard = 0.80
+centroid_margin = 0.10
+
+[clustering.thresholds.minilm]
+t_high = 0.80
+t_low = 0.62
 
 [summariser]           # D-13, O-02, O-03, O-28
 enabled = true         # false, or no ANTHROPIC_API_KEY, uses the headline fallback

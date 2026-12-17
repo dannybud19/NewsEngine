@@ -1,0 +1,450 @@
+"""Clusterer windows, anti-chaining, roundups, stats, store.similar, determinism, corrections
+(BUILD_PLAN P5) [O-17, O-22, O-23, research 04 s6, s7, s10]."""
+
+from __future__ import annotations
+
+import math
+import random
+from collections.abc import Sequence
+from datetime import datetime, timedelta
+
+import numpy as np
+from structlog.testing import capture_logs
+
+from newsengine.clock import FakeClock
+from newsengine.cluster import Clusterer, FixtureEmbedder, HashingEmbedder, StoryUpdate
+from newsengine.cluster.clusterer import LATE_COPY_FIELD, NEEDS_REVIEW_FLAG
+from newsengine.cluster.embedder import Embedder
+from newsengine.config import ClusteringSettings, EmbedderThresholds
+from newsengine.models import Article, Corroboration, StoryStatus
+from newsengine.news.outlets import count_outlets
+from newsengine.store.memory import InMemoryStore
+from newsengine.taxonomy import EventType, SourceKind
+from tests.unit.cluster.helpers import T0, make_article
+
+H = timedelta(hours=1)
+M = timedelta(minutes=1)
+
+EARNINGS = [
+    "Nvidia beats estimates as data center revenue jumps 94%",
+    "NVIDIA Q3 earnings top Wall Street forecasts on AI chip demand",
+    "Nvidia quarterly results beat consensus",
+    "Nvidia EPS beats estimates",
+    "Nvidia reports record quarterly revenue",
+]
+
+
+def make(
+    embedder: Embedder | None = None,
+    cfg: ClusteringSettings | None = None,
+    store: InMemoryStore | None = None,
+) -> tuple[Clusterer, FakeClock]:
+    clock = FakeClock(T0)
+    cl = Clusterer(
+        store or InMemoryStore(), embedder or HashingEmbedder(), cfg or ClusteringSettings(), clock
+    )
+    return cl, clock
+
+
+async def feed(cl: Clusterer, clock: FakeClock, *arts: Article) -> list[StoryUpdate]:
+    latest = max(a.published_at for a in arts)
+    if clock.now() < latest:
+        clock.advance((latest - clock.now()).total_seconds())
+    return await cl.ingest(list(arts))
+
+
+def members(cl: Clusterer, ticker: str = "NVDA") -> list[list[str]]:
+    return [s.article_ids for s in cl.stories(ticker)]
+
+
+async def test_window_25h_new_story() -> None:
+    cl, clock = make()
+    a = make_article(EARNINGS[0], at=T0)
+    b = make_article(EARNINGS[1], at=T0 + 25 * H, outlet="cnbc")
+    await feed(cl, clock, a)
+    (up,) = await feed(cl, clock, b)
+    assert up.is_new
+    assert members(cl) == [[a.id], [b.id]]
+    # it would have matched (same singleton type), so it is linked to the old story
+    assert up.story.follows == cl.stories()[0].id
+    # control: 23 h later it joins
+    cl2, clock2 = make()
+    await feed(cl2, clock2, a)
+    await feed(cl2, clock2, make_article(EARNINGS[1], at=T0 + 23 * H, outlet="cnbc"))
+    assert len(cl2.stories()) == 1
+
+
+async def test_lifespan_80h_new_story_with_follows() -> None:
+    cl, clock = make()
+    arts = [
+        make_article(EARNINGS[i], at=T0 + 20 * i * H, outlet=o)
+        for i, o in enumerate(["reuters", "cnbc", "ap", "wsj", "bloomberg"])
+    ]
+    for art in arts[:4]:
+        await feed(cl, clock, art)
+    assert members(cl) == [[a.id for a in arts[:4]]]  # idle never exceeded 24 h
+    (up,) = await feed(cl, clock, arts[4])  # 80 h after first_seen: past the 72 h lifespan
+    assert up.is_new
+    first = cl.stories()[0]
+    assert up.story.follows == first.id
+    assert up.story.article_ids == [arts[4].id]
+
+
+def _unit(deg: float) -> list[float]:
+    r = math.radians(deg)
+    return [math.cos(r), math.sin(r), 0.0]
+
+
+async def test_anti_chaining() -> None:
+    texts = {
+        "Nvidia alpha one": 0.0,
+        "Nvidia gamma two": 5.0,
+        "Nvidia delta three": -5.0,
+        "Nvidia beta four": 36.0,  # B: ~ A members (cos 0.81 .. 0.86)
+        "Nvidia omega five": 72.0,  # C: ~ B (cos 0.81) but far from the story centroid
+    }
+    emb = FixtureEmbedder.from_texts({t.lower(): _unit(d) for t, d in texts.items()})
+    cfg = ClusteringSettings(thresholds={"fixture": EmbedderThresholds(t_high=0.80, t_low=0.62)})
+    cl, clock = make(emb, cfg)
+    arts = [make_article(t, at=T0 + i * M, outlet="reuters") for i, t in enumerate(texts)]
+    for art in arts[:4]:
+        await feed(cl, clock, art)
+    assert members(cl) == [[a.id for a in arts[:4]]]  # A, A2, A3 and B chained in fine
+    story = cl.stories()[0]
+    c = np.asarray(_unit(72.0))
+    assert float(c @ np.asarray(_unit(36.0))) >= 0.80  # C ~ B above t_high
+    assert float(c @ np.asarray(story.centroid)) < 0.62 - 0.10  # but not ~ the centroid
+    (up,) = await feed(cl, clock, arts[4])
+    assert up.is_new and up.story.article_ids == [arts[4].id]
+
+
+async def test_roundup_bucket_never_seeds() -> None:
+    cl, clock = make()
+    roundup = make_article(
+        "Nvidia, Apple and Amazon lead the Magnificent Seven higher", ("AAPL", "AMZN", "NVDA")
+    )
+    flagged = make_article("Stocks to watch: Nvidia, Microsoft", ("MSFT", "NVDA"), T0 + M)
+    assert await feed(cl, clock, roundup, flagged) == []
+    assert cl.stories() == []
+    assert cl.roundup_bucket(T0.date()) == [roundup.id, flagged.id]
+    stored = await cl.store.find_exact(None, roundup.id, roundup.title_key)
+    assert stored is not None and "roundup" in stored.flags and not stored.story_ids
+    # a later single-company story never absorbs a roundup, and a roundup never joins one
+    single = make_article(EARNINGS[0], at=T0 + 2 * M)
+    (up,) = await feed(cl, clock, single)
+    assert up.is_new and up.story.article_ids == [single.id]
+    again = make_article("Magnificent Seven: Nvidia beats estimates", ("NVDA",), T0 + 3 * M)
+    assert await feed(cl, clock, again) == []
+    assert members(cl) == [[single.id]]
+
+
+async def test_story_stats_use_count_outlets() -> None:
+    cl, clock = make()
+    arts = [
+        make_article(EARNINGS[0], at=T0, outlet="reuters"),
+        make_article(
+            "Nvidia quarterly results beat consensus",
+            at=T0 + M,
+            outlet="businesswire",
+            source_kind=SourceKind.WIRE,
+        ),
+        make_article(EARNINGS[1], at=T0 + 5 * M, outlet="cnbc"),
+        make_article(EARNINGS[3], at=T0 + 10 * M, outlet="marketwatch"),
+        make_article(EARNINGS[4], at=T0 + 45 * M, outlet="fool"),  # after the 30 min window
+    ]
+    for art in arts:
+        await feed(cl, clock, art)
+    (story,) = cl.stories()
+    assert story.article_ids == [a.id for a in arts]
+    stored = [await cl.store.find_exact(None, a.id, a.title_key) for a in arts]
+    count = count_outlets([s for s in stored if s is not None], T0)
+    assert story.weighted_outlets_30m == count.weighted == 2.6
+    assert story.tier1_outlets_30m == count.tier1_in_window == 2
+    assert story.has_primary_source is count.has_primary_source is True
+    assert story.outlets == sorted(count.outlets) == ["cnbc", "fool", "marketwatch", "reuters"]
+    assert story.corroboration is Corroboration.CONFIRMED
+    # headline prefers a primary or tier-1 source, earliest first
+    assert story.headline_article_id == arts[0].id
+    persisted = await cl.store.get_story(story.id)
+    assert persisted is not None and persisted.weighted_outlets_30m == 2.6
+
+
+class SpyStore(InMemoryStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.similar_calls: list[tuple[str, int, datetime, int]] = []
+
+    async def similar(
+        self, ticker: str, vector: Sequence[float], since: datetime, k: int = 10
+    ) -> list[tuple[Article, float]]:
+        self.similar_calls.append((ticker, len(vector), since, k))
+        return await super().similar(ticker, vector, since, k)
+
+
+async def test_uses_store_similar_on_semantic_path() -> None:
+    texts = ["nvidia alpha one", "nvidia beta two"]
+    emb = FixtureEmbedder.from_texts({texts[0]: [1.0, 0.0], texts[1]: [0.9, 0.1]})
+    spy = SpyStore()
+    cl, clock = make(emb, store=spy)
+    a = make_article("Nvidia alpha one", at=T0)
+    b = make_article("Nvidia beta two", at=T0 + 10 * M, outlet="cnbc")
+    await feed(cl, clock, a)
+    await feed(cl, clock, b)
+    now = clock.now()
+    assert ("NVDA", 2, now - 72 * H, 10) in spy.similar_calls
+    assert members(cl) == [[a.id, b.id]]  # cos 0.99 >= t_high
+    stored = await spy.find_exact(None, b.id, b.title_key)
+    assert stored is not None and stored.embedding is not None and stored.embedder == "fixture"
+    # lexical mode never calls similar() [O-22]
+    lex_spy = SpyStore()
+    cl2, clock2 = make(HashingEmbedder(), store=lex_spy)
+    await feed(cl2, clock2, a)
+    await feed(cl2, clock2, b)
+    assert lex_spy.similar_calls == []
+
+
+async def test_semantic_mid_band_needs_corroboration() -> None:
+    texts = {
+        "Apple to pay $490 million in China suit": [1.0, 0.0],
+        "Apple agrees to $490M payout": [0.7, math.sqrt(1 - 0.49)],  # cos 0.70: mid band
+        "Apple sees strong demand for new phone": [0.7, -math.sqrt(1 - 0.49)],
+    }
+    emb = FixtureEmbedder.from_texts({k.lower(): v for k, v in texts.items()}, name="minilm")
+    cl, clock = make(emb)
+    keys = list(texts)
+    a = make_article(keys[0], "AAPL", T0)
+    b = make_article(keys[1], "AAPL", T0 + M, outlet="cnbc")  # money matches: corroborated
+    c = make_article(keys[2], "AAPL", T0 + 2 * M, outlet="ap")  # nothing shared
+    for art in (a, b, c):
+        await feed(cl, clock, art)
+    assert members(cl, "AAPL") == [[a.id, b.id], [c.id]]
+
+
+async def test_deterministic_order() -> None:
+    base = [
+        make_article(EARNINGS[0], at=T0, outlet="reuters"),
+        make_article(EARNINGS[0] + " (Reuters)", at=T0 + M, outlet="yahoo"),
+        make_article(EARNINGS[1], at=T0 + 2 * M, outlet="cnbc"),
+        make_article("Nvidia CFO Colette Kress to retire", at=T0 + 3 * M, outlet="ap"),
+        make_article("Microsoft signs $10 billion Nvidia chip deal", ("MSFT", "NVDA"), T0 + 4 * M),
+        make_article("Amazon in talks to buy Peloton", "AMZN", T0 + 5 * M),
+        make_article("Amazon in talks to buy iRobot", "AMZN", T0 + 6 * M, outlet="cnbc"),
+        make_article("Amazon is in talks to buy Peloton, sources say", "AMZN", T0 + 7 * M),
+        make_article("Nvidia stock rises 3% in premarket trading", at=T0 + 8 * M),
+    ]
+    results = []
+    for seed in (None, 1, 2, 3):
+        batch = list(base)
+        if seed is not None:
+            random.Random(seed).shuffle(batch)
+        cl, clock = make()
+        clock.advance(3600)
+        await cl.ingest(batch)
+        results.append(
+            (
+                [(s.id, s.ticker, s.article_ids, s.headline_article_id) for s in cl.stories()],
+                {
+                    a.id: (await cl.store.find_exact(None, a.id, a.title_key)).story_ids  # type: ignore[union-attr]
+                    for a in base
+                },
+            )
+        )
+    assert all(r == results[0] for r in results[1:])
+    # NVDA: earnings (3 articles), CFO exit, deal, price move; MSFT: deal; AMZN: Peloton (2), iRobot
+    assert len(results[0][0]) == 7
+
+
+async def test_correction_marks_story_corrected() -> None:
+    cl, clock = make()
+    plain = make_article("Nvidia to invest $5 billion in Intel", at=T0)
+    fixed = make_article(
+        "CORRECTED-Nvidia to invest $5 billion in Intel", at=T0 + 30 * M, outlet="cnbc"
+    )
+    (first,) = await feed(cl, clock, plain)
+    assert first.story.corrected is False
+    (up,) = await feed(cl, clock, fixed)
+    assert not up.is_new and up.added_article_ids == (fixed.id,)
+    assert up.story.corrected is True
+    assert "corrected" in up.changed_fields
+    stored = await cl.store.get_story(up.story.id)
+    assert stored is not None and stored.corrected is True
+
+
+async def test_reseen_article_keeps_story_and_flags_review() -> None:
+    cl, clock = make()
+    a = make_article(EARNINGS[0], at=T0)
+    b = make_article(EARNINGS[1], at=T0 + M, outlet="cnbc")
+    await feed(cl, clock, a, b)
+    sid = cl.stories()[0].id
+    # same URL, a new version that is now a different kind of story (type guard fires)
+    edited = b.model_copy(
+        update={
+            "title": "CORRECTED-Nvidia CFO Colette Kress to resign",
+            "title_norm": "nvidia cfo colette kress to resign",
+            "flags": ["correction"],
+            "content_hash": "changed",
+        }
+    )
+    with capture_logs() as logs:
+        (up,) = await feed(cl, clock, edited)
+    assert up.story.id == sid and up.added_article_ids == ()
+    assert up.story.corrected is True
+    stored = await cl.store.find_exact(None, b.id, b.title_key)
+    assert stored is not None and NEEDS_REVIEW_FLAG in stored.flags
+    assert stored.story_ids == {"NVDA": sid}
+    assert any(e["event"] == "cluster.needs_review" for e in logs)
+    # an unchanged re-poll touches nothing
+    assert await feed(cl, clock, a) == []
+
+
+async def test_sweep_closes_and_late_copy_attaches() -> None:
+    cl, clock = make()
+    a = make_article(EARNINGS[0], at=T0)
+    await feed(cl, clock, a)
+    clock.advance(26 * 3600)
+    closed = await cl.sweep(clock.now())
+    assert [s.status for s in closed] == [StoryStatus.CLOSED]
+    assert (await cl.store.get_story(closed[0].id)).status is StoryStatus.CLOSED  # type: ignore[union-attr]
+    # a copy published 2 h after the original but only seen a day later
+    late = make_article(
+        EARNINGS[0] + " (Reuters)", at=T0 + 2 * H, outlet="yahoo", seen_after=24 * H
+    )
+    (up,) = await cl.ingest([late])
+    assert not up.is_new and LATE_COPY_FIELD in up.changed_fields
+    assert up.story.status is StoryStatus.CLOSED and up.story.article_ids == [a.id, late.id]
+    assert up.story.last_seen == T0  # a late copy never extends the story
+    # long after, the story is evicted from memory (it stays in the store)
+    clock.advance(8 * 24 * 3600)
+    await cl.sweep(clock.now())
+    assert cl.stories() == []
+    assert await cl.store.get_story(closed[0].id) is not None
+
+
+async def test_load_active_after_restart() -> None:
+    store = InMemoryStore()
+    cl, clock = make(store=store)
+    a = make_article(EARNINGS[0], at=T0)
+    await feed(cl, clock, a)
+    cl2, clock2 = make(store=store)
+    assert await cl2.load_active(clock2.now()) == 1
+    b = make_article(EARNINGS[1], at=T0 + 10 * M, outlet="cnbc")
+    (up,) = await feed(cl2, clock2, b)
+    assert not up.is_new and up.story.article_ids == [a.id, b.id]
+    assert await cl2.load_active(clock2.now()) == 1  # idempotent
+
+
+async def test_load_active_restores_vectors() -> None:
+    emb = FixtureEmbedder.from_texts(
+        {"nvidia alpha one": [1.0, 0.0], "nvidia beta two": [0.95, 0.05]}
+    )
+    store = InMemoryStore()
+    cl, clock = make(emb, store=store)
+    await feed(cl, clock, make_article("Nvidia alpha one", at=T0))
+    cl2, clock2 = make(emb, store=store)
+    await cl2.load_active(clock2.now())
+    (up,) = await feed(cl2, clock2, make_article("Nvidia beta two", at=T0 + M, outlet="cnbc"))
+    assert not up.is_new
+
+
+class BrokenEmbedder:
+    name = "minilm"
+    dim = 384
+    semantic = True
+
+    def encode(self, texts: Sequence[str]) -> np.ndarray:
+        raise OSError("model weights unreachable")
+
+
+async def test_embedder_failure_degrades_to_lexical() -> None:
+    cl, clock = make(BrokenEmbedder())
+    with capture_logs() as logs:
+        (up,) = await feed(cl, clock, make_article(EARNINGS[0]))
+    assert up.is_new
+    assert cl.embedder.semantic is False
+    assert any(e["event"] == "cluster.embedder_failed" for e in logs)
+
+
+async def test_classifies_and_upgrades_generic_story_type() -> None:
+    cl, clock = make()
+    a = make_article("Amazon reportedly in talks to buy Peloton", "AMZN")
+    (up,) = await feed(cl, clock, a)
+    assert up.story.event_type is EventType.MA_ACQUIRER
+    stored = await cl.store.find_exact(None, a.id, a.title_key)
+    assert stored is not None and "rumour" in stored.flags
+    assert stored.type_confidence is not None and abs(stored.type_confidence - 0.595) < 1e-9
+    # a filing keeps its 8-K type at primary confidence
+    filing = make_article(
+        "8-K Item 2.02 results of operations",
+        "AMZN",
+        T0 + M,
+        outlet="sec",
+        source_kind=SourceKind.FILING,
+        event_type="earnings",
+    )
+    (fu,) = await feed(cl, clock, filing)
+    assert fu.story.event_type is EventType.EARNINGS and fu.story.has_primary_source
+
+
+ALIASES = {"MSFT": ["Microsoft"], "NVDA": ["Nvidia"], "AAPL": ["Apple"]}
+
+
+async def test_deal_type_is_per_ticker() -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    art = make_article("Microsoft to acquire Nvidia for $500 billion", ("MSFT", "NVDA"))
+    await feed(cl, clock, art)
+    assert cl.stories("MSFT")[0].event_type is EventType.MA_ACQUIRER
+    assert cl.stories("NVDA")[0].event_type is EventType.TAKEOVER_TARGET
+    passive = make_article("Activision agrees to be acquired by Microsoft", "MSFT", T0 + M)
+    (up,) = await feed(cl, clock, passive)
+    assert up.story.event_type is EventType.MA_ACQUIRER  # never a critical target for MSFT
+
+
+async def test_window_is_two_sided() -> None:
+    cl, clock = make()
+    a = make_article("Nvidia CFO Colette Kress to resign", at=T0)
+    clock.advance(3600)
+    await cl.ingest([a])
+    old = make_article("Nvidia CFO Colette Kress steps down", at=T0 - 60 * H, outlet="cnbc")
+    (up,) = await cl.ingest([old])
+    assert up.is_new  # published 60 h before the story: not the same story
+    assert cl.stories()[1].first_seen == T0
+    # 10 h earlier is inside the window: it joins and first_seen moves back
+    near = make_article("Nvidia CFO Colette Kress quits", at=T0 - 10 * H, outlet="ap")
+    (up2,) = await cl.ingest([near])
+    assert not up2.is_new and up2.story.first_seen == T0 - 10 * H
+
+
+async def test_exec_exits_merge_only_for_same_role() -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    ceo = make_article("Apple CEO Tim Cook to step down", "AAPL", T0)
+    cfo = make_article("Apple CFO Luca Maestri resigns", "AAPL", T0 + 2 * H, outlet="cnbc")
+    ceo2 = make_article("Tim Cook stepping down as Apple chief executive", "AAPL", T0 + 3 * H)
+    for art in (ceo, cfo, ceo2):
+        await feed(cl, clock, art)
+    assert members(cl, "AAPL") == [[ceo.id, ceo2.id], [cfo.id]]
+
+
+async def test_same_headline_a_day_later_is_not_a_late_copy() -> None:
+    cl, clock = make()
+    day1 = make_article("Nvidia stock rises 3% in premarket trading", at=T0)
+    await feed(cl, clock, day1)
+    for i, hours in enumerate((30, 70)):
+        again = make_article(
+            "Nvidia stock rises 3% in premarket trading", at=T0 + hours * H, outlet=f"o{i}"
+        )
+        (up,) = await feed(cl, clock, again)
+        assert up.is_new
+    assert cl.stories()[0].article_ids == [day1.id]
+    assert cl.stories()[0].last_seen == T0
+
+
+async def test_guidance_raise_and_cut_do_not_merge() -> None:
+    cl, clock = make()
+    up = make_article("Microsoft raises full-year guidance", "MSFT", T0)
+    down = make_article("Microsoft cuts full-year guidance", "MSFT", T0 + H, outlet="cnbc")
+    same = make_article("Microsoft lifts its annual outlook", "MSFT", T0 + 2 * H, outlet="ap")
+    for art in (up, down, same):
+        await feed(cl, clock, art)
+    assert members(cl, "MSFT") == [[up.id, same.id], [down.id]]
