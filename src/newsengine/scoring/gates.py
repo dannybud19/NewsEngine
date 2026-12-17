@@ -1,0 +1,748 @@
+"""Alert gates: the state machine between a candidate and a pushed alert (ARCH 10.3)
+[O-13, O-24, O-32, O-38, O-40, O-41, O-47, O-49, O-50, O-51].
+
+Order (each gate can stop the candidate or lower its tier)::
+
+    ladder state   a ladder level already fired in this arm -> drop (or update when a story
+                   now attaches to a price-only alert); the 2.5% DIGEST row fires once per day
+                   and direction, and never after a ladder step in that direction
+    split guard    >= 40% or a split-like ratio with no story -> hold until a 2nd source
+                   confirms [O-32]
+    provisional    price-only candidates wait while the reference close is provisional [O-50]
+    price hold     a confirmed price_only candidate waits ``price_only_hold_polls`` more poll
+                   [O-40]; then the peer check: 2+ other watched tickers past 0.75 x trigger,
+                   same direction, crossed within 10 min -> one market_wide alert (later
+                   members update it) [O-24, O-50]
+    one per story  a story alerts once per tier; one DIGEST -> INTERRUPT upgrade; a ladder
+                   step above the story's last pushed step may push again; a digested story
+                   needs one more ladder step [O-41]
+    window         outside UK work hours (O-47), and not in ``quiet_hours_breakthrough`` or
+                   above ``quiet_breakthrough_pct`` -> DIGEST_PRIORITY, deferred [D-17, O-01]
+    cooldown       an interrupt for this ticker < 60 min ago at the same or higher priority
+                   -> DIGEST_PRIORITY; ladder escalations (7%, 10%) bypass it [O-24]
+    budget         >= 2 interrupts in the last hour or >= 6 today -> DIGEST_PRIORITY; ladder
+                   steps >= 7% and confirmed critical news are exempt from both [O-40, O-49]
+    dedupe         a dedupe key already seen -> drop; ``submit`` also asks
+                   ``Store.add_alert`` (the store-level backstop) [O-38]
+    record         ladder levels, arm counter, story state, budget counters
+
+Re-arming (O-51): ``observe(ticker, state, now)`` must be called on every poll. When
+abs(move_day) falls below ``rearm_below_pct`` (3%) after a ladder step fired, the ticker's arm
+counter goes up, so the next 4% is a new alert with a new dedupe key.
+
+Gate state is per session day (04:00 ET reset); story state survives the reset (O-52). It is
+snapshotted with ``state_snapshot``/``restore`` and rebuilt on start from today's stored alerts
+with ``rebuild_from_alerts`` (ARCH 3.2 step 2), so a crash between publish and snapshot cannot
+re-alert [O-38, O-41].
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import Any, Literal
+
+from newsengine.clock import Clock
+from newsengine.config import Settings
+from newsengine.logging import get_logger
+from newsengine.market.calendar import MarketCalendar
+from newsengine.market.quiet import QuietHours
+from newsengine.models import (
+    Alert,
+    AlertKind,
+    Direction,
+    ReasonStatus,
+    Tier,
+    sha1_hex,
+)
+from newsengine.prices.book import PriceState
+from newsengine.scoring.candidates import (
+    DIGEST_ROW_LEVEL,
+    PRIORITY_P2,
+    AlertCandidate,
+    direction_of,
+    level_int,
+)
+from newsengine.scoring.decide import effective_ladder, rearm_below
+from newsengine.scoring.split_guard import SplitGuard
+from newsengine.store.base import Store
+
+log = get_logger(__name__)
+
+GateAction = Literal["new", "update", "hold", "drop"]
+PeersFn = Callable[[], dict[str, PriceState]]
+
+NO_CLEAR_NEWS_TEXT = "No clear news yet."  # same text as alerts.composer [O-15]
+TIER_RANK: dict[Tier, int] = {
+    Tier.AMBIENT: 0,
+    Tier.DIGEST: 1,
+    Tier.DIGEST_PRIORITY: 2,
+    Tier.INTERRUPT: 3,
+}
+HOLD_MAX_GAP = timedelta(minutes=10)  # a held poll older than this does not count as "previous"
+SNAPSHOT_VERSION = 1
+
+
+@dataclass
+class GateResult:
+    action: GateAction
+    alert: Alert | None
+    trace: list[str]
+
+
+@dataclass
+class _Ladder:
+    arm: int = 0
+    fired: set[tuple[int, str, int]] = field(default_factory=set)  # (level, direction, arm)
+    digest_dirs: set[str] = field(default_factory=set)  # 2.5% row fired today, per direction
+    ladder_dirs: set[str] = field(default_factory=set)  # any ladder step fired today
+    alert_ids: dict[tuple[int, str, int], str] = field(default_factory=dict)
+
+
+@dataclass
+class _Held:
+    level: int
+    direction: str
+    observed_at: datetime | None
+    polls: int = 0
+
+
+@dataclass
+class _StoryState:
+    rank: int = -1
+    alert_id: str | None = None
+    max_ladder: int = 0
+    upgraded: bool = False
+    digested_at: datetime | None = None
+    digested_level: int | None = None
+    baseline: int | None = None
+
+
+@dataclass
+class _Group:
+    direction: str
+    window_start: datetime
+    alert_id: str
+    members: list[str]
+
+
+def _floor_minute(t: datetime) -> datetime:
+    return t.replace(second=0, microsecond=0)
+
+
+def _dt(v: str | None) -> datetime | None:
+    return None if v is None else datetime.fromisoformat(v)
+
+
+class AlertGates:
+    def __init__(
+        self,
+        cfg: Settings,
+        quiet: QuietHours,
+        calendar: MarketCalendar,
+        clock: Clock,
+        peers: PeersFn | None = None,
+        *,
+        split_guard: SplitGuard | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.quiet = quiet
+        self.calendar = calendar
+        self.clock = clock
+        self.peers: PeersFn = peers or dict
+        self.split = split_guard or SplitGuard(cfg)
+        self.ladder = effective_ladder(cfg)
+        self.rungs: tuple[int, ...] = tuple(level_int(x) for x in self.ladder)
+        self.first_rung = self.rungs[0]
+        self.rearm = rearm_below(cfg)
+        self.trigger = cfg.price.trigger_pct
+        self.peer_pct = cfg.price.market_wide_peer_frac * self.trigger
+        self.mw_min = max(2, cfg.price.market_wide_min_tickers)
+        self.mw_window = timedelta(minutes=cfg.price.market_wide_window_min)
+        self.hold_polls = max(0, cfg.price.price_only_hold_polls)
+        a = cfg.alerts
+        self.cooldown = timedelta(minutes=a.ticker_cooldown_min)
+        self.max_hour = a.max_interrupts_per_hour
+        self.max_day = a.max_interrupts_per_day
+        self.exempt_pct = a.hourly_cap_exempt_ladder_pct
+        self.breakthrough = {x.strip().lower() for x in a.quiet_hours_breakthrough}
+        self.breakthrough_pct = a.quiet_breakthrough_pct
+        self._reset_day(None)
+        self.stories: dict[str, _StoryState] = {}
+        self.story_alerts: dict[str, Alert] = {}  # story alerts survive the day reset
+
+    # ------------------------------------------------------------ day state
+    def _reset_day(self, day: date | None) -> None:
+        self.day = day
+        self.ladders: dict[str, _Ladder] = {}
+        self.holds: dict[str, _Held] = {}
+        self.split_holds: set[str] = set()
+        self.interrupts: list[datetime] = []
+        self.last_interrupt: dict[str, tuple[datetime, int]] = {}
+        self.groups: dict[str, _Group] = {}
+        self.peer_cross: dict[str, tuple[int, datetime]] = {}
+        self.keys: set[str] = set()
+        self.alerts: dict[str, Alert] = {}
+
+    def _roll(self, now: datetime) -> None:
+        day = self.calendar.session_day(now)
+        if self.day != day:
+            self._reset_day(day)
+            # story alerts stay known (O-52: one story = one alert across days)
+            for a in self.story_alerts.values():
+                self.alerts[a.id] = a
+                self.keys.add(a.dedupe_key)
+
+    def _lad(self, ticker: str) -> _Ladder:
+        return self.ladders.setdefault(ticker.upper(), _Ladder())
+
+    def _adjusted_move(self, ticker: str, st: PriceState) -> float | None:
+        if st.price is None or st.ref_price is None:
+            return st.move_day
+        ref = self.split.adjusted_ref(ticker, st.session_day, st.ref_price)
+        return (st.price - ref) / ref * 100.0
+
+    def rung_of(self, move: float | None) -> int:
+        """Highest ladder level (whole %) that abs(move) has reached, 0 below the first."""
+        if move is None:
+            return 0
+        hit = [r for lvl, r in zip(self.ladder, self.rungs, strict=True) if abs(move) >= lvl]
+        return max(hit) if hit else 0
+
+    # ------------------------------------------------------------ per-poll observation
+    def observe(self, ticker: str, state: PriceState, now: datetime) -> None:
+        """Call on every price poll for every watched ticker: re-arms ladders [O-51], drops
+        stale holds and tracks when each ticker crossed the market-wide peer level."""
+        self._roll(now)
+        ticker = ticker.upper()
+        move = self._adjusted_move(ticker, state)
+        self._track_peer(ticker, move, state.observed_at or now)
+        if move is None:
+            return
+        lad = self._lad(ticker)
+        if abs(move) < self.rearm:
+            current = [f for f in lad.fired if f[2] == lad.arm and f[0] >= self.first_rung]
+            if current:
+                lad.arm += 1
+                log.info("gates.rearm", ticker=ticker, arm=lad.arm, move=round(move, 3))
+        held = self.holds.get(ticker)
+        if held is not None and (
+            abs(move) < self.trigger or direction_of(move) != Direction(held.direction)
+        ):
+            del self.holds[ticker]
+        if ticker in self.split_holds and not self.split.suspicious(
+            move, state.price, state.ref_price
+        ):
+            self.split_holds.discard(ticker)
+
+    def _track_peer(self, ticker: str, move: float | None, at: datetime) -> None:
+        if move is None or abs(move) < self.peer_pct:
+            self.peer_cross.pop(ticker, None)
+            return
+        sign = 1 if move > 0 else -1
+        prev = self.peer_cross.get(ticker)
+        if prev is None or prev[0] != sign:
+            self.peer_cross[ticker] = (sign, at)
+
+    def _peers_with(self, ticker: str, direction: Direction, now: datetime) -> list[str]:
+        """Other watched tickers past ``0.75 x trigger`` in ``direction`` that crossed that
+        level within the market-wide window [O-50]."""
+        sign = 1 if direction is Direction.UP else -1
+        for tk, st in self.peers().items():
+            self._track_peer(tk.upper(), self._adjusted_move(tk.upper(), st), now)
+        out = []
+        for tk, (s, at) in self.peer_cross.items():
+            if tk == ticker or s != sign:
+                continue
+            if now - at <= self.mw_window:
+                out.append(tk)
+        return sorted(out)
+
+    # ------------------------------------------------------------ digest carry-over
+    def mark_digested(self, story_id: str, ladder_level: int, at: datetime) -> None:
+        """The digest delivered ``story_id`` at ``at`` while its move stood at
+        ``ladder_level``: it may interrupt later only one ladder step higher [O-41]."""
+        st = self.stories.setdefault(story_id, _StoryState())
+        st.digested_at = at
+        st.digested_level = ladder_level
+        st.baseline = None
+
+    # ------------------------------------------------------------ the gates
+    def apply(self, candidate: AlertCandidate, now: datetime) -> GateResult:
+        self._roll(now)
+        c = candidate
+        trace = list(c.trace)
+        ticker = c.ticker.upper()
+        direction = c.direction or direction_of(c.move_day)
+        lad = self._lad(ticker)
+        if c.origin == "ladder":
+            c = c.with_(arm=lad.arm, direction=direction)
+
+        # ---- ladder state [O-13, O-51]
+        if c.origin == "ladder" and c.ladder_level is not None and direction is not None:
+            d = direction.value
+            if c.ladder_level == DIGEST_ROW_LEVEL:
+                if d in lad.digest_dirs or d in lad.ladder_dirs:
+                    return GateResult("drop", None, [*trace, "ladder:digest row already done"])
+            elif (c.ladder_level, d, lad.arm) in lad.fired:
+                existing_id = lad.alert_ids.get((c.ladder_level, d, lad.arm))
+                existing = self.alerts.get(existing_id) if existing_id else None
+                if c.story_id and existing is not None and existing.story_id is None:
+                    existing.story_id = c.story_id
+                    existing.updated_at = now
+                    existing.gate_trace.append(f"story attached {c.story_id}")
+                    return GateResult(
+                        "update", existing, [*trace, "ladder:level fired, story attached"]
+                    )
+                return GateResult(
+                    "drop", None, [*trace, f"ladder:{c.ladder_level} arm {lad.arm} fired"]
+                )
+
+        # ---- split guard [O-32]
+        released = False
+        if c.price is not None and c.origin != "market_wide":
+            verdict = self.split.check(
+                ticker,
+                c,
+                has_story=c.story_id is not None,
+                second_source_confirms=c.second_source_confirms,
+            )
+            if verdict == "hold":
+                self.split_holds.add(ticker)
+                log.warning("gates.split_hold", ticker=ticker, move=c.move_day)
+                return GateResult("hold", None, [*trace, "split_guard:hold"])
+            if verdict == "release":
+                released = True
+                self.split_holds.discard(ticker)
+                trace.append("split_guard:release")
+
+        is_price_interrupt = c.kind is AlertKind.PRICE_ONLY and c.tier is Tier.INTERRUPT
+
+        # ---- provisional reference [O-50]
+        if c.kind is AlertKind.PRICE_ONLY and c.ref_provisional:
+            return GateResult("hold", None, [*trace, "ref:provisional, price-only held"])
+
+        # ---- price-only hold + peer check [O-24, O-40, O-50]
+        if is_price_interrupt and direction is not None:
+            if not released and self.hold_polls > 0:
+                res = self._hold(ticker, c, direction, trace)
+                if res is not None:
+                    return res
+                trace.append("hold:released")
+            group = self.groups.get(direction.value)
+            if group is not None and now - group.window_start <= self.mw_window:
+                return self._join_group(group, c, direction, now, trace)
+            peers = self._peers_with(ticker, direction, now)
+            if len(peers) + 1 >= self.mw_min:
+                c = self._market_wide(c, direction, peers, now)
+                trace.append(f"market_wide:{'+'.join(c.members)}")
+            else:
+                trace.append("peers:calm")
+
+        # ---- one alert per story [O-41]
+        if c.story_id is not None:
+            res = self._story_gate(c, now, trace)
+            if res is not None:
+                return res
+
+        tier = c.tier
+        deferred = False
+        exempt_used = False
+
+        # ---- interrupt window [D-17, O-01, O-47]
+        if tier is Tier.INTERRUPT:
+            if c.is_backfill:
+                tier, deferred = Tier.DIGEST_PRIORITY, True
+                trace.append("window:backfill goes to the digest")
+            elif self.quiet.is_quiet(now) and not self._breaks_through(c):
+                tier, deferred = Tier.DIGEST_PRIORITY, True
+                trace.append("window:outside work hours, deferred")
+
+        # ---- per-ticker cooldown [O-13, O-24]
+        if tier is Tier.INTERRUPT and c.kind is not AlertKind.MARKET_WIDE:
+            last = self.last_interrupt.get(ticker)
+            escalation = (
+                c.origin == "ladder"
+                and c.ladder_level is not None
+                and c.ladder_level > self.first_rung
+            )
+            if last is not None and now - last[0] < self.cooldown and c.priority >= last[1]:
+                if escalation:
+                    trace.append("cooldown:bypassed by ladder escalation")
+                else:
+                    tier = Tier.DIGEST_PRIORITY
+                    trace.append("cooldown:60 min per ticker")
+
+        # ---- global budget [O-13, O-40, O-49]
+        if tier is Tier.INTERRUPT:
+            hour = sum(1 for t in self.interrupts if now - t < timedelta(hours=1))
+            spent = hour >= self.max_hour or len(self.interrupts) >= self.max_day
+            if spent:
+                exempt = c.is_critical_confirmed or (
+                    c.origin == "ladder"
+                    and c.ladder_level is not None
+                    and c.ladder_level >= self.exempt_pct
+                )
+                if exempt:
+                    exempt_used = True
+                    trace.append("budget:exempt (>=7% step or confirmed critical)")
+                else:
+                    tier = Tier.DIGEST_PRIORITY
+                    trace.append(f"budget:spent ({hour}/h, {len(self.interrupts)}/day)")
+
+        alert = self._build(c, tier, deferred, exempt_used, now, trace)
+
+        # ---- dedupe [O-38]
+        if alert.dedupe_key in self.keys:
+            return GateResult("drop", None, [*trace, "dedupe:key exists"])
+
+        self._record(alert, c)
+        return GateResult("new", alert, alert.gate_trace)
+
+    def _hold(
+        self, ticker: str, c: AlertCandidate, direction: Direction, trace: list[str]
+    ) -> GateResult | None:
+        """Hold a confirmed price-only candidate for ``price_only_hold_polls`` newer polls
+        [O-40]. None means the hold is over."""
+        d = direction.value
+        held = self.holds.get(ticker)
+        hold = GateResult("hold", None, [*trace, "hold:price_only, confirm poll"])
+        if held is None or held.direction != d:
+            self.holds[ticker] = _Held(c.ladder_level or 0, d, c.observed_at, 0)
+            return hold
+        obs, prev = c.observed_at, held.observed_at
+        if obs is not None and (prev is None or obs > prev):
+            if prev is not None and obs - prev > HOLD_MAX_GAP:  # not the next poll: restart
+                held.polls = 0
+            else:
+                held.polls += 1
+            held.observed_at = obs
+        if held.polls < self.hold_polls:
+            return hold
+        del self.holds[ticker]
+        return None
+
+    def _breaks_through(self, c: AlertCandidate) -> bool:
+        if c.event_type is not None and c.event_type.lower() in self.breakthrough:
+            return True
+        return (
+            self.breakthrough_pct is not None
+            and c.move_day is not None
+            and abs(c.move_day) >= self.breakthrough_pct
+        )
+
+    def _story_gate(self, c: AlertCandidate, now: datetime, trace: list[str]) -> GateResult | None:
+        assert c.story_id is not None
+        st = self.stories.get(c.story_id)
+        if st is None:
+            return None
+        existing = self.alerts.get(st.alert_id) if st.alert_id else None
+        if existing is None and st.alert_id:
+            existing = self.story_alerts.get(st.alert_id)
+        rank = TIER_RANK[c.tier]
+        if st.digested_at is not None and c.tier is Tier.INTERRUPT:
+            lvl = self.rung_of(c.move_day)
+            if st.baseline is None:
+                st.baseline = max(st.digested_level or 0, lvl)
+            if lvl > st.baseline:
+                trace.append(f"story:digested, move grew to {lvl}% step")
+                return None
+            return GateResult(
+                "update", existing, [*trace, "story:digested, needs one more ladder step"]
+            )
+        if rank > st.rank and c.tier is Tier.INTERRUPT and not st.upgraded:
+            trace.append("story:upgrade to interrupt")
+            return None
+        if (
+            c.origin == "ladder"
+            and c.tier is Tier.INTERRUPT
+            and st.rank == TIER_RANK[Tier.INTERRUPT]
+            and c.ladder_level is not None
+            and c.ladder_level > st.max_ladder
+        ):
+            trace.append(f"story:higher ladder step {c.ladder_level}%")
+            return None
+        if rank > st.rank and c.tier is not Tier.INTERRUPT:
+            return None
+        return GateResult("update", existing, [*trace, "story:already alerted, update"])
+
+    # ------------------------------------------------------------ market-wide
+    def _market_wide(
+        self, c: AlertCandidate, direction: Direction, peers: list[str], now: datetime
+    ) -> AlertCandidate:
+        leader = c.ticker.upper()
+        members = (leader, *sorted(p for p in peers if p != leader))  # leader first
+        return c.with_(
+            kind=AlertKind.MARKET_WIDE,
+            origin="market_wide",
+            priority=PRIORITY_P2,
+            tickers=members,
+            members=members,
+            window_start=_floor_minute(now),
+            direction=direction,
+        )
+
+    def _join_group(
+        self,
+        group: _Group,
+        c: AlertCandidate,
+        direction: Direction,
+        now: datetime,
+        trace: list[str],
+    ) -> GateResult:
+        alert = self.alerts.get(group.alert_id)
+        ticker = c.ticker.upper()
+        if ticker not in group.members:
+            group.members.append(ticker)
+        lad = self._lad(ticker)
+        self._fire_ladder(lad, c.ladder_level or 0, direction.value, group.alert_id)
+        if alert is not None:
+            alert.members = list(group.members)
+            alert.tickers = list(group.members)
+            alert.updated_at = now
+            alert.gate_trace.append(f"member joined {ticker}")
+        return GateResult("update", alert, [*trace, f"market_wide:joined by {ticker}"])
+
+    # ------------------------------------------------------------ build and record
+    def _build(
+        self,
+        c: AlertCandidate,
+        tier: Tier,
+        deferred: bool,
+        exempt: bool,
+        now: datetime,
+        trace: list[str],
+    ) -> Alert:
+        if c.kind is AlertKind.MARKET_WIDE:
+            word = "up" if c.direction is Direction.UP else "down"
+            reason = f"Market-wide move: {', '.join(c.members)} {word} together."
+            status = ReasonStatus.NO_CATALYST
+        elif c.story_id is None:
+            reason, status = NO_CLEAR_NEWS_TEXT, ReasonStatus.NO_CATALYST
+        else:
+            reason, status = "Summary pending.", ReasonStatus.PENDING
+        has_news_ref = c.news_ref_price is not None and c.news_ref_time is not None
+        alert = Alert(
+            id="pending",
+            tier=tier,
+            kind=c.kind,
+            priority=c.priority,
+            tickers=list(c.tickers or (c.ticker,)),
+            story_id=c.story_id if c.kind is not AlertKind.MARKET_WIDE else None,
+            session_day=c.session_day,
+            move_pct=c.move_day,
+            ref_price=c.ref_price,
+            reference_type=c.reference_type,
+            ref_time=c.ref_time,
+            move_since_news_pct=c.move_since_news,
+            news_ref_price=c.news_ref_price if has_news_ref else None,
+            news_ref_time=c.news_ref_time if has_news_ref else None,
+            price=c.price,
+            session=c.session,
+            extended=c.extended,
+            direction=c.direction,
+            window_start=c.window_start,
+            confidence=c.confidence,
+            corroboration=c.corroboration,
+            reason=reason,
+            reason_status=status,
+            score=c.score,
+            ladder_level=None if c.kind is AlertKind.MARKET_WIDE else c.ladder_level,
+            arm=c.arm,
+            members=list(c.members),
+            deferred=deferred,
+            hourly_cap_exempt=exempt,
+            gate_trace=[*trace, f"tier:{tier.value}"],
+            created_at=now,
+            updated_at=now,
+            is_backfill=c.is_backfill,
+        )
+        alert.id = "al_" + sha1_hex(alert.dedupe_key)[:20]
+        return alert
+
+    def _fire_ladder(
+        self, lad: _Ladder, level: int, d: str, alert_id: str, arm: int | None = None
+    ) -> None:
+        if level == DIGEST_ROW_LEVEL:
+            lad.digest_dirs.add(d)
+            return
+        lad.ladder_dirs.add(d)
+        arm = lad.arm if arm is None else arm
+        for r in self.rungs:
+            if r <= level:
+                lad.fired.add((r, d, arm))
+                lad.alert_ids.setdefault((r, d, arm), alert_id)
+
+    def _record(self, alert: Alert, c: AlertCandidate | None = None) -> None:
+        """Remember a new (or stored, on rebuild) alert in every piece of gate state."""
+        self.keys.add(alert.dedupe_key)
+        self.alerts[alert.id] = alert
+        d = alert.direction.value if alert.direction is not None else None
+        if alert.kind is AlertKind.MARKET_WIDE and d is not None:
+            assert alert.window_start is not None
+            members = list(alert.members or alert.tickers)
+            self.groups[d] = _Group(d, alert.window_start, alert.id, members)
+            if c is not None:
+                self._fire_ladder(self._lad(c.ticker), c.ladder_level or 0, d, alert.id)
+            else:  # rebuild: the leader (listed first) at its move, the others at step one
+                self._fire_ladder(self._lad(members[0]), self.rung_of(alert.move_pct), d, alert.id)
+                for tk in members[1:]:
+                    self._fire_ladder(self._lad(tk), self.first_rung, d, alert.id)
+        elif alert.ladder_level is not None and d is not None:
+            lad = self._lad(alert.tickers[0])
+            if c is None:  # rebuild from stored rows: the arm comes from the row [O-51]
+                lad.arm = max(lad.arm, alert.arm)
+            self._fire_ladder(lad, alert.ladder_level, d, alert.id, alert.arm)
+        self._record_rest(alert)
+
+    def _record_rest(self, alert: Alert) -> None:
+        if alert.story_id is not None:
+            st = self.stories.setdefault(alert.story_id, _StoryState())
+            rank = TIER_RANK[alert.tier]
+            if st.rank >= 0 and rank > st.rank and alert.tier is Tier.INTERRUPT:
+                st.upgraded = True
+            if rank >= st.rank:
+                st.rank = rank
+                st.alert_id = alert.id
+            if alert.tier is Tier.INTERRUPT:
+                st.max_ladder = max(
+                    st.max_ladder, alert.ladder_level or 0, self.rung_of(alert.move_pct)
+                )
+                if st.digested_at is not None:
+                    st.baseline = max(st.baseline or 0, self.rung_of(alert.move_pct))
+            self.story_alerts[alert.id] = alert
+        if alert.tier is Tier.INTERRUPT:
+            self.interrupts.append(alert.created_at)
+            for tk in alert.tickers:
+                prev = self.last_interrupt.get(tk.upper())
+                if prev is None or alert.created_at >= prev[0]:
+                    self.last_interrupt[tk.upper()] = (alert.created_at, alert.priority)
+
+    # ------------------------------------------------------------ store helpers
+    async def submit(self, candidate: AlertCandidate, now: datetime, store: Store) -> GateResult:
+        """``apply`` plus the store backstop: a new alert is kept only if
+        ``Store.add_alert`` accepts its dedupe key; an update is written back."""
+        res = self.apply(candidate, now)
+        if res.action == "new" and res.alert is not None:
+            if not await store.add_alert(res.alert):
+                log.info("gates.dedupe_store", key=res.alert.dedupe_key)
+                return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
+        elif res.action == "update" and res.alert is not None:
+            try:
+                await store.update_alert(res.alert)
+            except KeyError:
+                log.warning("gates.update_missing", alert_id=res.alert.id)
+        return res
+
+    async def rebuild(self, store: Store, now: datetime) -> int:
+        day = self.calendar.session_day(now)
+        alerts = await store.alerts_on(day)
+        self.rebuild_from_alerts(alerts, day)
+        return len(alerts)
+
+    def rebuild_from_alerts(self, alerts: Iterable[Alert], session_day: date) -> None:
+        """Restore ladder levels, arms, one-per-story, budgets and groups from stored alerts
+        of ``session_day`` (ARCH 3.2 step 2) [O-38, O-41]."""
+        self._reset_day(session_day)
+        for a in self.story_alerts.values():
+            self.alerts[a.id] = a
+            self.keys.add(a.dedupe_key)
+        for a in sorted(alerts, key=lambda x: x.created_at):
+            if a.session_day != session_day and a.story_id is None:
+                continue
+            self._record(a)
+        log.info("gates.rebuilt", session_day=session_day.isoformat(), alerts=len(self.keys))
+
+    # ------------------------------------------------------------ snapshot
+    def state_snapshot(self) -> dict[str, Any]:
+        return {
+            "version": SNAPSHOT_VERSION,
+            "day": None if self.day is None else self.day.isoformat(),
+            "ladders": {
+                tk: {
+                    "arm": lad.arm,
+                    "fired": sorted([lvl, d, arm] for lvl, d, arm in lad.fired),
+                    "digest_dirs": sorted(lad.digest_dirs),
+                    "ladder_dirs": sorted(lad.ladder_dirs),
+                    "alert_ids": [[lvl, d, arm, i] for (lvl, d, arm), i in lad.alert_ids.items()],
+                }
+                for tk, lad in self.ladders.items()
+            },
+            "holds": {
+                tk: [h.level, h.direction, _iso(h.observed_at), h.polls]
+                for tk, h in self.holds.items()
+            },
+            "split_holds": sorted(self.split_holds),
+            "interrupts": [t.isoformat() for t in self.interrupts],
+            "last_interrupt": {
+                tk: [t.isoformat(), p] for tk, (t, p) in self.last_interrupt.items()
+            },
+            "groups": {
+                d: [g.window_start.isoformat(), g.alert_id, g.members]
+                for d, g in self.groups.items()
+            },
+            "peer_cross": {tk: [s, t.isoformat()] for tk, (s, t) in self.peer_cross.items()},
+            "keys": sorted(self.keys),
+            "alerts": [a.model_dump(mode="json") for a in self.alerts.values()],
+            "stories": {
+                sid: [
+                    st.rank,
+                    st.alert_id,
+                    st.max_ladder,
+                    st.upgraded,
+                    _iso(st.digested_at),
+                    st.digested_level,
+                    st.baseline,
+                ]
+                for sid, st in self.stories.items()
+            },
+            "story_alerts": [a.model_dump(mode="json") for a in self.story_alerts.values()],
+        }
+
+    def restore(self, data: dict[str, Any]) -> None:
+        if data.get("version") != SNAPSHOT_VERSION:
+            log.warning("gates.snapshot_version", got=data.get("version"))
+            return
+        self._reset_day(date.fromisoformat(data["day"]) if data.get("day") else None)
+        for tk, raw in (data.get("ladders") or {}).items():
+            lad = self._lad(tk)
+            lad.arm = int(raw["arm"])
+            lad.fired = {(int(lvl), str(d), int(arm)) for lvl, d, arm in raw["fired"]}
+            lad.digest_dirs = set(raw["digest_dirs"])
+            lad.ladder_dirs = set(raw["ladder_dirs"])
+            lad.alert_ids = {
+                (int(lv), str(d), int(arm)): str(i) for lv, d, arm, i in raw["alert_ids"]
+            }
+        for tk, (lvl, d, obs, polls) in (data.get("holds") or {}).items():
+            self.holds[tk] = _Held(int(lvl), str(d), _dt(obs), int(polls))
+        self.split_holds = set(data.get("split_holds") or [])
+        self.interrupts = [datetime.fromisoformat(t) for t in data.get("interrupts") or []]
+        self.last_interrupt = {
+            tk: (datetime.fromisoformat(t), int(p))
+            for tk, (t, p) in (data.get("last_interrupt") or {}).items()
+        }
+        self.groups = {
+            d: _Group(d, datetime.fromisoformat(ws), str(aid), list(members))
+            for d, (ws, aid, members) in (data.get("groups") or {}).items()
+        }
+        self.peer_cross = {
+            tk: (int(s), datetime.fromisoformat(t))
+            for tk, (s, t) in (data.get("peer_cross") or {}).items()
+        }
+        self.keys = set(data.get("keys") or [])
+        self.alerts = {}
+        for raw in data.get("alerts") or []:
+            a = Alert.model_validate(raw)
+            self.alerts[a.id] = a
+        self.story_alerts = {}
+        for raw in data.get("story_alerts") or []:
+            a = self.alerts.get(raw["id"]) or Alert.model_validate(raw)
+            self.story_alerts[a.id] = a
+        self.stories = {}
+        for sid, (rank, aid, mx, up, dig, dlvl, base) in (data.get("stories") or {}).items():
+            self.stories[sid] = _StoryState(int(rank), aid, int(mx), bool(up), _dt(dig), dlvl, base)
+
+
+def _iso(t: datetime | None) -> str | None:
+    return None if t is None else t.isoformat()
