@@ -73,6 +73,28 @@ AGE_FIELD: Final[dict[str, str]] = {
     "alerts": "created_at",
 }
 TICK_TTL_DAYS: Final[int] = 14  # raw ticks live 14 days (time series expireAfterSeconds)
+COMPACT_MODELS: Final[dict[str, type[Article] | type[Story] | type[Alert]]] = {
+    "articles": Article,
+    "stories": Story,
+    "alerts": Alert,
+}
+
+
+def check_compact(kind: str, unset_fields: Sequence[str]) -> None:
+    """The input rules every ``compact()`` enforces before touching a row (ValueError):
+    a known kind, real optional fields only, and never a forever field [D-12]."""
+    model = COMPACT_MODELS.get(kind)
+    if model is None:
+        raise ValueError(f"unknown kind {kind!r}; expected articles, stories or alerts")
+    forbidden = FOREVER_FIELDS[kind].intersection(unset_fields)
+    if forbidden:
+        raise ValueError(f"{kind}: {sorted(forbidden)} are kept forever and cannot be unset")
+    for name in unset_fields:
+        field = model.model_fields.get(name)
+        if field is None:
+            raise ValueError(f"{kind} has no field {name!r}")
+        if field.is_required():
+            raise ValueError(f"{kind}.{name} is required and cannot be unset")
 
 
 @runtime_checkable

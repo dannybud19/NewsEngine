@@ -5,7 +5,7 @@ unreachable:
 
 - ``quota``      per provider per UTC day call counters (:class:`QuotaCounter`)
 - ``bus_events`` the event log behind the SSE stream (used from P7)
-- ``outbox``     writes waiting to drain to Mongo (used from P9b)
+- ``outbox``     writes waiting to drain to Mongo (P9b); ``outbox_dead`` rows Mongo refused
 - ``kv``         small key/value state
 
 File databases run with ``journal_mode=WAL`` so readers never block the writer. Calls are tiny,
@@ -42,6 +42,15 @@ SCHEMA = (
         doc        TEXT NOT NULL,
         created    TEXT NOT NULL
     )""",
+    # outbox rows Mongo refused for a reason other than an outage (P9b): kept for a person
+    """CREATE TABLE IF NOT EXISTS outbox_dead (
+        id         INTEGER PRIMARY KEY,
+        collection TEXT NOT NULL,
+        op         TEXT NOT NULL,
+        doc        TEXT NOT NULL,
+        created    TEXT NOT NULL,
+        error      TEXT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS kv (
         k TEXT PRIMARY KEY,
         v TEXT NOT NULL
@@ -52,7 +61,7 @@ Params = Sequence[Any]
 
 
 class LocalDB:
-    """SQLite with WAL, the four engine tables, and a lock so threads never interleave."""
+    """SQLite with WAL, the engine tables, and a lock so threads never interleave."""
 
     def __init__(self, path: str | Path = ":memory:") -> None:
         self.path = str(path)

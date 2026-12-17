@@ -7,12 +7,10 @@ Everything handed in or out is deep-copied, like a real database round trip.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Collection, Sequence
 from datetime import date, datetime, timedelta
 from typing import Any
 
-import numpy as np
 from pydantic import BaseModel
 
 from newsengine.models import (
@@ -29,6 +27,7 @@ from newsengine.models import (
     check_provider_key,
 )
 from newsengine.store.base import AGE_FIELD, FOREVER_FIELDS, TICK_TTL_DAYS, TIER_FIELD
+from newsengine.store.vectors import rank_by_cosine
 
 
 def _copy[M: BaseModel](m: M) -> M:
@@ -46,6 +45,9 @@ class InMemoryStore:
         self._stories: dict[str, Story] = {}
         self._alerts: dict[str, Alert] = {}
         self._alert_keys: dict[str, str] = {}  # dedupe_key -> alert id
+        # dedupe keys of alerts evicted from a hot window: still refused (a story key has no
+        # day, so an open story older than the window must not alert again)
+        self._retired_keys: dict[str, str] = {}
         self._digests: dict[str, Digest] = {}
         self._ingest: dict[str, IngestState] = {}
         self._open = False
@@ -63,8 +65,16 @@ class InMemoryStore:
     # ------------------------------------------------------------ prices
     async def add_ticks(self, ticks: Sequence[PriceTick]) -> None:
         touched: set[str] = set()
+        seen: dict[str, set[tuple[datetime, str]]] = {}
         for t in ticks:
-            self._ticks.setdefault(t.symbol, []).append(t)
+            rows = self._ticks.setdefault(t.symbol, [])
+            keys = seen.get(t.symbol)
+            if keys is None:
+                keys = seen[t.symbol] = {(r.ts, r.source) for r in rows}
+            if (t.ts, t.source) in keys:
+                continue  # the same observation again (an outbox replay): idempotent
+            keys.add((t.ts, t.source))
+            rows.append(t)
             touched.add(t.symbol)
         for sym in touched:
             self._ticks[sym].sort(key=lambda t: (t.ts, t.source))
@@ -142,32 +152,8 @@ class InMemoryStore:
         Sorted by score desc, then id for determinism. Zero vectors never match."""
         if k <= 0:
             return []
-        q = np.asarray(vector, dtype=np.float64)
-        if q.ndim != 1 or not np.all(np.isfinite(q)):
-            raise ValueError("query vector must be a finite 1-d vector")
-        q_norm = float(np.linalg.norm(q))
-        if q_norm == 0.0:
-            raise ValueError("query vector has zero length")
-        candidates = [
-            a
-            for a in self._ticker_articles(ticker, since)
-            if a.embedding and all(math.isfinite(x) for x in a.embedding)
-        ]
-        if not candidates:
-            return []
-        dims = {len(a.embedding or ()) for a in candidates}
-        candidates = [a for a in candidates if len(a.embedding or ()) == q.shape[0]]
-        if not candidates:
-            raise ValueError(f"query has {q.shape[0]} dims, stored vectors have {sorted(dims)}")
-        mat = np.asarray([a.embedding for a in candidates], dtype=np.float64)
-        norms = np.linalg.norm(mat, axis=1)
-        safe = np.where(norms == 0.0, 1.0, norms)
-        scores = (mat @ q) / (safe * q_norm)
-        scored = [
-            (a, float(s)) for a, s, n in zip(candidates, scores, norms, strict=True) if n > 0.0
-        ]
-        scored.sort(key=lambda pair: (-pair[1], pair[0].id))
-        return [(_copy(a), s) for a, s in scored[:k]]
+        ranked = rank_by_cosine(self._ticker_articles(ticker, since), vector, k)
+        return [(_copy(a), s) for a, s in ranked]
 
     async def upsert_story(self, s: Story) -> None:
         self._stories[s.id] = _copy(s)
@@ -201,6 +187,11 @@ class InMemoryStore:
         key = a.dedupe_key
         if key in self._alert_keys or a.id in self._alerts:
             return False
+        retired = self._retired_keys.get(key)
+        if retired is not None and retired != a.id:
+            return False
+        # an evicted row coming back (read back from Mongo) takes its key over again
+        self._retired_keys.pop(key, None)
         self._alerts[a.id] = _copy(a)
         self._alert_keys[key] = a.id
         return True
@@ -339,6 +330,36 @@ class InMemoryStore:
         for dig_id, dig in list(self._digests.items()):
             if dig.expire_at is not None and dig.expire_at < now:
                 del self._digests[dig_id]
+                removed += 1
+        return removed
+
+    def evict_before(self, cutoff: datetime) -> int:
+        """Forget rows older than ``cutoff`` (the DurableStore hot window). Not a TTL: the
+        rows live on in the remote store. Open stories are kept whatever their age."""
+        removed = 0
+        for sym, ticks in self._ticks.items():
+            kept = [t for t in ticks if t.ts >= cutoff]
+            removed += len(ticks) - len(kept)
+            self._ticks[sym] = kept
+        for bar_id, bar in list(self._bars.items()):
+            if bar.t < cutoff:
+                del self._bars[bar_id]
+                removed += 1
+        for art_id, art in list(self._articles.items()):
+            if art.published_at < cutoff:
+                self._unindex_article(art)
+                del self._articles[art_id]
+                removed += 1
+        for story_id, st in list(self._stories.items()):
+            if st.last_seen < cutoff and st.status is StoryStatus.CLOSED:
+                del self._stories[story_id]
+                removed += 1
+        for alert_id, al in list(self._alerts.items()):
+            if al.created_at < cutoff:
+                if self._alert_keys.get(al.dedupe_key) == alert_id:
+                    del self._alert_keys[al.dedupe_key]
+                    self._retired_keys[al.dedupe_key] = alert_id
+                del self._alerts[alert_id]
                 removed += 1
         return removed
 
