@@ -115,5 +115,5 @@ exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "\\.\\.\\.$"]
 
 # Untyped third-party libraries
 [[tool.mypy.overrides]]
-module = ["pandas_market_calendars", "feedparser", "feedparser.*"]
+module = ["pandas_market_calendars", "feedparser"]
 ignore_missing_imports = true
