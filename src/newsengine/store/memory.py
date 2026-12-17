@@ -1,0 +1,316 @@
+"""InMemoryStore: the default store for tests, offline runs and the build box [O-12, D-23].
+
+Dicts and lists, numpy cosine for ``similar()`` [O-22], ``expire(now)`` emulating Mongo TTL
+indexes, and a generic ``compact()`` that behaves like ``$unset`` + ``$set: {tier}``.
+Everything handed in or out is deep-copied, like a real database round trip.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Sequence
+from datetime import date, datetime, timedelta
+from typing import Any, TypeVar
+
+import numpy as np
+from pydantic import BaseModel
+
+from newsengine.models import (
+    Alert,
+    Article,
+    Digest,
+    IngestState,
+    LatestPrice,
+    PriceBar,
+    PriceTick,
+    Story,
+    StoryStatus,
+    Tier,
+)
+from newsengine.store.base import AGE_FIELD, FOREVER_FIELDS, TICK_TTL_DAYS, TIER_FIELD
+
+M = TypeVar("M", bound=BaseModel)
+
+
+def _copy(m: M) -> M:
+    return m.model_copy(deep=True)
+
+
+class InMemoryStore:
+    def __init__(self) -> None:
+        self._ticks: dict[str, list[PriceTick]] = {}
+        self._bars: dict[str, PriceBar] = {}
+        self._latest: dict[str, LatestPrice] = {}
+        self._articles: dict[str, Article] = {}
+        self._by_provider_id: dict[str, str] = {}
+        self._by_title_key: dict[str, str] = {}
+        self._stories: dict[str, Story] = {}
+        self._alerts: dict[str, Alert] = {}
+        self._alert_keys: dict[str, str] = {}  # dedupe_key -> alert id
+        self._digests: dict[str, Digest] = {}
+        self._ingest: dict[str, IngestState] = {}
+        self._open = False
+
+    # ------------------------------------------------------------ lifecycle
+    async def init(self) -> None:
+        self._open = True
+
+    async def close(self) -> None:
+        self._open = False
+
+    async def ping(self) -> bool:
+        return True
+
+    # ------------------------------------------------------------ prices
+    async def add_ticks(self, ticks: Sequence[PriceTick]) -> None:
+        touched: set[str] = set()
+        for t in ticks:
+            self._ticks.setdefault(t.symbol, []).append(t)
+            touched.add(t.symbol)
+        for sym in touched:
+            self._ticks[sym].sort(key=lambda t: (t.ts, t.source))
+
+    async def ticks(self, symbol: str, start: datetime, end: datetime) -> list[PriceTick]:
+        return [t for t in self._ticks.get(symbol, []) if start <= t.ts <= end]
+
+    async def upsert_bars(self, bars: Sequence[PriceBar]) -> None:
+        for b in bars:
+            self._bars[b.bar_id] = b
+
+    async def bars(self, symbol: str, res: str, start: datetime, end: datetime) -> list[PriceBar]:
+        found = [
+            b
+            for b in self._bars.values()
+            if b.symbol == symbol and b.res.value == res and start <= b.t <= end
+        ]
+        return sorted(found, key=lambda b: b.t)
+
+    async def set_latest(self, p: LatestPrice) -> None:
+        self._latest[p.symbol] = p
+
+    async def latest(self, symbol: str) -> LatestPrice | None:
+        return self._latest.get(symbol)
+
+    async def all_latest(self) -> list[LatestPrice]:
+        return [self._latest[s] for s in sorted(self._latest)]
+
+    # ------------------------------------------------------------ news
+    async def find_exact(
+        self, provider_id: str | None, url_key: str, title_key: str
+    ) -> Article | None:
+        art_id: str | None = None
+        if provider_id is not None:
+            art_id = self._by_provider_id.get(provider_id)
+        if art_id is None and url_key in self._articles:
+            art_id = url_key
+        if art_id is None:
+            art_id = self._by_title_key.get(title_key)
+        return _copy(self._articles[art_id]) if art_id is not None else None
+
+    async def upsert_article(self, a: Article) -> bool:
+        is_new = a.id not in self._articles
+        old = self._articles.get(a.id)
+        if old is not None:
+            self._unindex_article(old)
+        stored = _copy(a)
+        self._articles[a.id] = stored
+        for pid in stored.provider_ids:
+            self._by_provider_id[pid] = stored.id
+        self._by_title_key[stored.title_key] = stored.id
+        return is_new
+
+    def _unindex_article(self, a: Article) -> None:
+        for pid in a.provider_ids:
+            if self._by_provider_id.get(pid) == a.id:
+                del self._by_provider_id[pid]
+        if self._by_title_key.get(a.title_key) == a.id:
+            del self._by_title_key[a.title_key]
+
+    def _ticker_articles(self, ticker: str, since: datetime) -> list[Article]:
+        return [
+            a for a in self._articles.values() if ticker in a.tickers and a.published_at >= since
+        ]
+
+    async def recent_articles(self, ticker: str, since: datetime) -> list[Article]:
+        found = sorted(self._ticker_articles(ticker, since), key=lambda a: (a.published_at, a.id))
+        return [_copy(a) for a in found]
+
+    async def similar(
+        self, ticker: str, vector: Sequence[float], since: datetime, k: int = 10
+    ) -> list[tuple[Article, float]]:
+        """Cosine similarity over embeddings of ``ticker`` articles since ``since`` [O-22].
+        Sorted by score desc, then id for determinism. Zero vectors never match."""
+        if k <= 0:
+            return []
+        q = np.asarray(vector, dtype=np.float64)
+        q_norm = float(np.linalg.norm(q))
+        if q_norm == 0.0:
+            return []
+        candidates = [a for a in self._ticker_articles(ticker, since) if a.embedding]
+        if not candidates:
+            return []
+        dims = {len(a.embedding or ()) for a in candidates}
+        candidates = [a for a in candidates if len(a.embedding or ()) == q.shape[0]]
+        if not candidates:
+            raise ValueError(f"query has {q.shape[0]} dims, stored vectors have {sorted(dims)}")
+        mat = np.asarray([a.embedding for a in candidates], dtype=np.float64)
+        norms = np.linalg.norm(mat, axis=1)
+        safe = np.where(norms == 0.0, 1.0, norms)
+        scores = (mat @ q) / (safe * q_norm)
+        scored = [
+            (a, float(s)) for a, s, n in zip(candidates, scores, norms, strict=True) if n > 0.0
+        ]
+        scored.sort(key=lambda pair: (-pair[1], pair[0].id))
+        return [(_copy(a), s) for a, s in scored[:k]]
+
+    async def upsert_story(self, s: Story) -> None:
+        self._stories[s.id] = _copy(s)
+
+    async def get_story(self, story_id: str) -> Story | None:
+        s = self._stories.get(story_id)
+        return _copy(s) if s is not None else None
+
+    async def active_stories(self, ticker: str, since: datetime) -> list[Story]:
+        found = [
+            s
+            for s in self._stories.values()
+            if s.ticker == ticker and s.last_seen >= since and s.status is StoryStatus.OPEN
+        ]
+        return [_copy(s) for s in sorted(found, key=lambda s: (s.last_seen, s.id))]
+
+    async def stories(
+        self, since: datetime, ticker: str | None = None, limit: int = 100
+    ) -> list[Story]:
+        """Every story (open or closed) seen since ``since``, newest first."""
+        found = [
+            s
+            for s in self._stories.values()
+            if s.last_seen >= since and (ticker is None or s.ticker == ticker)
+        ]
+        found.sort(key=lambda s: (s.last_seen, s.id), reverse=True)
+        return [_copy(s) for s in found[: max(limit, 0)]]
+
+    # ------------------------------------------------------------ alerts and digests
+    async def add_alert(self, a: Alert) -> bool:
+        key = a.dedupe_key
+        if key in self._alert_keys or a.id in self._alerts:
+            return False
+        self._alerts[a.id] = _copy(a)
+        self._alert_keys[key] = a.id
+        return True
+
+    async def update_alert(self, a: Alert) -> None:
+        old = self._alerts.get(a.id)
+        if old is None:
+            raise KeyError(f"unknown alert {a.id!r}")
+        new_key = a.dedupe_key
+        owner = self._alert_keys.get(new_key)
+        if owner is not None and owner != a.id:
+            raise ValueError(f"dedupe key {new_key!r} already belongs to alert {owner!r}")
+        del self._alert_keys[old.dedupe_key]
+        self._alerts[a.id] = _copy(a)
+        self._alert_keys[new_key] = a.id
+
+    async def alerts(
+        self,
+        since: datetime | None = None,
+        symbol: str | None = None,
+        after_seq: int | None = None,
+        limit: int = 100,
+        tiers: Collection[Tier] | None = None,
+    ) -> list[Alert]:
+        """Oldest first, ordered by (seq, created_at, id); ``after_seq`` is the stream cursor."""
+        wanted = set(tiers) if tiers is not None else None
+        found = [
+            a
+            for a in self._alerts.values()
+            if (since is None or a.created_at >= since)
+            and (symbol is None or symbol in a.tickers)
+            and (after_seq is None or (a.seq is not None and a.seq > after_seq))
+            and (wanted is None or a.tier in wanted)
+        ]
+        found.sort(key=_alert_order)
+        return [_copy(a) for a in found[: max(limit, 0)]]
+
+    async def alerts_on(self, session_day: date) -> list[Alert]:
+        found = [a for a in self._alerts.values() if a.session_day == session_day]
+        return [_copy(a) for a in sorted(found, key=_alert_order)]
+
+    async def add_digest(self, d: Digest) -> None:
+        self._digests[d.id] = _copy(d)
+
+    async def latest_digest(self) -> Digest | None:
+        if not self._digests:
+            return None
+        d = max(self._digests.values(), key=lambda d: (d.created_at, d.id))
+        return _copy(d)
+
+    # ------------------------------------------------------------ ingest state
+    async def get_ingest_state(self, key: str) -> IngestState | None:
+        return self._ingest.get(key)
+
+    async def set_ingest_state(self, s: IngestState) -> None:
+        self._ingest[s.key] = s
+
+    # ------------------------------------------------------------ retention
+    async def compact(
+        self,
+        kind: str,
+        from_tier: int,
+        to_tier: int,
+        older_than: datetime,
+        unset_fields: Sequence[str],
+    ) -> int:
+        """Like Mongo ``update_many({tier: from, age < older_than}, {$unset, $set: {tier}})``.
+        Unset fields go back to their model default. Forever fields are refused [D-12]."""
+        coll: dict[str, Any] = self._collection(kind)
+        model: type[BaseModel] = {"articles": Article, "stories": Story, "alerts": Alert}[kind]
+        forbidden = FOREVER_FIELDS[kind].intersection(unset_fields)
+        if forbidden:
+            raise ValueError(f"{kind}: {sorted(forbidden)} are kept forever and cannot be unset")
+        resets: dict[str, Any] = {}
+        for name in unset_fields:
+            field = model.model_fields.get(name)
+            if field is None:
+                raise ValueError(f"{kind} has no field {name!r}")
+            if field.is_required():
+                raise ValueError(f"{kind}.{name} is required and cannot be unset")
+            resets[name] = field.get_default(call_default_factory=True)
+        tier_field, age_field = TIER_FIELD[kind], AGE_FIELD[kind]
+        count = 0
+        for doc_id, doc in list(coll.items()):
+            if getattr(doc, tier_field) != from_tier or getattr(doc, age_field) >= older_than:
+                continue
+            coll[doc_id] = doc.model_copy(update={**resets, tier_field: to_tier}, deep=True)
+            count += 1
+        return count
+
+    def _collection(self, kind: str) -> dict[str, Any]:
+        if kind == "articles":
+            return self._articles  # type: ignore[return-value]
+        if kind == "stories":
+            return self._stories  # type: ignore[return-value]
+        if kind == "alerts":
+            return self._alerts  # type: ignore[return-value]
+        raise ValueError(f"unknown kind {kind!r}; expected articles, stories or alerts")
+
+    async def expire(self, now: datetime) -> int:
+        """Emulate Mongo TTL: ticks older than 14 days, bars and digests past ``expire_at``."""
+        removed = 0
+        tick_cutoff = now - timedelta(days=TICK_TTL_DAYS)
+        for sym, ticks in self._ticks.items():
+            kept = [t for t in ticks if t.ts >= tick_cutoff]
+            removed += len(ticks) - len(kept)
+            self._ticks[sym] = kept
+        for bar_id, bar in list(self._bars.items()):
+            if bar.expire_at is not None and bar.expire_at < now:
+                del self._bars[bar_id]
+                removed += 1
+        for dig_id, dig in list(self._digests.items()):
+            if dig.expire_at is not None and dig.expire_at < now:
+                del self._digests[dig_id]
+                removed += 1
+        return removed
+
+
+def _alert_order(a: Alert) -> tuple[int, datetime, str]:
+    return (a.seq if a.seq is not None else 2**62, a.created_at, a.id)
