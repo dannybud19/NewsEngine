@@ -480,3 +480,69 @@ async def test_expire_emulates_ttl(store: Store) -> None:
     assert len(await store.bars("NVDA", "1d", *span)) == 1  # no expire_at: kept forever
     assert await store.latest_digest() is None
     assert await store.expire(NOW) == 0
+
+
+# ------------------------------------------------------------------ P9b additions
+
+
+async def test_update_alert_merges_delivered_never_clears(store: Store) -> None:
+    """O-67: a stale copy without a mark never clears it; the earliest time of a mark wins."""
+    a = alert(1)
+    await store.add_alert(a)
+    digested = a.model_copy(deep=True)
+    digested.delivered = {"digest": NOW + timedelta(hours=1)}
+    await store.update_alert(digested)
+    stale = a.model_copy(deep=True)  # still has no marks, as the gates' copy would
+    stale.reason = "late summary"
+    stale.delivered = {"push": NOW + timedelta(hours=2)}
+    await store.update_alert(stale)
+    later = a.model_copy(deep=True)
+    later.reason = "late summary"
+    later.delivered = {"digest": NOW + timedelta(hours=5)}  # never moves a mark later
+    await store.update_alert(later)
+    [got] = await store.alerts()
+    assert got.reason == "late summary"
+    assert got.delivered == {
+        "digest": NOW + timedelta(hours=1),
+        "push": NOW + timedelta(hours=2),
+    }
+
+
+async def test_update_alert_unknown_raises(store: Store) -> None:
+    with pytest.raises(KeyError):
+        await store.update_alert(alert(9))
+
+
+async def test_same_tick_twice_is_one_tick(store: Store) -> None:
+    """Outbox replays may write a tick again; reads see it once (P9b idempotent drain)."""
+    tick = PriceTick(ts=NOW, symbol="NVDA", source="f", price=101, session=Session.REGULAR)
+    await store.add_ticks([tick])
+    await store.add_ticks([tick])
+    assert [t.price for t in await store.ticks("NVDA", NOW, NOW)] == [101]
+
+
+async def test_similar_same_candidates_across_backends(store: Store) -> None:
+    """O-22: every backend returns the same ids in the same order as InMemoryStore."""
+    from newsengine.store import InMemoryStore
+
+    reference = InMemoryStore()
+    since = NOW - timedelta(hours=24)
+    vectors = [
+        [0.9, 0.1, 0.0, 0.2],
+        [0.1, 0.9, 0.3, 0.0],
+        [0.7, 0.7, 0.0, 0.1],
+        [0.2, 0.1, 0.9, 0.4],
+        [0.5, 0.4, 0.3, 0.6],
+        [0.0, 0.0, 0.1, 1.0],
+    ]
+    docs = [article(n, embedding=v) for n, v in enumerate(vectors)]
+    docs.append(article(50, "AAPL", embedding=vectors[0]))
+    docs.append(article(51, age_h=40, embedding=vectors[0]))
+    for d in docs:
+        await store.upsert_article(d)
+        await reference.upsert_article(d)
+    for q in ([1.0, 0.0, 0.0, 0.0], [0.3, 0.3, 0.3, 0.3], [0.0, 1.0, 0.2, 0.0]):
+        want = await reference.similar("NVDA", q, since, k=4)
+        got = await store.similar("NVDA", q, since, k=4)
+        assert [a.id for a, _ in got] == [a.id for a, _ in want]
+        assert [s for _, s in got] == pytest.approx([s for _, s in want], abs=1e-6)
