@@ -344,3 +344,48 @@ def test_critical_alert_cap_exempt() -> None:
     (_, r) = out[0]
     assert r.alert is not None and r.alert.tier is Tier.INTERRUPT
     assert r.alert.hourly_cap_exempt
+
+
+async def test_overnight_earnings_digest_then_premarket() -> None:
+    """MSFT-style earnings at 21:30 UK -> deferred; the 09:00 UK digest includes it; at the
+    04:00 ET reset pre-market is +6% vs the pre-earnings close -> no interrupt in the same
+    minute (or while it stays at that step); +7% later -> exactly one interrupt [O-41]."""
+    from newsengine.digest.builder import DigestBuilder
+    from newsengine.market.quiet import QuietHours
+    from newsengine.store.memory import InMemoryStore
+    from tests.fakes.scenarios import uk
+
+    cfg = settings()
+    f = Flow(cfg)
+    store = InMemoryStore()
+    builder = DigestBuilder(store, QuietHours(cfg.quiet_hours), cfg, gates=f.gates)
+    night = uk(2026, 12, 17, 21, 30)
+    s = heavy_earnings(first_seen=night, first_seen_price=100.0)
+
+    async def poll(t: datetime, price: float) -> None:
+        st = state(price, t, 100.0)  # ref: the pre-earnings regular close
+        f.gates.observe("NVDA", st, t)
+        for c in f.decider.evaluate("NVDA", t, st, [s]):
+            f.log.append((c, await f.gates.submit(c, t, store)))
+
+    for m in (1, 2, 5, 8, 12):  # after-hours: +2% since the news, confirmed 3+ min apart
+        await poll(night + m * M, 102.0)
+    assert f.pushes() == []
+    deferred = await store.alerts(tiers=[Tier.DIGEST_PRIORITY])
+    assert len(deferred) == 1 and deferred[0].deferred and deferred[0].story_id == s.id
+
+    work = uk(2026, 12, 18, 9, 0)  # = 04:00 ET, the ladder reset
+    reason = builder.due(work, uk(2026, 12, 17, 9, 0), await builder.pending_count(None, work))
+    assert reason == "work_start"
+    digest = await builder.build(reason, None, work, work)
+    assert [i.story_id for i in digest.items] == [s.id]
+
+    for m in (0, 1, 4, 8, 12):  # pre-market +6%: confirmed 4% step, same story
+        await poll(work + m * M, 106.0)
+    assert f.pushes() == []
+    for m in (20, 21, 24, 28):  # +7.2%: one more ladder step
+        await poll(work + m * M, 107.2)
+    (push,) = f.pushes()
+    assert push.alert is not None and push.alert.story_id == s.id
+    assert push.alert.tier is Tier.INTERRUPT
+    assert push.alert.move_pct is not None and push.alert.move_pct >= 7.0
