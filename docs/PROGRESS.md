@@ -9,7 +9,7 @@ Resume point for every check-in. Newest status at the top of the log.
 | 0 | Repo bootstrap and decision log | done |
 | 1 | Research swarm | done (9/9) + consultant review 1 answered (#10) |
 | 2 | Research synthesis + architecture + phased build plan (consultant-checked) | done (reviews #10, #11 answered) |
-| 3+ | Build phases P1, P2, P3/P4/P6a/P7, P5, P6b, P8a, P8b/P9a, P9b (docs/BUILD_PLAN.md) | P1 merged (PR #12, 92 tests); P2 building |
+| 3+ | Build phases P1, P2, P3/P4/P6a/P7, P5, P6b, P8a, P8b/P9a, P9b (docs/BUILD_PLAN.md) | P1 merged (#12), P2 merged (#13, 224 tests); P3, P4, P7 building in parallel |
 | last | Hardening and tests until Saturday | pending |
 
 ## Log
@@ -19,3 +19,4 @@ Resume point for every check-in. Newest status at the top of the log.
 - 02:40 UK: all 9 research topics committed; consultant review 1 (#10) answered with O-22..O-33; planner starting architecture + build plan.
 - 03:05 UK: plan revised after consultant review 2 (O-38..O-50). P1 PR #12 opened (75 tests green); reviewer requested changes (2 blocking); decisions O-51, O-52; builder fixing.
 - 03:25 UK: P1 approved on re-review and merged (PR #12). P2 (market time, reliability kit, recording) started.
+- 04:00 UK: P2 approved on re-review (2 blocking reliability bugs fixed) and merged (#13). P3 prices, P4 news, P7 summariser started in parallel worktrees.

@@ -100,3 +100,4 @@ Where a revision conflicts with an earlier row, the revision wins.
 | O-51 | ladder dedupe | Ladder dedupe key = `{kind}|{ticker}|ladder:{level}|{direction}|arm:{n}|{session_day}`; `n` increments each time the move re-arms below 3%, so re-armed alerts are allowed (ARCH 10.3) | Phase 1 review, PR #12 |
 | O-52 | story dedupe | Story alert dedupe key = `{kind}|{story_id}|{tier}` with no session_day, so a story spanning after-hours into pre-market alerts once (O-41) | Phase 1 review, PR #12 |
 | O-53 | P2 deviations | Accepted: httpx added in P2 (recorder/replay need it), `FailoverChain` keyed by any hashable need, `QuotaCounter(clock=...)`, `[network]` config section, no split of PR #13 despite ~3,400 lines incl. tests (one coherent reliability kit) | Builder report, PR #13 |
+| O-54 | P8a note | When wiring the engine, pass `NetworkGate(hosts=...)` so providers sharing a host (finnhub quotes and finnhub news) count as one host | P2 re-review |
