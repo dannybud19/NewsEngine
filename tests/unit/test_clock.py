@@ -222,3 +222,20 @@ async def test_system_wait_for() -> None:
         return 7
 
     assert await clock.wait_for(value(), 1) == 7
+
+
+async def test_wait_for_deadline_starts_at_call() -> None:
+    """Review N3: the timeout counts from the moment wait_for starts, not one loop turn later."""
+    clock = FakeClock(T0)
+
+    async def slow() -> None:
+        await clock.sleep(100)
+
+    waiter = asyncio.create_task(clock.wait_for(slow(), 5))
+    await asyncio.sleep(0)  # one turn: the waiter has started
+    clock.advance(5)
+    await clock.settle()
+    assert waiter.done()
+    with pytest.raises(TimeoutError):
+        await waiter
+    assert clock.now() == T0 + timedelta(seconds=5)

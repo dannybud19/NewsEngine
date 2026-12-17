@@ -110,18 +110,27 @@ class FakeClock:
     def mono(self) -> float:
         return self._mono
 
-    async def sleep(self, seconds: float) -> None:
+    def _register(self, seconds: float) -> asyncio.Future[None]:
+        """Synchronously put a sleeper due ``seconds`` from now on the heap."""
         self._activity += 1
-        if seconds <= 0:
-            await asyncio.sleep(0)
-            return
         fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         heapq.heappush(self._heap, _Sleeper(self._mono + seconds, next(self._counter), fut))
-        await fut
+        return fut
+
+    async def sleep(self, seconds: float) -> None:
+        if seconds <= 0:
+            self._activity += 1
+            await asyncio.sleep(0)
+            return
+        await self._register(seconds)
 
     async def wait_for[T](self, aw: Awaitable[T], timeout: float) -> T:
-        """Timeout driven by this clock's sleepers, so tests control it with ``advance``."""
-        return await _race_with_clock(self, aw, timeout)
+        """Timeout driven by this clock's sleepers, so tests control it with ``advance``.
+
+        The deadline is registered synchronously when ``wait_for`` starts, before anything
+        yields, so ``advance()`` right after the call already counts toward it."""
+        timer = self._register(max(0.0, timeout))
+        return await _race(aw, timer, timeout)
 
     # ------------------------------------------------------------ driving time
     @property
@@ -155,7 +164,7 @@ class FakeClock:
             head.future.set_result(None)
         self._move(target - self._mono)
 
-    async def settle(self, *, quiet_rounds: int = 3, max_rounds: int = 10_000) -> None:
+    async def settle(self, *, quiet_rounds: int = 8, max_rounds: int = 10_000) -> None:
         """Yield to the event loop until no task has gone to sleep for ``quiet_rounds`` yields."""
         quiet = 0
         for _ in range(max_rounds):
@@ -181,9 +190,8 @@ class FakeClock:
         await self.settle()
 
 
-async def _race_with_clock[T](clock: Clock, aw: Awaitable[T], timeout: float) -> T:
+async def _race[T](aw: Awaitable[T], timer: asyncio.Future[None], timeout: float) -> T:
     task: asyncio.Future[T] = asyncio.ensure_future(aw)
-    timer: asyncio.Future[None] = asyncio.ensure_future(clock.sleep(timeout))
     pending: set[asyncio.Future[Any]] = {task, timer}
     try:
         await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
