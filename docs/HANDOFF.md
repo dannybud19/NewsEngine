@@ -7,14 +7,14 @@ Paused by Danny on Thu 17 Dec 2026, 11:40 UK. Read this first when resuming.
 | Area | Status |
 |---|---|
 | Core MVP (P1 to P9b) | Merged into main. 1,048 passed, 43 skipped (40 need real Mongo, 3 need MiniLM) |
-| H1 alert quality | Branch `hardening-h1-alert-quality`, paused at a clean checkpoint. See its PR for the done / not-done list |
+| H1 alert quality | PR #26 (`hardening-h1-alert-quality`), green (1,058 passed), not yet reviewed. Done: O-71(f) market-wide double alert (3% duplicate rate 0.20 to 0; none at 4%), O-76 after-hours from today's close (golden regenerated, changes explained in PR). Not started: O-64(c), O-64(d), O-60(a), O-60(b), O-74 T3 rule (allowed; derive "alerted" from alert rows, `Story.alerted_tier` is never set), restart dedupe keys |
 | H2 runtime and ops | Draft PR #25 (`hardening-h2-runtime-ops`), green (1,048 passed). Done: faster fake-Mongo dedupe (outage test 98 s to 26 s). Not started: rest of test speed (`slow` marker, `make check-all`; `make check` still 6m22s), API before Mongo, O-72, O-64(e), O-71(g), review-3 items 1 to 5 |
 | Scheduled check-ins | Stopped (none pending) |
 | Consultant reviews | #10, #11 answered; #24 (full system) open, items fed into H1/H2 |
 
 ## How to resume
 
-1. `gh api repos/dannybud19/NewsEngine/pulls` to see open PRs (H1, H2).
+1. `gh api repos/dannybud19/NewsEngine/pulls` to see open PRs (H1 #26, H2 #25). Neither has been independently reviewed yet.
 2. For each: finish the NOT STARTED items listed in its PR comment, then independent review (separate agent, `make check` + `make secrets` + merge-tree), fix loop, merge only on `VERDICT: APPROVE`.
 3. Rules are unchanged: docs/ORCHESTRATION.md. Decisions: docs/DECISIONS.md (later rows win). Progress log: docs/PROGRESS.md.
 4. If running overnight again: chain 30-minute check-ins with send_later.
