@@ -1,0 +1,51 @@
+# NewsEngine make targets (the CI equivalent, BUILD_PLAN section 0.2)
+
+VENV   ?= .venv
+BIN    := $(VENV)/bin
+PY     := $(BIN)/python
+UV     := $(shell command -v uv 2>/dev/null || echo $(HOME)/.local/bin/uv)
+
+.PHONY: install lint format typecheck test test-integration check secrets run feed clean
+
+install:
+	@if [ -x "$(UV)" ]; then \
+		$(UV) venv $(VENV) && $(UV) pip install --python $(PY) -e ".[dev]"; \
+	else \
+		python3 -m venv $(VENV) && $(PY) -m pip install -U pip && $(PY) -m pip install -e ".[dev]"; \
+	fi
+
+lint:
+	$(BIN)/ruff check src tests scripts
+	$(BIN)/ruff format --check src tests scripts
+
+format:
+	$(BIN)/ruff check --fix src tests
+	$(BIN)/ruff format src tests
+
+typecheck:
+	$(BIN)/mypy src
+
+# Unit + contract(memory) tests, sockets disabled (D-23). Integration tests run separately
+# with loopback only; exit code 5 (no tests collected) is fine until P8 adds some.
+test:
+	$(BIN)/pytest -q -m "not integration" --disable-socket --allow-unix-socket \
+		--cov=newsengine --cov-report=term --cov-fail-under=85
+	$(MAKE) test-integration
+
+test-integration:
+	$(BIN)/pytest -q -m integration --allow-unix-socket --allow-hosts=127.0.0.1 -p no:cacheprovider \
+		|| [ $$? -eq 5 ]
+
+check: lint typecheck test
+
+secrets:
+	$(PY) scripts/check_secrets.py
+
+run:
+	$(PY) -m newsengine serve
+
+feed:
+	$(PY) -m newsengine feed
+
+clean:
+	rm -rf .pytest_cache .mypy_cache .ruff_cache .coverage htmlcov

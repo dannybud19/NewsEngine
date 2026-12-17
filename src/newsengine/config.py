@@ -1,0 +1,353 @@
+"""Settings: defaults < config.toml < .env < environment < init kwargs (ARCH 4.1) [D-09, O-32].
+
+- Non-secret overrides use the ``NE_`` prefix with ``__`` for nesting, e.g.
+  ``NE_PRICE__TRIGGER_PCT=5``.
+- Secrets use their standard unprefixed names (``FINNHUB_API_KEY`` ...) and are ``SecretStr``.
+  A missing secret never crashes start-up; the matching provider is simply disabled (D-02).
+- ``Settings.masked_dump()`` is the only way config is printed or logged.
+- Provider lists are plain strings, so a provider added later needs no schema change.
+"""
+
+from __future__ import annotations
+
+from contextvars import ContextVar
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+    TomlConfigSettingsSource,
+)
+
+DEFAULT_CONFIG_PATH = Path("config.toml")
+_toml_path: ContextVar[Path | None] = ContextVar("newsengine_toml_path", default=None)
+
+SECRET_FIELDS: tuple[str, ...] = (
+    "finnhub_api_key",
+    "alpaca_api_key_id",
+    "alpaca_api_secret_key",
+    "massive_api_key",
+    "sec_user_agent",
+    "anthropic_api_key",
+    "mongodb_uri",
+)
+MASK = "***"
+
+
+class _Section(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class AppSettings(_Section):
+    state_dir: str = "state"
+    recordings_dir: str = "data/recordings"
+    record: bool = True
+    seed: int = 17
+    log_level: str = "INFO"
+    log_json: bool = True
+
+
+class TickerConfig(_Section):
+    symbol: str
+    company: str
+    cik: str | None = None
+    aliases: list[str] = Field(default_factory=list)
+    ir_feeds: list[str] = Field(default_factory=list)
+
+    @field_validator("symbol")
+    @classmethod
+    def _upper(cls, v: str) -> str:
+        return v.strip().upper()
+
+
+DEFAULT_TICKERS: tuple[TickerConfig, ...] = (
+    TickerConfig(
+        symbol="NVDA",
+        company="NVIDIA Corporation",
+        cik="0001045810",
+        aliases=["Nvidia", "NVIDIA", "Jensen Huang"],
+        ir_feeds=["https://nvidianews.nvidia.com/cats/press_release.xml"],
+    ),
+    TickerConfig(
+        symbol="AAPL",
+        company="Apple Inc.",
+        cik="0000320193",
+        aliases=["Apple", "Tim Cook", "iPhone"],
+        ir_feeds=["https://www.apple.com/newsroom/rss-feed.rss"],
+    ),
+    TickerConfig(
+        symbol="MSFT",
+        company="Microsoft Corporation",
+        cik="0000789019",
+        aliases=["Microsoft", "Satya Nadella", "Azure"],
+    ),
+    TickerConfig(
+        symbol="GOOGL",
+        company="Alphabet Inc.",
+        cik="0001652044",
+        aliases=["GOOG", "Alphabet", "Google", "YouTube"],
+    ),
+    TickerConfig(
+        symbol="AMZN",
+        company="Amazon.com, Inc.",
+        cik="0001018724",
+        aliases=["Amazon", "AWS", "Andy Jassy"],
+        ir_feeds=["https://press.aboutamazon.com/.rss"],
+    ),
+)
+
+
+class MarketSettings(_Section):
+    tz: str = "America/New_York"
+    pre: str = "04:00"
+    post_end: str = "20:00"
+    early_close_post_end: str = "17:00"
+
+
+class QuietHoursSettings(_Section):
+    tz: str = "Europe/London"
+    work_days: list[int] = Field(default_factory=lambda: [1, 2, 3, 4, 5])  # ISO: Mon=1
+    start: str = "09:00"
+    end: str = "18:00"
+
+
+class PriceSettings(_Section):
+    trigger_pct: float = 4.0  # D-06
+    early_bar_pct: float = 1.5  # D-08, O-35
+    digest_pct: float = 2.5
+    ladder: list[float] = Field(default_factory=lambda: [4.0, 7.0, 10.0])  # O-13, O-24
+    rearm_below_pct: float = 3.0
+    confirm_polls: int = 2
+    extended_price_multiplier: float = 1.0
+    disagreement_pp: float = 0.5  # O-26
+    split_guard_pct: float = 40.0  # O-32
+    market_wide_min_tickers: int = 3  # O-24
+    market_wide_window_min: int = 10
+
+
+class ScoringSettings(_Section):
+    heavy_news: float = 55.0  # O-13
+    digest_news: float = 30.0
+    critical_min_confidence: float = 0.9
+    critical_min_tier1_outlets: int = 2
+    velocity_window_min: int = 30  # O-23
+    velocity_k: float = 2.0
+    relevance_min: float = 60.0
+    roundup_min_tickers: int = 3  # O-23
+
+
+class AlertSettings(_Section):
+    ticker_cooldown_min: int = 60  # O-13
+    max_interrupts_per_hour: int = 2
+    max_interrupts_per_day: int = 6
+    critical_news_interrupts: bool = True  # O-33
+    quiet_hours_breakthrough: list[str] = Field(default_factory=list)  # O-01
+    quiet_breakthrough_pct: float | None = None
+
+
+class ProviderLimit(_Section):
+    """Per-provider pacing, set to about 80% of each free tier [O-08]."""
+
+    per_minute: float | None = None
+    per_day: int | None = None
+
+
+class PriceProviders(_Section):
+    # O-20 minus Twelve Data (cut by consultant review 2; a 4th source can be appended later)
+    chain: list[str] = Field(default_factory=lambda: ["finnhub", "alpaca", "yfinance"])
+    regular_interval_s: int = 60
+    extended_interval_s: int = 60
+    sticky_s: int = 300  # O-26
+    stale_after_s: int = 180
+    limits: dict[str, ProviderLimit] = Field(
+        default_factory=lambda: {
+            "finnhub": ProviderLimit(per_minute=48),
+            "alpaca": ProviderLimit(per_minute=160),
+            "yfinance": ProviderLimit(per_minute=4),
+        }
+    )
+
+
+class NewsProviders(_Section):
+    primaries: list[str] = Field(default_factory=lambda: ["edgar", "ir_rss"])  # O-34
+    media_chain: list[str] = Field(
+        default_factory=lambda: ["finnhub_news", "massive_news", "yahoo_rss"]
+    )
+    fan_in: int = 2  # O-26
+    # GDELT cut by consultant review 2; Google News RSS does on-demand outlet counts.
+    enrichers: list[str] = Field(default_factory=lambda: ["google_news"])
+    limits: dict[str, ProviderLimit] = Field(
+        default_factory=lambda: {
+            "edgar": ProviderLimit(per_minute=300),
+            "finnhub_news": ProviderLimit(per_minute=48),
+            "massive_news": ProviderLimit(per_minute=4),
+            "google_news": ProviderLimit(per_minute=1),
+        }
+    )
+
+
+class ProvidersSettings(_Section):
+    price: PriceProviders = Field(default_factory=PriceProviders)
+    news: NewsProviders = Field(default_factory=NewsProviders)
+
+
+class ClusteringSettings(_Section):
+    embedder: str = "minilm"  # falls back to "hashing" with a warning (O-19)
+    # untuned starting points, calibrated by replay (O-31)
+    thresholds: dict[str, float] = Field(default_factory=lambda: {"minilm": 0.72, "hashing": 0.60})
+    idle_window_h: int = 24
+    max_window_h: int = 72
+    syndicated_jaccard: float = 0.80  # O-17
+
+
+class SummariserSettings(_Section):
+    model: str = "claude-sonnet-5-5"  # O-02
+    effort: str = "low"
+    max_tokens: int = 400
+    timeout_s: float = 30.0
+    pipeline_deadline_s: float = 8.0
+    max_articles: int = 8
+    max_words: int = 25
+    daily_budget_usd: float = 0.50  # O-03
+    monthly_budget_usd: float = 8.0
+    max_calls_per_day: int = 30  # O-28
+    max_per_story_per_day: int = 3
+
+
+class StorageSettings(_Section):
+    backend: Literal["memory", "mongo"] = "memory"
+    db: str = "newsengine"
+    snapshot_interval_s: int = 30
+
+
+class ApiSettings(_Section):
+    host: str = "127.0.0.1"  # O-05; Docker overrides to 0.0.0.0 inside the container (O-29)
+    port: int = 8787
+
+
+class RetentionSettings(_Section):
+    interval_min: int = 15
+
+
+class CorporateAction(_Section):
+    ticker: str
+    date: str
+    ratio: float
+
+
+class _KnownKeysOnly(PydanticBaseSettingsSource):
+    """Wraps the .env source and drops keys that are not settings, so a shared .env holding
+    other tools' variables does not trip ``extra="forbid"`` [consultant P1-G]. Typos inside
+    config.toml and init kwargs are still rejected."""
+
+    def __init__(self, settings_cls: type[BaseSettings], inner: PydanticBaseSettingsSource):
+        super().__init__(settings_cls)
+        self._inner = inner
+        allowed: set[str] = set()
+        for name, field in settings_cls.model_fields.items():
+            allowed.add(name)
+            alias = field.validation_alias
+            if isinstance(alias, AliasChoices):
+                allowed.update(str(c).lower() for c in alias.choices if isinstance(c, str))
+        self._allowed = allowed
+
+    def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
+        return None, field_name, False  # pragma: no cover (unused: __call__ is overridden)
+
+    def __call__(self) -> dict[str, Any]:
+        return {k: v for k, v in self._inner().items() if k.lower() in self._allowed}
+
+
+def _secret(env: str) -> Any:
+    # Read from the standard unprefixed env name; the field name also works as a kwarg.
+    return Field(default=None, validation_alias=AliasChoices(env, env.lower()))
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="NE_",
+        env_nested_delimiter="__",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="forbid",
+        populate_by_name=True,
+    )
+
+    app: AppSettings = Field(default_factory=AppSettings)
+    tickers: list[TickerConfig] = Field(default_factory=lambda: list(DEFAULT_TICKERS))
+    market: MarketSettings = Field(default_factory=MarketSettings)
+    quiet_hours: QuietHoursSettings = Field(default_factory=QuietHoursSettings)
+    price: PriceSettings = Field(default_factory=PriceSettings)
+    scoring: ScoringSettings = Field(default_factory=ScoringSettings)
+    alerts: AlertSettings = Field(default_factory=AlertSettings)
+    providers: ProvidersSettings = Field(default_factory=ProvidersSettings)
+    clustering: ClusteringSettings = Field(default_factory=ClusteringSettings)
+    summariser: SummariserSettings = Field(default_factory=SummariserSettings)
+    storage: StorageSettings = Field(default_factory=StorageSettings)
+    api: ApiSettings = Field(default_factory=ApiSettings)
+    retention: RetentionSettings = Field(default_factory=RetentionSettings)
+    corporate_actions: list[CorporateAction] = Field(default_factory=list)
+
+    # secrets (never logged, never in repr)
+    finnhub_api_key: SecretStr | None = _secret("FINNHUB_API_KEY")
+    alpaca_api_key_id: SecretStr | None = _secret("ALPACA_API_KEY_ID")
+    alpaca_api_secret_key: SecretStr | None = _secret("ALPACA_API_SECRET_KEY")
+    massive_api_key: SecretStr | None = _secret("MASSIVE_API_KEY")
+    sec_user_agent: SecretStr | None = _secret("SEC_USER_AGENT")
+    anthropic_api_key: SecretStr | None = _secret("ANTHROPIC_API_KEY")
+    mongodb_uri: SecretStr | None = _secret("MONGODB_URI")
+
+    @field_validator(*SECRET_FIELDS, mode="before")
+    @classmethod
+    def _blank_secret_is_none(cls, v: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        toml_file = _toml_path.get() or DEFAULT_CONFIG_PATH
+        toml_source = TomlConfigSettingsSource(settings_cls, toml_file=toml_file)
+        dotenv = _KnownKeysOnly(settings_cls, dotenv_settings)
+        return (init_settings, env_settings, dotenv, toml_source)
+
+    # ------------------------------------------------------------ helpers
+    @property
+    def symbols(self) -> list[str]:
+        return [t.symbol for t in self.tickers]
+
+    def ticker(self, symbol: str) -> TickerConfig | None:
+        sym = symbol.upper()
+        return next((t for t in self.tickers if t.symbol == sym), None)
+
+    def has_secret(self, name: str) -> bool:
+        value = getattr(self, name)
+        return isinstance(value, SecretStr) and bool(value.get_secret_value())
+
+    def masked_dump(self) -> dict[str, Any]:
+        """Effective config with every secret replaced by ``***`` (or None when unset)."""
+        data = self.model_dump(mode="python", exclude=set(SECRET_FIELDS))
+        for name in SECRET_FIELDS:
+            data[name] = MASK if self.has_secret(name) else None
+        return data
+
+
+def load_settings(toml_path: Path | None = None, **overrides: Any) -> Settings:
+    """Build settings from defaults, ``toml_path`` (default ``./config.toml``), ``.env``, the
+    environment, then ``overrides`` (highest priority). Pass ``_env_file=None`` to skip ``.env``.
+    """
+    token = _toml_path.set(Path(toml_path) if toml_path is not None else None)
+    try:
+        return Settings(**overrides)
+    finally:
+        _toml_path.reset(token)

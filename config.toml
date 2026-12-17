@@ -1,0 +1,129 @@
+# NewsEngine configuration (ARCH 4.1). Every value here can be overridden by an environment
+# variable with the NE_ prefix and __ for nesting, e.g. NE_PRICE__TRIGGER_PCT=5.
+# Secrets never go here: put them in .env (see .env.example).
+
+[app]
+state_dir = "state"
+recordings_dir = "data/recordings"
+record = true          # D-14: record every provider response for replay
+seed = 17              # O-06: deterministic jitter
+
+# D-01: the five watched stocks. O-32: GOOGL aliases include GOOG, Alphabet, Google.
+[[tickers]]
+symbol = "NVDA"
+company = "NVIDIA Corporation"
+cik = "0001045810"
+aliases = ["Nvidia", "NVIDIA", "Jensen Huang"]
+ir_feeds = ["https://nvidianews.nvidia.com/cats/press_release.xml"]
+
+[[tickers]]
+symbol = "AAPL"
+company = "Apple Inc."
+cik = "0000320193"
+aliases = ["Apple", "Tim Cook", "iPhone"]
+ir_feeds = ["https://www.apple.com/newsroom/rss-feed.rss"]
+
+[[tickers]]
+symbol = "MSFT"
+company = "Microsoft Corporation"
+cik = "0000789019"
+aliases = ["Microsoft", "Satya Nadella", "Azure"]
+
+[[tickers]]
+symbol = "GOOGL"
+company = "Alphabet Inc."
+cik = "0001652044"
+aliases = ["GOOG", "Alphabet", "Google", "YouTube"]
+
+[[tickers]]
+symbol = "AMZN"
+company = "Amazon.com, Inc."
+cik = "0001018724"
+aliases = ["Amazon", "AWS", "Andy Jassy"]
+ir_feeds = ["https://press.aboutamazon.com/.rss"]
+
+[market]               # D-16, O-10
+tz = "America/New_York"
+pre = "04:00"
+post_end = "20:00"
+early_close_post_end = "17:00"
+
+[quiet_hours]          # D-17: outside these, items roll into the digest
+tz = "Europe/London"
+work_days = [1, 2, 3, 4, 5]
+start = "09:00"
+end = "18:00"
+
+[price]
+trigger_pct = 4.0      # D-06
+early_bar_pct = 1.5    # D-08, measured since the news was first seen (O-35)
+digest_pct = 2.5
+ladder = [4.0, 7.0, 10.0]
+rearm_below_pct = 3.0
+confirm_polls = 2
+extended_price_multiplier = 1.0
+disagreement_pp = 0.5
+split_guard_pct = 40.0
+market_wide_min_tickers = 3
+market_wide_window_min = 10
+
+[scoring]              # O-13, O-23
+heavy_news = 55.0
+digest_news = 30.0
+critical_min_confidence = 0.9
+critical_min_tier1_outlets = 2
+velocity_window_min = 30
+velocity_k = 2.0
+relevance_min = 60.0
+roundup_min_tickers = 3
+
+[alerts]               # O-01, O-13, O-33
+ticker_cooldown_min = 60
+max_interrupts_per_hour = 2
+max_interrupts_per_day = 6
+critical_news_interrupts = true
+quiet_hours_breakthrough = []
+
+[providers.price]      # O-20 (Twelve Data cut in consultant review 2)
+chain = ["finnhub", "alpaca", "yfinance"]
+regular_interval_s = 60
+extended_interval_s = 60
+sticky_s = 300
+stale_after_s = 180
+
+[providers.news]       # O-34 (GDELT cut in consultant review 2)
+primaries = ["edgar", "ir_rss"]
+media_chain = ["finnhub_news", "massive_news", "yahoo_rss"]
+fan_in = 2
+enrichers = ["google_news"]
+
+[clustering]           # O-17, O-19, O-31
+embedder = "minilm"
+idle_window_h = 24
+max_window_h = 72
+syndicated_jaccard = 0.80
+
+[summariser]           # D-13, O-02, O-03, O-28
+model = "claude-sonnet-5-5"
+effort = "low"
+max_tokens = 400
+timeout_s = 30.0
+pipeline_deadline_s = 8.0
+max_articles = 8
+max_words = 25
+daily_budget_usd = 0.50
+monthly_budget_usd = 8.0
+max_calls_per_day = 30
+max_per_story_per_day = 3
+
+[storage]              # D-11, O-12
+backend = "memory"
+db = "newsengine"
+snapshot_interval_s = 30
+
+[api]                  # O-05, O-29
+host = "127.0.0.1"
+port = 8787
+
+[retention]            # D-12
+interval_min = 15
