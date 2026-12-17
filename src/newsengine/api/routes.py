@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse
 
 from newsengine.api.schemas import (
     AlertPage,
+    DigestView,
     HealthStatus,
     StoryPage,
     TickerDetail,
@@ -115,8 +116,8 @@ async def alerts(
     return AlertPage(items=rows, count=len(rows), next_after_seq=nxt)
 
 
-@router.get("/digest", response_model=Digest)
-async def digest(request: Request, since: datetime | None = None) -> Digest:
+@router.get("/digest", response_model=DigestView)
+async def digest(request: Request, since: datetime | None = None) -> DigestView:
     return await _views(request).digest(since)
 
 

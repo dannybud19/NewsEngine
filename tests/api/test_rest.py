@@ -298,3 +298,23 @@ async def test_lifespan_builds_and_stops_engine(clean_env: Path) -> None:
         assert len(rows) == 5 and all(r["price"] is None and r["stale"] for r in rows)
     assert not eng.running
     assert (clean_env / "state" / "last_known.json").exists()  # saved on shutdown
+
+
+async def test_empty_digest_says_why() -> None:
+    _, _, eng = await _running(minutes=1)
+    async with _client(eng) as c:
+        d = (await c.get("/digest")).json()
+    assert d["items"] == [] and d["note"].startswith("nothing pending since")
+    assert "no digest-tier items" in d["note"]
+    # a digest row whose story was then pushed: left out, and the note says so
+    row = _alert(0, Tier.DIGEST, seq=None).model_copy(update={"story_id": "st_x"})
+    row.ladder_level = None
+    push = _alert(1, Tier.INTERRUPT, seq=1).model_copy(update={"story_id": "st_x"})
+    push.ladder_level = None
+    await eng.store.add_alert(row)
+    await eng.store.add_alert(push)
+    async with _client(eng) as c:
+        d = await c.get("/digest", params={"since": (START - timedelta(hours=1)).isoformat()})
+    body = d.json()
+    assert body["items"] == [] and "already pushed" in body["note"]
+    await eng.stop()

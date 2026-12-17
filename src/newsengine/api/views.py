@@ -12,10 +12,9 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from newsengine.alerts.composer import SESSION_SHORT
-from newsengine.api.schemas import StoryView, TickerDetail, TickerView
+from newsengine.api.schemas import DigestView, StoryView, TickerDetail, TickerView
 from newsengine.models import (
     Alert,
-    Digest,
     Freshness,
     LatestPrice,
     ReasonStatus,
@@ -172,7 +171,23 @@ class Views:
         )
 
     # ------------------------------------------------------------ digest
-    async def digest(self, since: datetime | None, now: datetime | None = None) -> Digest:
-        """Built on demand from stored digest rows; stamps nothing, never calls Claude."""
+    async def digest(self, since: datetime | None, now: datetime | None = None) -> DigestView:
+        """Built on demand from stored digest rows; stamps nothing, never calls Claude. An
+        empty digest says why, so an empty list is never a silent mystery."""
         now = now or self.clock.now()
-        return await self.engine.digest_builder.preview(since, now)
+        d = await self.engine.digest_builder.preview(since, now)
+        note = None
+        if not d.items:
+            frm = (since or d.window_from).isoformat()
+            rows = await self.store.alerts(
+                since=since, tiers=[Tier.DIGEST, Tier.DIGEST_PRIORITY], limit=10_000
+            )
+            rows = [r for r in rows if r.created_at <= now]
+            if rows:
+                note = (
+                    f"nothing pending since {frm}: {len(rows)} digest row(s) left out because "
+                    "their story was already pushed as an alert"
+                )
+            else:
+                note = f"nothing pending since {frm}: no digest-tier items"
+        return DigestView(**d.model_dump(), note=note)

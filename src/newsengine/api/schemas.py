@@ -13,7 +13,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from newsengine.models import Alert, Corroboration, Session, StoryStatus, Tier
+from newsengine.models import Alert, Corroboration, Digest, Session, StoryStatus, Tier
 from newsengine.taxonomy import EventType
 
 
@@ -94,3 +94,9 @@ class HealthStatus(BaseModel):
     tickers: list[dict[str, Any]]
     store: dict[str, Any]
     summariser: dict[str, Any]
+
+
+class DigestView(Digest):
+    """``GET /digest``: the digest plus, when it is empty, why (``note``)."""
+
+    note: str | None = None
