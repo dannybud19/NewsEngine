@@ -105,3 +105,28 @@ async def test_seq_continues_after_restart(fake_clock: FakeClock, tmp_path: Path
     assert (await bus2.publish("t", {})).seq == 4
     older = await bus2.since(1)  # ring is empty after restart: served from the log
     assert older is not None and [e.seq for e in older] == [2, 3, 4]
+
+
+async def test_unsubscribe_wakes_blocked_reader(fake_clock: FakeClock) -> None:
+    bus = EventBus(MemoryEventLog(), fake_clock)
+    sub = bus.subscribe()
+    await bus.publish("alert", {"i": 1})
+    assert (await sub.get()).seq == 1
+    reader = asyncio.ensure_future(sub.get())  # blocks on an empty queue
+    await asyncio.sleep(0)
+    assert not reader.done()
+    bus.unsubscribe(sub)
+    with pytest.raises(SubscriberLagged):
+        await asyncio.wait_for(reader, timeout=1)
+    assert sub.closed and sub.last_seq == 1
+    with pytest.raises(SubscriberLagged):
+        await sub.get()
+
+
+async def test_unsubscribe_with_full_queue_drains_then_stops(fake_clock: FakeClock) -> None:
+    bus = EventBus(MemoryEventLog(), fake_clock, queue_size=2)
+    sub = bus.subscribe()
+    await bus.publish("a", {})
+    await bus.publish("b", {})
+    bus.unsubscribe(sub)  # queue full: no room for the sentinel, reader is not blocked
+    assert [e.seq async for e in sub] == [1, 2]

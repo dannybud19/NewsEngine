@@ -13,6 +13,7 @@ Mongo is down.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections import deque
 from collections.abc import AsyncIterator
 from typing import Any
@@ -28,7 +29,8 @@ class SubscriberLagged(Exception):
 
 class Subscriber:
     def __init__(self, queue_size: int) -> None:
-        self.queue: asyncio.Queue[BusEvent] = asyncio.Queue(maxsize=queue_size)
+        # ``None`` is the close sentinel put by ``unsubscribe`` to wake a blocked reader
+        self.queue: asyncio.Queue[BusEvent | None] = asyncio.Queue(maxsize=queue_size)
         self.lagged = False
         self.closed = False
         self.last_seq = 0
@@ -47,6 +49,8 @@ class Subscriber:
         if self.queue.empty() and (self.lagged or self.closed):
             raise SubscriberLagged(f"resume from seq {self.last_seq}")
         ev = await self.queue.get()
+        if ev is None:
+            raise SubscriberLagged(f"unsubscribed; resume from seq {self.last_seq}")
         self.last_seq = ev.seq
         return ev
 
@@ -55,8 +59,16 @@ class Subscriber:
             ev = self.queue.get_nowait()
         except asyncio.QueueEmpty:
             return None
-        self.last_seq = ev.seq
+        if ev is not None:
+            self.last_seq = ev.seq
         return ev
+
+    def _close(self) -> None:
+        """Mark closed and wake a reader blocked in :meth:`get`. If the queue is full the
+        reader is not blocked, and it sees ``closed`` once it has drained the queue."""
+        self.closed = True
+        with contextlib.suppress(asyncio.QueueFull):
+            self.queue.put_nowait(None)
 
     async def __aiter__(self) -> AsyncIterator[BusEvent]:
         while True:
@@ -106,7 +118,7 @@ class EventBus:
         return sub
 
     def unsubscribe(self, sub: Subscriber) -> None:
-        sub.closed = True
+        sub._close()
         if sub in self._subs:
             self._subs.remove(sub)
 
