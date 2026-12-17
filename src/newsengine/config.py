@@ -126,6 +126,8 @@ class PriceSettings(_Section):
     split_guard_pct: float = 40.0  # O-32
     market_wide_min_tickers: int = 3  # O-24
     market_wide_window_min: int = 10
+    market_wide_peer_frac: float = 0.75  # O-50: peers count past 0.75 x trigger
+    price_only_hold_polls: int = 1  # O-40: confirm poll before a price-only alert pushes
 
 
 class ScoringSettings(_Section):
@@ -146,6 +148,8 @@ class AlertSettings(_Section):
     critical_news_interrupts: bool = True  # O-33
     quiet_hours_breakthrough: list[str] = Field(default_factory=list)  # O-01
     quiet_breakthrough_pct: float | None = None
+    # O-40, O-49: ladder steps >= this and confirmed critical news skip the hourly and daily cap
+    hourly_cap_exempt_ladder_pct: float = 7.0
 
 
 class ProviderLimit(_Section):

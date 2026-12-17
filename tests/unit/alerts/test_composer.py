@@ -140,7 +140,9 @@ async def test_numbers_from_code(fake_clock: FakeClock) -> None:
     assert alert.direction is Direction.DOWN
     assert alert.reason_status is ReasonStatus.SUMMARISED
     assert alert.news_ref_price == 131.0 and alert.move_since_news_pct == -2.0
-    assert alert.id.startswith("al_") and alert.dedupe_key == "news_and_move|story-1|interrupt"
+    # a ladder row with a story attached keeps the ladder key family (ARCH 4.3 table, P6a)
+    assert alert.id.startswith("al_")
+    assert alert.dedupe_key == "news_and_move|NVDA|ladder:4|down|arm:0|2026-12-17"
     assert fake.requests[0].company == "NVIDIA"
     assert fake.requests[0].move_pct == -5.2
 
