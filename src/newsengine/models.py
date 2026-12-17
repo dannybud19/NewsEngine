@@ -445,8 +445,9 @@ class Alert(_Mutable):
         """Same key = same alert; ``Store.add_alert`` refuses a second one [consultant P1-B].
 
         - story alerts with no ladder level [O-52]: ``{kind}|{story_id}|{tier}``. No day: a
-          story that runs from after-hours into the next pre-market is still one story. A DIGEST row can later be
-          upgraded to an INTERRUPT row; the P6 gates decide whether that is allowed.
+          story that runs from after-hours into the next pre-market is still one story. A
+          DIGEST row can later be upgraded to an INTERRUPT row; the P6 gates decide whether
+          that is allowed.
         - price ladder [O-51]: ``{kind}|{tickers}|ladder:{level}|{direction}|arm:{n}|{day}``,
           where ``arm`` counts re-arms (move fell back under 3%), so a second 4% move the same
           day after a re-arm is a new alert. Any alert with a ``ladder_level`` uses this
