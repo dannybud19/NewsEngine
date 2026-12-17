@@ -33,11 +33,14 @@ import gzip
 import hashlib
 import json
 import shutil
-from collections.abc import Iterable, Sequence
+import tomllib
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
 
 from newsengine.bus.log import MemoryEventLog
 from newsengine.clock import FakeClock
@@ -75,6 +78,37 @@ REPLAYABLE: dict[str, tuple[str, ...]] = {
 
 class ReplayError(RuntimeError):
     """Nothing to replay (no folder, no recordings)."""
+
+
+class ReplaySettings(Settings):
+    """Settings from init values only: no environment, no ``.env``, no implicit TOML. A
+    replay's config is exactly what its TOML file says, so a stray ``NE_PRICE__TRIGGER_PCT``
+    or an exported key can never change a run or make base and trial identical."""
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (init_settings,)
+
+
+def settings_from_toml(path: Path | None) -> Settings:
+    """Defaults < ``path`` and nothing else. ``None`` or a missing ``./config.toml`` default
+    gives the built-in defaults."""
+    if path is None:
+        return ReplaySettings()
+    with Path(path).open("rb") as f:
+        return ReplaySettings(**tomllib.load(f))
+
+
+def env_overrides(environ: Mapping[str, str]) -> list[str]:
+    """``NE_*`` variables a live run would apply but a replay ignores (for a warning)."""
+    return sorted(k for k in environ if k.upper().startswith("NE_"))
 
 
 # ------------------------------------------------------------------ inputs
@@ -132,12 +166,14 @@ def replay_settings(settings: Settings, present: Iterable[str]) -> Settings:
     for name in sorted(have):
         for secret in REPLAYABLE[name]:
             data[secret] = PLACEHOLDER
-    return Settings(_env_file=None, **data)
+    return ReplaySettings(**data)
 
 
 def effective_config(settings: Settings) -> str:
-    """Canonical JSON of the effective config (secrets masked): what ``config_hash`` hashes."""
-    return json.dumps(settings.masked_dump(), sort_keys=True, indent=2, default=str) + "\n"
+    """Canonical JSON of the effective config values, secrets left out entirely (not even
+    "set"/"unset"): what ``config_hash`` hashes, so exported keys never change it."""
+    data = settings.model_dump(mode="json", exclude=set(SECRET_FIELDS))
+    return json.dumps(data, sort_keys=True, indent=2, default=str) + "\n"
 
 
 def config_hash(settings: Settings) -> str:

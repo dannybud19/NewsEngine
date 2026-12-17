@@ -272,6 +272,28 @@ def _replay_sources(
     return name, [(d.isoformat(), root / d.isoformat()) for d in days]
 
 
+def _default_config() -> Settings:
+    """``./config.toml`` if present, else the defaults; never the environment."""
+    from newsengine.replay.runner import settings_from_toml
+
+    default = Path("config.toml")
+    return settings_from_toml(default if default.is_file() else None)
+
+
+def _warn_env_overrides(cmd: str) -> None:
+    import os
+
+    from newsengine.replay.runner import env_overrides
+
+    names = env_overrides(os.environ)
+    if names:
+        print(
+            f"WARNING {cmd}: ignoring environment overrides {', '.join(names)}: "
+            "replays use the TOML config files only",
+            file=sys.stderr,
+        )
+
+
 def _labels(args: argparse.Namespace) -> list[Any] | None:
     from newsengine.replay.labels import load_labels
 
@@ -287,7 +309,8 @@ async def replay_cmd(args: argparse.Namespace) -> int:
         args.base, args.trial = args.compare
         args.overrides = []
         return await compare_cmd(args, configured=True)
-    settings = load_config(args.config) if args.config else load_settings(None, _env_file=None)
+    _warn_env_overrides(args.cmd)
+    settings = load_config(args.config) if args.config else _default_config()
     name, sources = _replay_sources(args, settings)
     out = args.out or Path("runs") / name.replace("..", "_")
     try:
@@ -311,7 +334,9 @@ async def compare_cmd(args: argparse.Namespace, *, configured: bool = False) -> 
 
     if not configured:
         configure_logging(args.log_level, json=False)
-    base = load_config(args.base) if args.base else load_settings(None, _env_file=None)
+    if not configured:
+        _warn_env_overrides(args.cmd)
+    base = load_config(args.base) if args.base else _default_config()
     trial: Path | Settings
     if args.trial is not None:
         trial = args.trial
