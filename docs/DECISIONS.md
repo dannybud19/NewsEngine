@@ -45,3 +45,5 @@ Every decision, who made it, and why. `D-xx` = decided by Danny in the planning 
 | O-08 | Resilience libs | aiolimiter per provider at ~80% of free limit, tenacity retries (timeouts/5xx), own circuit breaker, scored failover chain with hysteresis, persisted daily quota counters | Availability first (D-02, D-05) |
 | O-09 | Sleep/wake | Heartbeat detects gaps; on wake backfill from last-fetched marks, build digest, no live alerts for backfilled items | D-10 |
 | O-10 | Calendar | pandas_market_calendars behind own wrapper; store UTC, sessions in New York time, quiet hours in London time; DST tests | Research #6 and #8 |
+| O-11 | Mongo driver | PyMongo `AsyncMongoClient` (pymongo>=4.13,<5); Motor is end-of-life | Research #5 |
+| O-12 | Storage shape | `Store` protocol with `InMemoryStore` (default in tests/offline) and `MongoStore`; raw ticks in a 14-day time series; bars and news in normal collections; retention job in Python steps T0..T5; url+headline+one-line summary never removed (schema validator enforces) | D-11, D-12, D-23 |
