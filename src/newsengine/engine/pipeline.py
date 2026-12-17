@@ -45,12 +45,12 @@ from newsengine import __version__
 from newsengine.alerts.composer import AlertComposer, PriceStateLike
 from newsengine.bus.bus import EventBus
 from newsengine.bus.log import EventLog, MemoryEventLog, SqliteEventLog
-from newsengine.clock import Clock, sleep_until
+from newsengine.clock import Clock
 from newsengine.cluster.clusterer import Clusterer
 from newsengine.cluster.embedder import Embedder, make_embedder
 from newsengine.config import Settings
 from newsengine.digest.builder import DigestBuilder
-from newsengine.engine.backfill import Backfiller, BackfillReport
+from newsengine.engine.backfill import Backfiller, BackfillOffline, BackfillReport
 from newsengine.engine.factory import (
     PROVIDER_HOSTS,
     LimitedEnricher,
@@ -105,7 +105,9 @@ log = get_logger(__name__)
 PRICE_WATERMARK_KEY = "price:poll"
 NAP_CHUNK_S = 5.0  # O-30: sleeps never longer than 5 s
 NEWS_MAX_NAP = timedelta(seconds=60)
-MIN_NAP = timedelta(seconds=1)  # a loop always sleeps a little, so it can never spin
+MIN_NAP = timedelta(seconds=1)
+OUTAGE_BACKFILL_S = 300.0  # an outage longer than this is backfilled on reconnect
+CATCHUP_MAX_BACKOFF_S = 300.0  # a loop always sleeps a little, so it can never spin
 SWEEP_EVERY = timedelta(minutes=10)
 SUMMARY_SWEEP_EVERY = timedelta(seconds=60)
 SUMMARY_SWEEP_LOOKBACK = timedelta(hours=2)
@@ -275,6 +277,8 @@ class Engine:
         self._lock = asyncio.Lock()
         self._catchup: CatchUp | None = None
         self._catchup_event = asyncio.Event()
+        self._catchup_retry_at: datetime | None = None
+        self._catchup_failures = 0
         self._fingerprints: dict[str, tuple[Any, ...]] = {}
         self._fsp_at: dict[str, datetime] = {}  # story id -> first_seen its price belongs to
         self._stale: dict[str, bool] = {}
@@ -348,6 +352,11 @@ class Engine:
 
     def _on_netgate(self, kind: str, payload: dict[str, Any]) -> None:
         self._spawn(self.bus.publish("status", {"kind": kind, **payload}))
+        if kind == "online" and float(payload.get("down_s") or 0.0) > OUTAGE_BACKFILL_S:
+            # a long Wi-Fi outage is a gap like a sleep: backfill it before polling on
+            self._request_catch_up(
+                CatchUp(DigestReason.RECONNECT, self.clock.now(), float(payload["down_s"]))
+            )
 
     def _on_price_event(self, kind: str, payload: dict[str, Any]) -> None:
         if kind in ("price_provider_changed", "price_disagreement", "prev_close_mismatch"):
@@ -510,68 +519,86 @@ class Engine:
 
     # ================================================================ wake and catch-up
     def _request_catch_up(self, req: CatchUp) -> None:
-        self._catchup = req
+        """A pending catch-up is kept (its gap starts at the same price watermark)."""
+        if self._catchup is None:
+            self._catchup = req
+            self._catchup_retry_at = None
         self._catchup_event.set()
 
     async def _on_wake(self, ev: WakeEvent) -> None:
         self._request_catch_up(CatchUp(DigestReason.WAKE, ev.at, ev.gap_s))
 
-    async def _await_network(self, max_s: float) -> bool:
-        """After a wake: wait (at most ``max_s``) until a probe answers [O-43]."""
-        if not self.providers.price:
-            return True
-        if self.netgate.offline:
-            try:
-                await self.clock.wait_for(self.netgate.wait_online(), max_s)
-                return True
-            except TimeoutError:
-                return False
-        deadline = self.clock.now() + timedelta(seconds=max_s)
-        delay = 2.0
-        while True:
-            if await self.netgate.probe_once():
-                return True
-            now = self.clock.now()
-            if now >= deadline:
-                log.warning("wake.network_not_back", waited_s=max_s)
-                return False
-            await sleep_until(self.clock, min(deadline, now + timedelta(seconds=delay)))
-            delay = min(delay * 2, self.settings.network.offline_probe_interval_s)
-
     async def process_catch_up(self) -> BackfillReport | None:
-        """Run a pending wake or restart catch-up. Call with the ingest lock held."""
+        """Run a pending wake, restart or reconnect catch-up. Call with the ingest lock held.
+
+        The request is cleared only when the backfill and the digest are done: while the
+        network is down (the gate went offline during the fetch) or after any error, it
+        stays pending and the live pollers stand aside, so gap items are never ingested as
+        live news and the gap is never skipped [D-10, O-09, O-43]. Errors retry with
+        backoff (5 s doubling to 5 min)."""
         await self.heartbeat.check()
         req = self._catchup
-        if req is None:
+        if req is None or self.netgate.offline:
             return None
-        self._catchup = None
-        if req.reason is DigestReason.WAKE:
-            await self._await_network(self.settings.network.wake_probe_max_s)
         now = self.clock.now()
+        if self._catchup_retry_at is not None and now < self._catchup_retry_at:
+            return None
         report = None
         since = self.last_price_poll
-        if since is not None and now - since > self.backfill_min_gap:
-            report = await self.backfiller.run(since, now)
-            self.last_backfill = report
-        # the digest goes out before live polling judges the current state, so a backfilled
-        # story is "digested" and cannot also push in the same minute [O-41]
-        await self.digest_if_due(
-            self.clock.now(),
-            woke=req.reason is DigestReason.WAKE,
-            restarted=req.reason is DigestReason.RESTART,
-        )
+        try:
+            if since is not None and now - since > self.backfill_min_gap:
+                report = await self.backfiller.run(since, now)
+                self.last_backfill = report
+            # the digest goes out before live polling judges the current state, so a
+            # backfilled story is "digested" and cannot also push in the same minute [O-41]
+            await self.digest_if_due(
+                self.clock.now(),
+                woke=req.reason in (DigestReason.WAKE, DigestReason.RECONNECT),
+                restarted=req.reason is DigestReason.RESTART,
+                reason=req.reason,
+            )
+        except BackfillOffline as exc:
+            log.warning("engine.catch_up_offline", reason=req.reason.value, detail=str(exc))
+            return None  # pending; the price loop waits on the gate, then we run again
+        except Exception as exc:
+            self._catchup_failures += 1
+            delay = min(CATCHUP_MAX_BACKOFF_S, 5.0 * 2 ** (self._catchup_failures - 1))
+            self._catchup_retry_at = self.clock.now() + timedelta(seconds=delay)
+            log.error(
+                "engine.catch_up_failed",
+                reason=req.reason.value,
+                error=type(exc).__name__,
+                detail=str(exc)[:300],
+                retry_in_s=delay,
+            )
+            return None
+        self._catchup = None
+        self._catchup_failures = 0
+        self._catchup_retry_at = None
+        if report is not None:
+            # the gap is covered: the price watermark moves to the end of the backfill
+            self.last_price_poll = report.until
         log.info("engine.caught_up", reason=req.reason.value, backfilled=report is not None)
         return report
 
+    async def _wait_catch_up(self) -> None:
+        """While a catch-up is pending: wait for the network when it is down, else nap."""
+        if self.netgate.offline:
+            await self.netgate.wait_online()  # probes every 10 s [O-43]
+        else:
+            await self.clock.sleep(NAP_CHUNK_S)
+
     async def _catch_up_loop(self) -> None:
         """Runs catch-ups promptly even while the market is closed (pollers asleep). Woken
-        by the wake detector or by start-up, never by polling."""
+        by the wake detector, a reconnect or start-up, never by polling; retries until done."""
         while True:
             await self._catchup_event.wait()
             self._catchup_event.clear()
-            if self._catchup is not None:
+            while self._catchup is not None:
                 async with self._lock:
                     await self.process_catch_up()
+                if self._catchup is not None:
+                    await self._wait_catch_up()
 
     async def _nap_until(self, t: datetime) -> None:
         """Sleep until ``t`` in chunks of <= 5 s [O-30]; return early on a wake."""
@@ -592,9 +619,13 @@ class Engine:
                 continue
             async with self._lock:
                 await self.process_catch_up()
+                pending = self._catchup is not None
                 now = self.clock.now()
-                if self.price_poller.due_now(now):
+                if not pending and self.price_poller.due_now(now):
                     await self.poll_prices(now)
+            if pending:  # no live poll may jump the gap before it is backfilled
+                await self._wait_catch_up()
+                continue
             now = self.clock.now()
             await self._nap_until(max(self.price_poller.next_due(now), now + MIN_NAP))
 
@@ -648,10 +679,11 @@ class Engine:
             if not self.netgate.offline:
                 async with self._lock:
                     await self.process_catch_up()
-                    now = self.clock.now()
-                    async with self.netgate.cycle():
-                        articles = await self.news_poller.tick(now)
-                    await self.on_news(articles, now)
+                    if self._catchup is None:  # gap news is backfill, never live
+                        now = self.clock.now()
+                        async with self.netgate.cycle():
+                            articles = await self.news_poller.tick(now)
+                        await self.on_news(articles, now)
                 if self.enrichment is not None:
                     self.enrichment.schedule_rechecks(now)
             now = self.clock.now()
@@ -910,11 +942,18 @@ class Engine:
         return digest
 
     async def digest_if_due(
-        self, now: datetime, *, woke: bool = False, restarted: bool = False
+        self,
+        now: datetime,
+        *,
+        woke: bool = False,
+        restarted: bool = False,
+        reason: DigestReason | None = None,
     ) -> Digest | None:
         pending = await self.digest_builder.pending_count(self._digest_since(now), now)
-        reason = self.digest_builder.due(now, self.last_digest_at, pending, woke, restarted)
-        if reason is None:
+        due = self.digest_builder.due(now, self.last_digest_at, pending, woke, restarted)
+        if due is not None and reason is DigestReason.RECONNECT:
+            due = reason.value
+        if due is None:
             # nothing pending: still move the work-start marker past today's 09:00
             if (
                 not self.quiet.is_quiet(now)
@@ -923,7 +962,7 @@ class Engine:
             ):
                 self.last_digest_at = now
             return None
-        return await self.build_digest(reason)
+        return await self.build_digest(due)
 
     async def _digest_loop(self) -> None:
         while True:

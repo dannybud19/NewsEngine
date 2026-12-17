@@ -6,8 +6,8 @@ from datetime import timedelta
 from urllib.parse import parse_qs
 
 from newsengine.clock import FakeClock
-from newsengine.models import AlertKind, Tier
-from tests.fakes.market import FakeMarket, bus_events, engine_settings, et, make_engine
+from newsengine.models import AlertKind, BreakerState, Tier
+from tests.fakes.market import FakeMarket, FakeNews, bus_events, engine_settings, et, make_engine
 
 START = et(2026, 12, 16, 9, 30)  # 14:30 UK, inside the work window
 
@@ -119,3 +119,100 @@ async def test_short_gap_wakes_but_is_not_backfilled() -> None:
     assert eng.last_backfill is None  # type: ignore[attr-defined]
     assert not any(k.endswith("/bars") for k in market.calls)
     await eng.stop()  # type: ignore[attr-defined]
+
+
+async def test_wake_with_network_down_keeps_catch_up_until_online() -> None:
+    """3 h sleep with a +5% spike and gap news; every host still down for 3 min after the
+    wake. The catch-up waits for the network, the gate goes offline then online, no
+    breaker opens, and the gap reaches the wake digest as backfill, never as live news
+    [D-10, O-09, O-43]."""
+    clock = FakeClock(START)
+    market = FakeMarket(clock)
+    for hh, mm, mv in [(9, 0, 0.2), (11, 0, 5.0), (11, 30, 0.5)]:
+        market.set_move("NVDA", et(2026, 12, 16, hh, mm), mv)
+    for i, (src, title) in enumerate(
+        [
+            ("Reuters", "Nvidia preliminary quarterly revenue beats estimates"),
+            ("Bloomberg", "Nvidia says quarterly revenue came in above estimates"),
+            ("CNBC", "Nvidia preliminary earnings beat analyst estimates"),
+        ]
+    ):
+        market.add_news(
+            FakeNews("NVDA", et(2026, 12, 16, 11, 0), title, f"https://{src.lower()}.com/n{i}", src)
+        )
+    eng = make_engine(clock, market)
+    await eng.start()
+    await clock.run_until(et(2026, 12, 16, 9, 40))
+    wake = clock.now() + timedelta(hours=3)
+    market.down_windows.append((wake - timedelta(hours=4), wake + timedelta(minutes=3)))
+    clock.advance(3 * 3600, sleep_gap=True)
+    await clock.run_until(wake + timedelta(seconds=150))
+    assert eng.netgate.offline and eng._catchup is not None  # still pending
+    assert await bus_events(eng, "digest") == []
+    await clock.run_until(wake + timedelta(minutes=15))
+
+    for st in [*eng.price_chain.status(), *eng.news_chain.status()]:
+        assert st.breaker is BreakerState.CLOSED, st
+    kinds = [e.payload["kind"] for e in await bus_events(eng, "status")]
+    assert kinds.count("offline") == 1 and kinds.count("online") == 1
+    assert kinds.index("offline") < kinds.index("online")
+    assert eng._catchup is None
+    rep = eng.last_backfill
+    assert rep is not None and rep.bars > 0 and rep.articles == 3 and rep.rows >= 1
+    digests = await bus_events(eng, "digest")
+    assert len(digests) == 1 and digests[0].payload["reason"] == "wake"
+    assert digests[0].payload["items"]
+    assert await bus_events(eng, "alert", "alert_deferred") == []  # nothing pushed live
+    rows = await eng.store.alerts(limit=100)
+    assert rows and all(r.is_backfill for r in rows)
+    await eng.stop()
+
+
+async def test_backfill_error_keeps_catch_up_and_retries() -> None:
+    clock = FakeClock(START)
+    market = FakeMarket(clock)
+    market.set_move("NVDA", et(2026, 12, 16, 9, 0), 0.2)
+    market.set_move("NVDA", et(2026, 12, 16, 11, 0), 5.0)
+    market.set_move("NVDA", et(2026, 12, 16, 11, 30), 0.5)
+    eng = make_engine(clock, market)
+    real = eng.backfiller.run
+    calls: list[object] = []
+
+    async def flaky(since: object, until: object) -> object:
+        calls.append(until)
+        if len(calls) == 1:
+            raise RuntimeError("clusterer blew up")
+        return await real(since, until)  # type: ignore[arg-type]
+
+    eng.backfiller.run = flaky  # type: ignore[method-assign]
+    await eng.start()
+    await clock.run_until(et(2026, 12, 16, 9, 40))
+    clock.advance(3 * 3600, sleep_gap=True)
+    await clock.run_until(clock.now() + timedelta(minutes=5))
+    assert len(calls) == 2  # failed once, retried after the backoff
+    assert eng._catchup is None and eng.last_backfill is not None
+    digests = await bus_events(eng, "digest")
+    assert len(digests) == 1 and digests[0].payload["reason"] == "wake"
+    assert await bus_events(eng, "alert") == []
+    await eng.stop()
+
+
+async def test_long_outage_is_backfilled_on_reconnect() -> None:
+    """Not a sleep: the Wi-Fi drops for 20 min while a +5% spike comes and goes. On
+    reconnect the gap is backfilled into a digest, never pushed live."""
+    clock = FakeClock(START)
+    market = FakeMarket(clock)
+    market.set_move("NVDA", et(2026, 12, 16, 9, 0), 0.2)
+    market.set_move("NVDA", et(2026, 12, 16, 9, 50), 5.0)
+    market.set_move("NVDA", et(2026, 12, 16, 10, 0), 0.4)
+    market.down_windows.append((et(2026, 12, 16, 9, 45), et(2026, 12, 16, 10, 5)))
+    eng = make_engine(clock, market)
+    await eng.start()
+    await clock.run_until(et(2026, 12, 16, 10, 20))
+    assert eng.heartbeat.wakes == []
+    rep = eng.last_backfill
+    assert rep is not None and rep.rows >= 1
+    digests = await bus_events(eng, "digest")
+    assert len(digests) == 1 and digests[0].payload["reason"] == "reconnect"
+    assert await bus_events(eng, "alert", "alert_deferred") == []
+    await eng.stop()

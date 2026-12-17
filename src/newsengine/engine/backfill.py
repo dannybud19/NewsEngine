@@ -78,6 +78,14 @@ class BackfillReport:
         }
 
 
+class BackfillOffline(Exception):
+    """The network was down while fetching the gap: nothing was replayed; try again later."""
+
+    def __init__(self, report: BackfillReport) -> None:
+        super().__init__(f"offline during backfill ({len(report.errors)} fetch errors)")
+        self.report = report
+
+
 class Backfiller:
     def __init__(
         self,
@@ -93,6 +101,7 @@ class Backfiller:
         self.calendar = calendar
         self.cap = timedelta(hours=cap_h)
         self._pending: dict[str, dict[int, tuple[AlertCandidate, datetime]]] = {}
+        self._marks: list[str] = []
         self._report: BackfillReport | None = None
 
     # ------------------------------------------------------------ fetch
@@ -146,7 +155,7 @@ class Backfiller:
                 rep.errors.append(f"news:{p.name}:{type(exc).__name__}")
                 continue
             items.extend(got)
-            await self._mark(p.name, until)
+            self._marks.append(p.name)
         chain = self.chains.get("news")
         if chain is not None and chain.providers:
 
@@ -160,7 +169,7 @@ class Backfiller:
                 answers = []
             for got, name in answers:
                 items.extend(got)
-                await self._mark(name, until)
+                self._marks.append(name)
         # a backfilled item would have been seen when it was published (outlet pickup
         # windows measure from there), never before the gap started
         return [
@@ -207,12 +216,26 @@ class Backfiller:
             self._report.rows += sum(1 for r in results if r.action == "new")
 
     async def run(self, since: datetime, until: datetime) -> BackfillReport:
+        """Fetch the gap inside one network-gate cycle, then replay it.
+
+        The fetches run in a gate cycle: if every attempt fails to connect, the gate goes
+        offline (breaker failures rolled back, O-43) and :class:`BackfillOffline` is raised
+        before anything is replayed or any watermark moves, so the caller keeps the catch-up
+        and runs it again once the network is back (no gap is lost, D-10)."""
         start = max(since, until - self.cap)
         rep = BackfillReport(since=start, until=until, capped=until - since > self.cap)
         self._report = rep
         self._pending = {}
-        bars = await self._bars(start, until, rep)
-        items = await self._news(start, until, rep)
+        self._marks = []
+        netgate = self.engine.netgate
+        if netgate.offline:
+            raise BackfillOffline(rep)
+        async with netgate.cycle():
+            bars = await self._bars(start, until, rep)
+            items = await self._news(start, until, rep)
+        if netgate.offline:
+            self._report = None
+            raise BackfillOffline(rep)
         articles = await self.engine.news_poller.ingest(items)
         rep.bars, rep.articles = len(bars), len(articles)
 
@@ -267,6 +290,8 @@ class Backfiller:
             await self._file(sym)
         self._pending = {}
         self._report = None
+        for name in self._marks:  # watermarks move only once the gap is replayed
+            await self._mark(name, until)
         log.info("backfill.done", **rep.as_dict())
         return rep
 
