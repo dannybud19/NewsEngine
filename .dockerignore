@@ -1,0 +1,26 @@
+# keep secrets, local state and dev clutter out of the build context [D-09]
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+.venv
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+state
+data
+*.sqlite3
+tests
+research
+docs
+scripts
+dist
+build
+*.egg-info
+Dockerfile
+docker-compose.yml

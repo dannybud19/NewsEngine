@@ -1,4 +1,4 @@
-"""REST endpoints (ARCH 13, except ``/stream`` which is P8b) [D-04, D-15, O-32, O-38].
+"""REST endpoints (ARCH 13; ``/stream`` lives in ``api/stream.py``) [D-04, D-15, O-32, O-38].
 
 | Method and path      | Returns                                                         |
 |----------------------|-----------------------------------------------------------------|

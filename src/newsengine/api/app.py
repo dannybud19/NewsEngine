@@ -20,6 +20,7 @@ from fastapi import FastAPI
 
 from newsengine import __version__
 from newsengine.api.routes import router
+from newsengine.api.stream import router as stream_router
 from newsengine.api.views import Views
 from newsengine.clock import Clock, SystemClock
 from newsengine.config import Settings
@@ -69,4 +70,5 @@ def create_app(
     app.state.views = Views(engine) if engine is not None else None
     app.state.settings = settings
     app.include_router(router)
+    app.include_router(stream_router)  # GET /stream (P8b)
     return app
