@@ -161,7 +161,10 @@ class PriceProviders(_Section):
     regular_interval_s: int = 60
     extended_interval_s: int = 60
     sticky_s: int = 300  # O-26
-    stale_after_s: int = 180
+    stale_after_s: int = 180  # regular session: older provider timestamps are StaleData [O-26]
+    extended_stale_after_s: int = 1800  # PRE/POST trades are sparse (ARCH 8 freshness)
+    cross_check_every: int = 5  # polls between second-source cross-checks [O-26]
+    frozen_polls: int = 5  # same provider timestamp this many polls while another moved
     limits: dict[str, ProviderLimit] = Field(
         default_factory=lambda: {
             "finnhub": ProviderLimit(per_minute=48),

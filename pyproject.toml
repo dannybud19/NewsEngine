@@ -21,6 +21,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+yahoo = ["yfinance>=0.2.50"]  # P3: extended-hours price filler (ARCH 2.2 extra)
 dev = [
     "pytest>=8.3",
     "pytest-asyncio>=1.0",
@@ -114,5 +115,5 @@ exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "\\.\\.\\.$"]
 
 # Untyped third-party libraries
 [[tool.mypy.overrides]]
-module = ["pandas_market_calendars"]
+module = ["pandas_market_calendars", "yfinance"]
 ignore_missing_imports = true
