@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+<channel>
+<title>NVIDIA Newsroom - Press Releases</title>
+<link>https://nvidianews.nvidia.com</link>
+<description>NVIDIA press releases</description>
+<item>
+<title>NVIDIA Announces Financial Results for Fourth Quarter and Fiscal 2027</title>
+<link>https://nvidianews.nvidia.com/news/nvidia-announces-financial-results-for-fourth-quarter-and-fiscal-2027</link>
+<description>&lt;p&gt;Record quarterly revenue of $68.1 billion, up 12% from Q3.&lt;/p&gt;</description>
+<pubDate>Thu, 17 Dec 2026 21:20:00 GMT</pubDate>
+<guid isPermaLink="false">nvda-pr-2026-12-17</guid>
+</item>
+<item>
+<title>NVIDIA to Present at Annual Investor Conference</title>
+<link>https://nvidianews.nvidia.com/news/nvidia-investor-conference</link>
+<description>NVIDIA will present at the conference.</description>
+<pubDate>Mon, 30 Nov 2026 13:00:00 GMT</pubDate>
+<guid isPermaLink="false">nvda-pr-2026-11-30</guid>
+</item>
+</channel>
+</rss>

@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<title>Latest Filings - Thu, 17 Dec 2026 16:10:02 EST</title>
+<link rel="alternate" href="/cgi-bin/browse-edgar?action=getcurrent"/>
+<link rel="self" href="/cgi-bin/browse-edgar?action=getcurrent"/>
+<id>https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent</id>
+<author><name>Webmaster</name><email>webmaster@sec.gov</email></author>
+<updated>2026-12-17T16:10:02-05:00</updated>
+<entry>
+<title>8-K - NVIDIA CORP (0001045810) (Filer)</title>
+<link rel="alternate" type="text/html" href="https://www.sec.gov/Archives/edgar/data/1045810/000104581026000200/0001045810-26-000200-index.htm"/>
+<summary type="html"> &lt;b&gt;Filed:&lt;/b&gt; 2026-12-17 &lt;b&gt;AccNo:&lt;/b&gt; 0001045810-26-000200 &lt;b&gt;Size:&lt;/b&gt; 412 KB&lt;br&gt;Item 2.02: Results of Operations and Financial Condition&lt;br&gt;Item 9.01: Financial Statements and Exhibits</summary>
+<updated>2026-12-17T16:05:12-05:00</updated>
+<category scheme="https://www.sec.gov/" label="form type" term="8-K"/>
+<id>urn:tag:sec.gov,2008:accession-number=0001045810-26-000200</id>
+</entry>
+<entry>
+<title>8-K - ACME WIDGETS INC (0000999999) (Filer)</title>
+<link rel="alternate" type="text/html" href="https://www.sec.gov/Archives/edgar/data/999999/000099999926000010/0000999999-26-000010-index.htm"/>
+<summary type="html"> &lt;b&gt;Filed:&lt;/b&gt; 2026-12-17 &lt;b&gt;AccNo:&lt;/b&gt; 0000999999-26-000010 &lt;b&gt;Size:&lt;/b&gt; 90 KB&lt;br&gt;Item 2.02: Results of Operations and Financial Condition</summary>
+<updated>2026-12-17T16:04:00-05:00</updated>
+<category scheme="https://www.sec.gov/" label="form type" term="8-K"/>
+<id>urn:tag:sec.gov,2008:accession-number=0000999999-26-000010</id>
+</entry>
+<entry>
+<title>8-K - NVIDIA CORP (0001045810) (Filer)</title>
+<link rel="alternate" type="text/html" href="https://www.sec.gov/Archives/edgar/data/1045810/000104581026000201/0001045810-26-000201-index.htm"/>
+<summary type="html"> &lt;b&gt;Filed:&lt;/b&gt; 2026-12-17 &lt;b&gt;AccNo:&lt;/b&gt; 0001045810-26-000201 &lt;b&gt;Size:&lt;/b&gt; 60 KB</summary>
+<updated>2026-12-17T16:06:12-05:00</updated>
+<category scheme="https://www.sec.gov/" label="form type" term="8-K"/>
+<id>urn:tag:sec.gov,2008:accession-number=0001045810-26-000201</id>
+</entry>
+<entry>
+<title>8-K - MICROSOFT CORP (0000789019) (Filer)</title>
+<link rel="alternate" type="text/html" href="https://www.sec.gov/Archives/edgar/data/789019/000078901926000050/0000789019-26-000050-index.htm"/>
+<summary type="html"> &lt;b&gt;Filed:&lt;/b&gt; 2026-12-16 &lt;b&gt;AccNo:&lt;/b&gt; 0000789019-26-000050 &lt;b&gt;Size:&lt;/b&gt; 30 KB&lt;br&gt;Item 8.01: Other Events</summary>
+<updated>2026-12-16T09:00:00-05:00</updated>
+<category scheme="https://www.sec.gov/" label="form type" term="8-K"/>
+<id>urn:tag:sec.gov,2008:accession-number=0000789019-26-000050</id>
+</entry>
+</feed>
