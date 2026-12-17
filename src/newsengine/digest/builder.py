@@ -7,9 +7,10 @@ Stories that were pushed as an INTERRUPT in the same window are left out (Danny 
 them). Several rows of one story (a DIGEST row upgraded to a deferred DIGEST_PRIORITY row, or
 rows on both sides of the 04:00 ET reset) become one item: the highest tier, then the latest.
 
-Order [O-01]: DIGEST_PRIORITY first, earnings on top of it (no halt event type exists in the
-MVP taxonomy), then the other DIGEST_PRIORITY items by score and move; then DIGEST items by
-score (price-only rows, which have no score, after the scored ones, largest move first).
+Order [O-01]: earnings on top of the whole digest (no halt event type exists in the MVP
+taxonomy), DIGEST_PRIORITY before DIGEST, then by score (price-only rows, which have no
+score, after the scored ones, largest move first). Rows of stories already pushed are stamped
+``delivered["superseded"]`` so they never count as pending again.
 ``headline_items(n=5)`` is the slice the summariser writes the digest headline from.
 
 After building, every included row is stamped ``delivered["digest"] = now`` (so it is never
@@ -18,8 +19,9 @@ delivered twice and the gate state can be rebuilt after a restart) and each stor
 only interrupt one ladder step higher [O-41, O-63].
 
 Delivery timing (``due``) [O-32, O-47, D-10]: at the first tick inside the UK work window when
-items were deferred since the last digest; on wake and on restart when anything was deferred
-or backfilled.
+items were deferred since the last digest (any digest-tier row made outside the work window
+is deferred, flat-price overnight earnings included); on wake and on restart when anything was
+deferred or backfilled.
 """
 
 from __future__ import annotations
@@ -49,6 +51,7 @@ from newsengine.taxonomy import EventType
 log = get_logger(__name__)
 
 DIGEST_TIERS = (Tier.DIGEST_PRIORITY, Tier.DIGEST)
+SUPERSEDED = "superseded"  # Alert.delivered key: the story was pushed, nothing to deliver
 TOP_TYPES = frozenset({EventType.EARNINGS})  # earnings (and halts, none in the MVP) on top
 DIGEST_RETENTION = timedelta(days=365)  # ARCH 14.4: digests kept 12 months
 ROW_LIMIT = 10_000
@@ -110,13 +113,34 @@ class DigestBuilder:
             return DigestReason.WORK_START.value
         return None
 
-    async def _undelivered(self, since: datetime | None, until: datetime) -> list[Alert]:
-        rows = await self.store.alerts(since=since, tiers=DIGEST_TIERS, limit=ROW_LIMIT)
-        return [r for r in rows if r.created_at <= until and DIGEST_DELIVERED not in r.delivered]
+    async def _collect(
+        self, since: datetime | None, until: datetime
+    ) -> tuple[list[Alert], list[Alert]]:
+        """Undelivered digest-tier rows in the window, split into (to deliver, superseded):
+        a row is superseded when its story was pushed as an INTERRUPT (Danny saw it)."""
+        rows = [
+            r
+            for r in await self.store.alerts(since=since, tiers=DIGEST_TIERS, limit=ROW_LIMIT)
+            if r.created_at <= until
+            and DIGEST_DELIVERED not in r.delivered
+            and SUPERSEDED not in r.delivered
+        ]
+        if not rows:
+            return [], []
+        start = min([r.created_at for r in rows] + ([since] if since else []))
+        pushed = {
+            a.story_id
+            for a in await self.store.alerts(since=start, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT)
+            if a.story_id is not None and a.created_at <= until
+        }
+        keep = [r for r in rows if r.story_id is None or r.story_id not in pushed]
+        gone = [r for r in rows if r.story_id is not None and r.story_id in pushed]
+        return keep, gone
 
     async def pending_count(self, since: datetime | None, until: datetime) -> int:
-        """Undelivered digest rows that were deferred or backfilled (the ``due`` input)."""
-        rows = await self._undelivered(since, until)
+        """Undelivered digest rows that were deferred (made outside the work window) or
+        backfilled, leaving out stories already pushed (the ``due`` input)."""
+        rows, _ = await self._collect(since, until)
         return sum(1 for r in rows if r.deferred or r.is_backfill)
 
     # ------------------------------------------------------------ build
@@ -124,17 +148,17 @@ class DigestBuilder:
         self, reason: str | DigestReason, since: datetime | None, until: datetime, now: datetime
     ) -> Digest:
         why = DigestReason(reason)
-        rows = await self._undelivered(since, until)
-        pushed = {
-            a.story_id
-            for a in await self.store.alerts(since=since, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT)
-            if a.story_id is not None and a.created_at <= until
-        }
+        rows, superseded = await self._collect(since, until)
+        for a in superseded:  # stamped so it never counts as pending again (review #19)
+            a.delivered = {**a.delivered, SUPERSEDED: now}
+            a.updated_at = now
+            try:
+                await self.store.update_alert(a)
+            except KeyError:
+                log.warning("digest.row_missing", alert_id=a.id)
         groups: dict[str, list[Alert]] = {}
         for r in rows:
             if r.story_id is not None:
-                if r.story_id in pushed:
-                    continue
                 key = f"story:{r.story_id}"
             elif r.kind is AlertKind.MARKET_WIDE:
                 key = f"mw:{r.id}"
@@ -185,12 +209,12 @@ class DigestBuilder:
 
     @staticmethod
     def _order(a: Alert, story: Story | None) -> tuple[int, int, int, float, float]:
-        priority = 0 if a.tier is Tier.DIGEST_PRIORITY else 1
+        """Earnings on top of the whole digest [O-01], then DIGEST_PRIORITY, then DIGEST;
+        inside each by score, unscored (price-only) rows last by move."""
         top = 0 if story is not None and story.event_type in TOP_TYPES else 1
-        if priority == 1:
-            top = 1  # DIGEST items: by score only
+        priority = 0 if a.tier is Tier.DIGEST_PRIORITY else 1
         scored = 0 if a.score is not None else 1
-        return (priority, top, scored, -(a.score or 0.0), -abs(a.move_pct or 0.0))
+        return (top, priority, scored, -(a.score or 0.0), -abs(a.move_pct or 0.0))
 
     @staticmethod
     def _item(a: Alert, story: Story | None) -> DigestItem:

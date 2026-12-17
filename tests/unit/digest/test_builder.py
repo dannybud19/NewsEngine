@@ -118,9 +118,14 @@ async def test_digest_order() -> None:
     work = uk(2026, 12, 18, 9, 0)
     d = await st.builder.build("work_start", t - M, work, work)
     order = [i.story_id or i.ticker for i in d.items]
-    assert order == ["earn", "ban", "hi", "lo", "aearn", "NVDA"]
-    assert [i.tier for i in d.items[:2]] == [Tier.DIGEST_PRIORITY, Tier.DIGEST_PRIORITY]
-    assert [i.story_id for i in headline_items(d, n=3)] == ["earn", "ban", "hi"]
+    # earnings on top of the whole digest [O-01], then DIGEST_PRIORITY, then DIGEST by score
+    assert order == ["earn", "aearn", "ban", "hi", "lo", "NVDA"]
+    assert [i.tier for i in d.items[:3]] == [
+        Tier.DIGEST_PRIORITY,
+        Tier.DIGEST,
+        Tier.DIGEST_PRIORITY,
+    ]
+    assert [i.story_id for i in headline_items(d, n=3)] == ["earn", "aearn", "ban"]
     assert d.items[-1].headline.startswith("NVDA +2.6%")
 
 
@@ -250,3 +255,67 @@ async def test_reason_values(reason: str) -> None:
     st = Setup()
     d = await st.builder.build(reason, None, NIGHT, NIGHT)
     assert d.reason.value == reason and d.items == []
+
+
+@pytest.mark.parametrize("heavy", [False, True], ids=["8k_alone", "heavy_msft"])
+async def test_flat_overnight_earnings_reach_the_0900_digest(heavy: bool) -> None:
+    """Review #19 item 1: earnings at 21:30 UK with a flat price give a DIGEST row that is
+    deferred, so the 09:00 digest is due and lists it first [O-16, O-47, O-01]."""
+    from newsengine.scoring.decide import Decider
+    from tests.fakes.scenarios import CAL, price_state
+
+    st = Setup()
+    outlets = ("reuters", "bloomberg") if heavy else ()
+    earn = story(E.EARNINGS, ticker="MSFT", story_id="e", outlets=outlets, primary=True)
+    earn = earn.model_copy(update={"first_seen": NIGHT, "last_seen": NIGHT})
+    earn.first_seen_price = 100.0
+    other = story(E.MAJOR_LEGAL, ticker="MSFT", story_id="o", outlets=("reuters", "cnbc", "wsj"))
+    other = other.model_copy(update={"first_seen": NIGHT, "last_seen": NIGHT})
+    await st.stories(earn, other)
+    dec = Decider(CFG, CAL)
+    for m in (1, 2, 5):
+        t = NIGHT + m * M
+        ps = price_state("MSFT", 0.1, t)
+        st.gates.observe("MSFT", ps, t)
+        for c in dec.evaluate("MSFT", t, ps, [earn, other]):
+            await st.gates.submit(c, t, st.store)
+    rows = await st.store.alerts(tiers=[Tier.DIGEST, Tier.DIGEST_PRIORITY])
+    assert {r.story_id for r in rows} == {"e", "o"}
+    assert all(r.tier is Tier.DIGEST and r.deferred for r in rows)
+    work = uk(2026, 12, 18, 9, 0, 30)
+    pending = await st.builder.pending_count(None, work)
+    assert pending == 2
+    assert st.builder.due(work, uk(2026, 12, 17, 9, 0), pending) == "work_start"
+    d = await st.builder.build("work_start", None, work, work)
+    assert [i.story_id for i in d.items] == ["e", "o"]
+
+
+async def test_digest_row_inside_window_is_not_deferred() -> None:
+    st = Setup()
+    s = story(E.MAJOR_LEGAL, story_id="s")
+    await st.stories(s)
+    day = et(2026, 12, 17, 10, 0)
+    await st.add(news_cand(s, day, tier=Tier.DIGEST, score=50), day)
+    (row,) = await st.store.alerts()
+    assert not row.deferred
+    assert await st.builder.pending_count(None, day + M) == 0
+
+
+async def test_rows_of_pushed_stories_are_superseded() -> None:
+    """Review #19 item 3: a story pushed after its digest row leaves nothing pending, so a
+    wake or restart never builds an empty digest."""
+    from newsengine.digest.builder import SUPERSEDED
+
+    st = Setup()
+    s = story(E.MAJOR_LEGAL, story_id="s")
+    await st.stories(s)
+    night = uk(2026, 12, 18, 7, 0)  # quiet: the DIGEST row is deferred
+    await st.add(news_cand(s, night, tier=Tier.DIGEST, score=56), night)
+    day = uk(2026, 12, 18, 15, 0)
+    await st.add(news_cand(s, day, tier=Tier.INTERRUPT, score=60, move=2.0), day)
+    assert await st.builder.pending_count(None, day + M) == 0
+    assert st.builder.due(day + M, None, 0, woke=True) is None
+    d = await st.builder.build("wake", None, day + M, day + M)
+    assert d.items == []
+    (row,) = await st.store.alerts(tiers=[Tier.DIGEST])
+    assert SUPERSEDED in row.delivered and DIGEST_DELIVERED not in row.delivered
