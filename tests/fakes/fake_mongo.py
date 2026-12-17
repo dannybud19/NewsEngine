@@ -24,7 +24,7 @@ What it emulates faithfully enough for the contract suite:
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -218,7 +218,7 @@ class FakeCollection:
 
     # ------------------------------------------------------------ helpers
     def _log(self, op: str, **args: Any) -> None:
-        self.server.check()
+        self.server.check(op, self.name)
         self.server.calls.append((op, self.name, args))
 
     def _check_unique(self, doc: Mapping[str, Any], skip_id: Any = _MISSING) -> None:
@@ -411,8 +411,11 @@ class FakeServer:
     vector_index: bool = False
     calls: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
     databases: dict[str, FakeDatabase] = field(default_factory=dict)
+    on_call: Callable[[str, str], None] | None = None  # sees every call, even while down
 
-    def check(self) -> None:
+    def check(self, op: str = "", collection: str = "") -> None:
+        if self.on_call is not None:
+            self.on_call(op, collection)
         if self.down:
             raise ConnectionFailure("fake mongo is down")
 

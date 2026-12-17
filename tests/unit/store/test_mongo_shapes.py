@@ -161,7 +161,7 @@ async def test_init_idempotent() -> None:
 
 async def test_validator_refuses_removing_forever_field() -> None:
     """The backstop: even a buggy update that drops a forever field is refused by Mongo."""
-    store, fake = make()
+    store, _fake = make()
     await store.init()
     await store.upsert_article(art(1))
     with pytest.raises(WriteError):
@@ -299,7 +299,7 @@ async def test_vector_index_missing_falls_back_to_numpy() -> None:
 
 async def test_plain_mongod_without_search_falls_back() -> None:
     """A local mongod without Atlas Search errors on $listSearchIndexes: fall back."""
-    store, fake = make(atlas=False)
+    store, _fake = make(atlas=False)
     await store.init()
     await store.upsert_article(art(1, [1.0, 0.0]))
     got = await store.similar("NVDA", [1.0, 0.0], NOW - timedelta(hours=72))
@@ -308,7 +308,7 @@ async def test_plain_mongod_without_search_falls_back() -> None:
 
 
 async def test_vector_search_error_falls_back_and_remembers() -> None:
-    store, fake = make(vector_index=True)
+    store, _fake = make(vector_index=True)
     await store.init()
     await store.upsert_article(art(1, [1.0, 0.0, 0.0]))
     # a query with other dims: Atlas errors, the store falls back (and raises like numpy)

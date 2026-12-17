@@ -141,6 +141,7 @@ class DurableStore:
         self.drained = 0
         self.dead = 0
         self._remote_ready = False
+        self._warmed = False  # latest prices and ingest states fully loaded into hot
         self._closed = False
         self._backoff = 1.0
         self._last_evict: datetime | None = None
@@ -231,6 +232,11 @@ class DurableStore:
         for p in await self._call(r.all_latest()):
             if await self.hot.latest(p.symbol) is None:
                 await self.hot.set_latest(p)
+        list_states = getattr(r, "all_ingest_states", None)
+        if list_states is not None:
+            for st in await self._call(list_states()):
+                if await self.hot.get_ingest_state(st.key) is None:
+                    await self.hot.set_ingest_state(st)
         d = await self._call(r.latest_digest())
         if d is not None and await self.hot.latest_digest() is None:
             await self.hot.add_digest(d)
@@ -248,6 +254,7 @@ class DurableStore:
                 if await self.hot.find_exact(None, art.id, "") is None:
                     await self.hot.upsert_article(art)
             await self.hot.add_ticks(await self._call(r.ticks(t, cutoff, now)))
+        self._warmed = list_states is not None
         log.info("store.warmed", alerts=len(alerts), stories=len(stories), tickers=len(tickers))
 
     async def _replay_pending_into_hot(self) -> None:
@@ -361,7 +368,10 @@ class DurableStore:
         except OUTAGE_ERRORS as exc:
             self._degrade(exc)
             return moved
-        self._recover()
+        if moved or self.mode is StoreMode.MONGO:
+            self._recover()
+        else:  # nothing was written: only a real answer from Mongo ends an outage
+            await self._probe()
         return moved
 
     async def _probe(self) -> None:
@@ -473,8 +483,8 @@ class DurableStore:
 
     async def latest(self, symbol: str) -> LatestPrice | None:
         got = await self.hot.latest(symbol)
-        if got is not None:
-            return got
+        if got is not None or self._warmed:
+            return got  # after warm-up the hot store holds every latest price
         remote = await self._remote_read(self.remote.latest(symbol))
         if remote is not None:
             await self.hot.set_latest(remote)  # cache, not a write
@@ -607,8 +617,8 @@ class DurableStore:
     # ================================================================ ingest state
     async def get_ingest_state(self, key: str) -> IngestState | None:
         got = await self.hot.get_ingest_state(key)
-        if got is not None:
-            return got
+        if got is not None or self._warmed:
+            return got  # after warm-up the hot store holds every watermark
         remote = await self._remote_read(self.remote.get_ingest_state(key))
         if remote is not None:
             await self.hot.set_ingest_state(remote)  # cache, not a write

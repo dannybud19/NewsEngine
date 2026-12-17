@@ -663,6 +663,11 @@ class MongoStore:
         doc = await self._coll("ingest_state").find_one({"_id": key})
         return IngestState.model_validate(_plain_from_doc(doc)) if doc else None
 
+    async def all_ingest_states(self) -> list[IngestState]:
+        """Every watermark (a handful): DurableStore loads them all at start."""
+        cursor = self._coll("ingest_state").find({}, sort=[("_id", ASCENDING)])
+        return [IngestState.model_validate(_plain_from_doc(d)) for d in await self._to_list(cursor)]
+
     async def set_ingest_state(self, s: IngestState) -> None:
         await self._coll("ingest_state").replace_one(
             {"_id": s.key}, _plain_to_doc(s, "key"), upsert=True
