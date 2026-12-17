@@ -39,3 +39,5 @@ Every decision, who made it, and why. `D-xx` = decided by Danny in the planning 
 | O-02 | Summariser model | `claude-sonnet-5-5` with thinking off (`thinking={"type":"between_tools"}`), structured output via `output_config.format`; numbers in alerts come from code, Claude only explains | Verified in research #7; matches D-13 |
 | O-03 | Claude spend guard | In-app cap $0.50/day and $8/month; template fallback (top headline, marked unsummarised) when capped or API down | ~$3/month expected; protects Danny's $100 credits |
 | O-04 | Borderline classification | Optional Haiku 5.5 classifier for unclear news, behind a flag OFF by default | Extends beyond D-13, so off unless Danny enables it |
+| O-05 | Live stream | SSE (FastAPI built-in, sse-starlette fallback), monotonic `seq` ids, Last-Event-ID replay, bind 127.0.0.1 only | One-way push, auto-reconnect; research #9 |
+| O-06 | Time and replay | Injected clock everywhere (no wall-clock calls in core), raw provider responses recorded to JSONL per day, replays use same parsers and never call Claude | Deterministic tests and threshold tuning (D-14) |
