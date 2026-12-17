@@ -33,3 +33,6 @@ Every decision, who made it, and why. `D-xx` = decided by Danny in the planning 
 ## Orchestrator decisions
 
 (Added below as they are made.)
+| ID | Area | Decision | Why |
+|---|---|---|---|
+| O-01 | Quiet hours vs earnings | Default: nothing breaks through quiet hours; earnings/halts go to the top of the digest. A configurable `quiet_hours_breakthrough` list (empty by default) lets Danny opt event types in | D-17 says outside work hours items roll into the digest; Big Tech earnings land ~21:00 UK. Flagged for Danny to confirm (research #8) |
