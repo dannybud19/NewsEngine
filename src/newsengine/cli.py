@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import sys
 import tempfile
@@ -43,7 +44,16 @@ def _parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("serve", help="run the engine and the local REST API")
     s.add_argument("--config", type=Path, default=None, help="config.toml (default ./config.toml)")
-    s.add_argument("--host", default=None, help="bind address (default api.host, 127.0.0.1)")
+    s.add_argument(
+        "--host",
+        default=None,
+        help="bind address (default api.host, 127.0.0.1); loopback only unless --unsafe-bind",
+    )
+    s.add_argument(
+        "--unsafe-bind",
+        action="store_true",
+        help="allow a non-loopback address (the API has no auth; Docker only, O-29)",
+    )
     s.add_argument("--port", type=int, default=None, help="port (default api.port, 8787)")
     s.add_argument("--state-dir", default=None, help="snapshot + SQLite folder (app.state_dir)")
     s.add_argument("--demo", action="store_true", help="replay the recorded fixture day")
@@ -98,6 +108,30 @@ def check_config(config: Path | None) -> int:
 
 
 # ---------------------------------------------------------------- serve
+def is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def check_bind(host: str, *, unsafe: bool) -> None:
+    """The API has no auth, so it binds loopback only [O-05]. Anything else needs the
+    explicit ``--unsafe-bind`` (Docker publishes it on 127.0.0.1, O-29) and is logged loudly."""
+    if is_loopback(host):
+        return
+    if not unsafe:
+        raise SystemExit(
+            f"refusing to bind {host!r}: the API has no auth and must stay on 127.0.0.1 "
+            "(O-05). Pass --unsafe-bind only inside a container published on localhost."
+        )
+    msg = f"WARNING: binding {host!r}: the unauthenticated API is reachable beyond localhost"
+    print(msg, file=sys.stderr)
+    log.warning("api.unsafe_bind", host=host)
+
+
 def demo_settings(settings: Settings, state_dir: str) -> Settings:
     data = settings.model_dump(mode="python", exclude=set(SECRET_FIELDS))
     data["app"] = {**data["app"], "record": False, "state_dir": state_dir}
@@ -125,6 +159,7 @@ async def serve(args: argparse.Namespace) -> int:
     from newsengine.store.memory import InMemoryStore
 
     settings = load_settings(args.config)
+    check_bind(args.host or settings.api.host, unsafe=args.unsafe_bind)  # before anything else
     configure_logging(
         settings.app.log_level,
         json=settings.app.log_json,

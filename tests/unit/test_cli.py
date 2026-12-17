@@ -73,3 +73,27 @@ def test_serve_demo_wires_engine_and_binds_localhost(
     assert [p.name for p in engine.providers.price] == ["finnhub", "alpaca"]
     assert engine.snapshot is not None
     engine.localdb.close()
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.20", "example.com"])
+def test_serve_refuses_non_loopback_without_unsafe_bind(
+    clean_env: Path, monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    import uvicorn
+
+    async def never(self: uvicorn.Server) -> None:  # pragma: no cover - must not be reached
+        raise AssertionError("server started")
+
+    monkeypatch.setattr(uvicorn.Server, "serve", never)
+    with pytest.raises(SystemExit, match="refusing to bind"):
+        cli.main(["serve", "--host", host, "--state-dir", str(clean_env / "s")])
+    monkeypatch.setenv("NE_API__HOST", host)  # the config path is checked the same way
+    with pytest.raises(SystemExit, match="refusing to bind"):
+        cli.main(["serve", "--state-dir", str(clean_env / "s")])
+
+
+def test_unsafe_bind_is_allowed_loudly(capsys: pytest.CaptureFixture[str]) -> None:
+    for ok in ("127.0.0.1", "::1", "localhost", "127.0.0.2"):
+        cli.check_bind(ok, unsafe=False)
+    cli.check_bind("0.0.0.0", unsafe=True)
+    assert "WARNING" in capsys.readouterr().err
