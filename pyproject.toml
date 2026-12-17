@@ -1,0 +1,105 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "newsengine"
+version = "0.1.0"
+description = "A filter for your attention: watches prices and company news, speaks up only when something crosses your bar."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "structlog>=24.1",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=1.0",
+    "pytest-cov>=5.0",
+    "pytest-socket>=0.7",
+    "respx>=0.21",
+    "hypothesis>=6.100",
+    "asgi-lifespan>=2.1",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "detect-secrets>=1.5",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/newsengine"]
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: may open 127.0.0.1 sockets (run by make test-integration)",
+    "mongo: needs a real MongoDB (skipped unless MONGODB_URI is set)",
+    "needs_model: needs a downloaded embedding model (skipped offline)",
+]
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "DTZ", "TID", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"datetime.datetime.now".msg = "Use the injected Clock (newsengine.clock) instead [O-06]"
+"datetime.datetime.utcnow".msg = "Use the injected Clock (newsengine.clock) instead [O-06]"
+"time.time".msg = "Use the injected Clock (newsengine.clock) instead [O-06]"
+"time.monotonic".msg = "Use the injected Clock (newsengine.clock) instead [O-06]"
+"asyncio.sleep".msg = "Use clock.sleep / sleep_until (chunked <= 5 s) instead [O-30]"
+
+[tool.ruff.lint.per-file-ignores]
+"src/newsengine/clock.py" = ["TID251"]
+"src/newsengine/feed/**" = ["TID251"]
+"tests/**" = ["TID251"]
+
+# ---------------------------------------------------------------- mypy
+[tool.mypy]
+python_version = "3.12"
+plugins = ["pydantic.mypy"]
+warn_unused_configs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+no_implicit_optional = true
+check_untyped_defs = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+
+# Strict on the foundation and the persistence contract (BUILD_PLAN 0.2).
+[[tool.mypy.overrides]]
+module = [
+    "newsengine.models",
+    "newsengine.taxonomy",
+    "newsengine.config",
+    "newsengine.clock",
+    "newsengine.store.*",
+]
+strict = true
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+# ---------------------------------------------------------------- coverage
+[tool.coverage.run]
+source = ["newsengine"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "\\.\\.\\.$"]
