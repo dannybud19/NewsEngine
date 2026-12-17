@@ -86,6 +86,7 @@ TIER_RANK: dict[Tier, int] = {
 HOLD_MAX_GAP = timedelta(minutes=10)  # a held poll older than this does not count as "previous"
 SNAPSHOT_VERSION = 1
 ARMS_KEY = "gates:arms"  # IngestState row holding today's arm counters
+NEWS_CONDITIONS = frozenset({AlertKind.EARLY_MOVE, AlertKind.CRITICAL_NEWS})  # O-66
 DIGEST_DELIVERED = "digest"  # Alert.delivered key the digest builder stamps (P6b)
 
 
@@ -124,6 +125,9 @@ class _StoryState:
     baseline: int | None = None
     deferred_id: str | None = None  # the DIGEST_PRIORITY row waiting for the next digest
     deferred_until: datetime | None = None  # next work-window start
+    # news conditions (early_move, critical_news) already proposed as an interrupt for this
+    # story: after a digest only a condition that is new may push, once [O-66]
+    conds: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -313,6 +317,15 @@ class AlertGates:
 
     # ------------------------------------------------------------ the gates
     def apply(self, candidate: AlertCandidate, now: datetime) -> GateResult:
+        res = self._apply(candidate, now)
+        c = candidate
+        if c.story_id is not None and c.tier is Tier.INTERRUPT and c.kind in NEWS_CONDITIONS:
+            # remembered whatever the outcome, so a condition true before the digest is never
+            # treated as new information after it [O-66]
+            self.stories.setdefault(c.story_id, _StoryState()).conds.add(c.kind.value)
+        return res
+
+    def _apply(self, candidate: AlertCandidate, now: datetime) -> GateResult:
         self._roll(now)
         c = candidate
         trace = list(c.trace)
@@ -414,6 +427,12 @@ class AlertGates:
             res = self._deferred_story_update(c, now, trace)
             if res is not None:
                 return res
+
+        # a DIGEST row made outside the work window (or from backfill) waits for the next
+        # digest like a deferred interrupt, so it counts as pending [O-16, O-47]
+        if tier is Tier.DIGEST and (c.is_backfill or self.quiet.is_quiet(now)):
+            deferred = True
+            trace.append("window:digest row outside work hours, deferred")
 
         # ---- per-ticker cooldown [O-13, O-24]
         if tier is Tier.INTERRUPT and c.kind is not AlertKind.MARKET_WIDE:
@@ -547,6 +566,16 @@ class AlertGates:
             lvl = self.rung_of(c.move_day)
             if st.baseline is None:
                 st.baseline = max(st.digested_level or 0, self.first_rung)
+            new_condition = (
+                c.origin == "news"
+                and c.kind in NEWS_CONDITIONS
+                and c.kind.value not in st.conds
+                and (c.kind is not AlertKind.CRITICAL_NEWS or c.is_critical_confirmed)
+            )
+            if new_condition:
+                # O-66: the condition first became true after the digest: new information
+                trace.append(f"story:digested, new {c.kind.value} after the digest")
+                return None
             if lvl > st.baseline:
                 trace.append(f"story:digested, move grew to {lvl}% step")
                 return None
@@ -721,6 +750,8 @@ class AlertGates:
     def _record_rest(self, alert: Alert) -> None:
         if alert.story_id is not None:
             st = self.stories.setdefault(alert.story_id, _StoryState())
+            if alert.kind in NEWS_CONDITIONS:
+                st.conds.add(alert.kind.value)
             rank = TIER_RANK[alert.tier]
             if st.rank >= 0 and rank > st.rank and alert.tier is Tier.INTERRUPT:
                 st.upgraded = True
@@ -845,6 +876,7 @@ class AlertGates:
                     st.baseline,
                     st.deferred_id,
                     _iso(st.deferred_until),
+                    sorted(st.conds),
                 ]
                 for sid, st in self.stories.items()
             },
@@ -894,8 +926,9 @@ class AlertGates:
         for sid, raw in (data.get("stories") or {}).items():
             rank, aid, mx, up, dig, dlvl, base = raw[:7]
             did, duntil = (raw[7], raw[8]) if len(raw) > 7 else (None, None)
+            conds = set(raw[9]) if len(raw) > 9 else set()
             self.stories[sid] = _StoryState(
-                int(rank), aid, int(mx), bool(up), _dt(dig), dlvl, base, did, _dt(duntil)
+                int(rank), aid, int(mx), bool(up), _dt(dig), dlvl, base, did, _dt(duntil), conds
             )
 
 

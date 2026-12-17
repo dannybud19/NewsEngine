@@ -416,3 +416,66 @@ async def test_overnight_earnings_digest_then_premarket() -> None:
     assert push.alert is not None and push.alert.story_id == s.id
     assert push.alert.tier is Tier.INTERRUPT
     assert push.alert.move_pct is not None and push.alert.move_pct >= 7.0
+
+
+def test_early_move_first_true_after_digest_pushes_once() -> None:
+    """O-66: digested while flat, the early move starts after the digest -> one push."""
+    f = Flow()
+    s = heavy_earnings()
+    f.poll(T0 + M, 100.1, [s])
+    assert len(f.new_rows(Tier.DIGEST)) == 1
+    f.gates.mark_digested(s.id, 0, T0 + 10 * M)  # a wake digest delivered it
+    for m in (15, 16, 17, 20):
+        f.poll(T0 + m * M, 101.7, [s])
+    (push,) = f.pushes()
+    assert push.alert is not None and push.alert.kind is AlertKind.EARLY_MOVE
+    assert "story:digested, new early_move after the digest" in push.trace
+
+
+def test_early_move_true_before_digest_does_not_repush() -> None:
+    f = Flow()
+    s = heavy_earnings()
+    f.gates.observe("NVDA", state(100.0, T0), T0)
+    f.gates.last_interrupt["NVDA"] = (T0 - 5 * M, 1)  # cooldown: the early move is held
+    f.poll(T0 + M, 101.7, [s])
+    f.poll(T0 + 2 * M, 101.7, [s])
+    assert f.pushes() == []
+    assert len(f.new_rows(Tier.DIGEST_PRIORITY)) == 1
+    f.gates.mark_digested(s.id, 0, T0 + 10 * M)
+    for m in (15, 16, 17):
+        out = f.poll(T0 + m * M, 101.8, [s])
+        assert [r.action for _, r in out] == ["update"]
+    assert f.pushes() == []
+
+
+def test_critical_confirmed_after_digest_pushes_once() -> None:
+    f = Flow()
+    seed = story(E.GOV_ACTION, story_id="g", first_seen=T0, first_seen_price=100.0)  # 53.6
+    f.poll(T0 + M, 100.0, [seed])
+    assert len(f.new_rows(Tier.DIGEST)) == 1
+    f.gates.mark_digested("g", 0, T0 + 10 * M)
+    confirmed = seed.model_copy(
+        update={
+            "outlets": ["bloomberg", "reuters"],
+            "weighted_outlets_30m": 2.0,
+            "tier1_outlets_30m": 2,
+            "corroboration": Corroboration.CONFIRMED,
+        }
+    )
+    for m in (15, 16, 17):
+        f.poll(T0 + m * M, 100.0, [confirmed])
+    (push,) = f.pushes()
+    assert push.alert is not None and push.alert.kind is AlertKind.CRITICAL_NEWS
+
+
+def test_critical_before_digest_does_not_repush() -> None:
+    f = Flow()
+    night = et(2026, 12, 17, 16, 30)  # 21:30 London: deferred
+    s = critical_takeover().model_copy(update={"first_seen": night, "last_seen": night})
+    f.poll(night + M, 100.0, [s])
+    assert len(f.new_rows(Tier.DIGEST_PRIORITY)) == 1
+    work = et(2026, 12, 18, 9, 30)
+    f.gates.mark_digested(s.id, 0, work - M)
+    out = f.poll(work, 100.0, [s])
+    assert [r.action for _, r in out] == ["update"]
+    assert f.pushes() == []
