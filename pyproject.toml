@@ -97,6 +97,7 @@ module = [
     "newsengine.config",
     "newsengine.clock",
     "newsengine.store.*",
+    "newsengine.scoring.*",
 ]
 strict = true
 
