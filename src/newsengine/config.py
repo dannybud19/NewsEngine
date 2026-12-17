@@ -211,6 +211,7 @@ class ClusteringSettings(_Section):
 
 
 class SummariserSettings(_Section):
+    enabled: bool = True  # false, or no ANTHROPIC_API_KEY, means headline fallback only (D-02)
     model: str = "claude-sonnet-5-5"  # O-02
     effort: str = "low"
     max_tokens: int = 400
@@ -222,6 +223,14 @@ class SummariserSettings(_Section):
     monthly_budget_usd: float = 8.0
     max_calls_per_day: int = 30  # O-28
     max_per_story_per_day: int = 3
+    # USD per million tokens for the spend guard (research 07 section 1: Sonnet 5.5)
+    prices_per_mtok: dict[str, float] = Field(
+        default_factory=lambda: {"input": 2.0, "output": 10.0}
+    )
+    hard_timeout_s: float = 45.0  # research 07 section 7 step 4: hard stop around the SDK call
+    breaker_failures: int = 3  # research 07 section 7 step 3
+    breaker_cooldown_s: float = 300.0
+    resummarise_after_min: float = 10.0  # ARCH 11: new articles + 10 min -> summarise again
 
 
 class StorageSettings(_Section):
