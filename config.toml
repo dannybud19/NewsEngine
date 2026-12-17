@@ -108,6 +108,7 @@ max_window_h = 72
 syndicated_jaccard = 0.80
 
 [summariser]           # D-13, O-02, O-03, O-28
+enabled = true         # false, or no ANTHROPIC_API_KEY, uses the headline fallback
 model = "claude-sonnet-5-5"
 effort = "low"
 max_tokens = 400
@@ -119,6 +120,14 @@ daily_budget_usd = 0.50
 monthly_budget_usd = 8.0
 max_calls_per_day = 30
 max_per_story_per_day = 3
+prices_per_mtok = { input = 2.0, output = 10.0 }
+hard_timeout_s = 45.0
+breaker_failures = 3
+breaker_cooldown_s = 300.0
+resummarise_after_min = 10.0
+estimate_input_tokens = 2000
+retry_attempts = 3
+retry_backoff_s = 0.5
 
 [storage]              # D-11, O-12
 backend = "memory"
