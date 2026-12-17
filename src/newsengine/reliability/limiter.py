@@ -105,6 +105,13 @@ class QuotaCounter:
         limit = self.daily_limit if reserve_ok else self.normal_limit
         return limit is None or self.used + n <= limit
 
+    def refund(self, n: int = 1) -> None:
+        """Give back ``n`` calls (attempts the network gate later judged "offline", O-43)."""
+        self._db.execute_sync(
+            "UPDATE quota SET used = MAX(0, used - ?) WHERE provider = ? AND day = ?",
+            (n, self.provider, self._today()),
+        )
+
     def try_consume(self, n: int = 1, *, reserve_ok: bool = False) -> bool:
         if not self.has_room(n, reserve_ok=reserve_ok):
             return False

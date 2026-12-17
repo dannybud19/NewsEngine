@@ -5,6 +5,10 @@ auth, bad data). OPEN lasts the current cooldown (30 s, doubling up to 15 min) o
 ``Retry-After``. When it runs out the breaker is HALF_OPEN and lets exactly one probe through:
 success closes it and resets the cooldown, failure re-opens it with the cooldown doubled.
 
+A claimed probe always resolves: success closes, failure (stale data included, see the chain)
+re-opens, and ``release_probe()`` hands the slot back when no verdict was reached (cancelled,
+quota exhausted). So a half-open breaker can never get stuck.
+
 ``snapshot()`` / ``restore()`` let the network gate undo failures that turned out to be the
 whole machine being offline [O-43].
 """
@@ -95,6 +99,11 @@ class CircuitBreaker:
         if self.state is BreakerState.HALF_OPEN:
             self.cooldown = min(self.cooldown * 2, self.max_cooldown)
         self._open(self.cooldown)
+
+    def release_probe(self) -> None:
+        """Give back a claimed half-open probe without judging the provider (the attempt was
+        cancelled or never made, e.g. quota ran out). The next caller may probe again."""
+        self._probe_in_flight = False
 
     def trip_long(self) -> None:
         """Auth failures and bad data: open for the maximum cooldown."""

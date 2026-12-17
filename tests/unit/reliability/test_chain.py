@@ -197,3 +197,102 @@ async def test_limiter_used_and_duplicate_names_rejected(fake_clock: FakeClock) 
 async def test_stale_error_carries_data() -> None:
     err = StaleData("old", data=1)
     assert err.data == 1
+
+
+# ---------------------------------------------------------------- review #13 fixes
+
+
+async def test_half_open_probe_returning_stale_reopens_and_retries_later(
+    fake_clock: FakeClock,
+) -> None:
+    a = ScriptedProvider.of("A", fail(RateLimited(30)), stale("old"), ok("a"))
+    b = ScriptedProvider.of("B", ok("b"))
+    c = chain(fake_clock, a, b, sticky_s=0)
+    assert (await c.call(fetch, "quote"))[1] == "B"  # A 429 -> open 30 s
+    fake_clock.advance(30)
+    assert (await c.call(fetch, "quote"))[1] == "B"  # A probe comes back stale
+    assert c.breakers["A"].state is BreakerState.OPEN  # re-opened with backoff, not stuck
+    assert c.breakers["A"].open_for == 60
+    fake_clock.advance(60)
+    assert await c.call(fetch, "quote") == ("a", "A")  # retried later and recovered
+    assert c.breakers["A"].state is BreakerState.CLOSED and a.calls == 3
+
+
+async def test_stale_while_closed_does_not_count_as_failure(fake_clock: FakeClock) -> None:
+    a = ScriptedProvider.of("A", stale("old"))
+    c = chain(fake_clock, a, ScriptedProvider.of("B"))
+    for _ in range(10):
+        await c.call(fetch, "quote")
+    assert c.breakers["A"].state is BreakerState.CLOSED and c.breakers["A"].failures == 0
+
+
+async def test_half_open_probe_hitting_quota_releases_the_slot(fake_clock: FakeClock) -> None:
+    db = LocalDB(":memory:")
+    qa = QuotaCounter(db, "A", 100, clock=fake_clock)
+    a = ScriptedProvider.of("A", ok("a"))
+    br = CircuitBreaker(fake_clock)
+    br.trip(30)
+    fake_clock.advance(30)
+    assert br.allow()  # someone else claimed the probe and then hit the quota mid-call
+    c = chain(fake_clock, a, ScriptedProvider.of("B"), breakers={"A": br}, quotas={"A": qa})
+    c._on_failure(a, QuotaExhausted("A quota at reserve"))
+    assert br.state is BreakerState.HALF_OPEN and br.allow()  # slot handed back
+    br.release_probe()
+    assert await c.call(fetch, "quote") == ("a", "A")
+    db.close()
+
+
+async def test_cancelled_probe_releases_the_slot(fake_clock: FakeClock) -> None:
+    a = ScriptedProvider.of("A", delay(100, ok("late")), ok("a"), clock=fake_clock)
+    br = CircuitBreaker(fake_clock)
+    br.trip(30)
+    fake_clock.advance(30)
+    c = chain(fake_clock, a, breakers={"A": br}, attempt_timeout_s=1000)
+    task = asyncio.ensure_future(c.call(fetch, "quote"))
+    await fake_clock.settle()
+    assert a.calls == 1 and br.state is BreakerState.HALF_OPEN
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert br.state is BreakerState.HALF_OPEN
+    assert await c.call(fetch, "quote") == ("a", "A")  # not stuck
+    assert br.state is BreakerState.CLOSED
+
+
+async def test_sticky_is_per_capability(fake_clock: FakeClock) -> None:
+    finnhub = ScriptedProvider.of("finnhub", ok("fq"), caps=("quote",))
+    alpaca = ScriptedProvider.of("alpaca", ok("aq"), caps=("quote", "bars"))
+    yfinance = ScriptedProvider.of("yfinance", ok("yb"), caps=("quote", "bars"))
+    c = chain(fake_clock, finnhub, alpaca, yfinance)
+    alpaca.steps = [fail(TransientError("bars 503"))]
+    assert await c.call(fetch, "bars") == ("yb", "yfinance")  # bars failover -> sticky (bars)
+    for _ in range(3):
+        assert (await c.call(fetch, "quote"))[1] == "finnhub"  # quotes unaffected
+    assert c.sticky_until("yfinance", "bars") == fake_clock.now() + timedelta(seconds=300)
+    assert c.sticky_until("yfinance", "quote") is None
+    alpaca.steps = [ok("ab")]
+    assert (await c.call(fetch, "bars"))[1] == "yfinance"  # still sticky for bars
+
+
+async def test_offline_cycle_refunds_quota(fake_clock: FakeClock) -> None:
+    from newsengine.reliability.netgate import NetworkGate
+    from tests.fakes.providers import connect_error
+
+    db = LocalDB(":memory:")
+    quotas = {n: QuotaCounter(db, n, 1000, clock=fake_clock) for n in ("A", "B")}
+    gate = NetworkGate(fake_clock)
+    a = ScriptedProvider.of("A", fail(connect_error()))
+    b = ScriptedProvider.of("B", fail(connect_error()))
+    c = FailoverChain([a, b], clock=fake_clock, netgate=gate, quotas=quotas)  # 3 attempts each
+    task = asyncio.ensure_future(c.call(fetch, "quote"))
+    await fake_clock.run_until(fake_clock.now() + timedelta(seconds=120))
+    assert isinstance(task.exception(), AllProvidersFailed)
+    assert gate.offline and a.calls == 3 and b.calls == 3
+    assert quotas["A"].used == 0 and quotas["B"].used == 0  # refunded
+    # a cycle that is not "offline" keeps its quota use
+    gate2 = NetworkGate(fake_clock)
+    ok_b = ScriptedProvider.of("B", ok("b"))
+    c2 = FailoverChain([a, ok_b], clock=fake_clock, netgate=gate2, quotas=quotas, retry=FAST_RETRY)
+    await c2.call(fetch, "quote")
+    assert quotas["A"].used == 1 and quotas["B"].used == 1
+    db.close()

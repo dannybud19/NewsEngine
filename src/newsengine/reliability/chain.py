@@ -15,7 +15,8 @@ under the retry policy and a Clock-driven timeout. Outcomes:
                          offline" cycle leaves the breakers as they were [O-43]
 
 Sticky fallback: after failing over to a lower provider, stay on it for ``sticky_s`` (5 min)
-before trying the higher ones first again. That is the only hysteresis kept (no weighted
+before trying the higher ones first again. Stickiness is kept per capability (``need``), so
+a bars failover never moves quote calls off a healthy primary. That is the only hysteresis kept (no weighted
 health scores, O-26).
 
 Providers only need ``name`` and ``capabilities``; ``need`` is any hashable capability value
@@ -31,7 +32,7 @@ from typing import Any, Protocol
 
 from newsengine.clock import Clock
 from newsengine.logging import get_logger
-from newsengine.models import ProviderStatus
+from newsengine.models import BreakerState, ProviderStatus
 from newsengine.reliability.breaker import CircuitBreaker
 from newsengine.reliability.errors import (
     AllProvidersFailed,
@@ -103,23 +104,23 @@ class FailoverChain[P: ChainProvider]:
         self.sticky_s = sticky_s
         self.attempt_timeout_s = attempt_timeout_s
         self._retry = retry_policy(retry, clock)
-        self._sticky: str | None = None
-        self._sticky_until: datetime | None = None
+        self._sticky: dict[Hashable, tuple[str, datetime]] = {}  # need -> (provider, until)
         self._active: str | None = None
         self._last_ok: dict[str, datetime] = {}
         self.last_results: list[tuple[str, Exception | None]] = []
 
     # ------------------------------------------------------------ ordering
-    def _sticky_name(self) -> str | None:
-        if self._sticky is None or self._sticky_until is None:
+    def _sticky_for(self, need: Hashable) -> str | None:
+        entry = self._sticky.get(need)
+        if entry is None:
             return None
-        if self._clock.now() >= self._sticky_until:
-            self._sticky = self._sticky_until = None
+        if self._clock.now() >= entry[1]:
+            del self._sticky[need]
             return None
-        return self._sticky
+        return entry[0]
 
-    def _ordered(self, *, use_sticky: bool) -> list[P]:
-        sticky = self._sticky_name() if use_sticky else None
+    def _ordered(self, need: Hashable, *, use_sticky: bool) -> list[P]:
+        sticky = self._sticky_for(need) if use_sticky else None
         if sticky is None:
             return list(self.providers)
         idx = next(i for i, p in enumerate(self.providers) if p.name == sticky)
@@ -140,13 +141,15 @@ class FailoverChain[P: ChainProvider]:
         return None
 
     # ------------------------------------------------------------ one attempt
-    async def _attempt[T](self, p: P, op: Callable[[P], Awaitable[T]]) -> T:
+    async def _attempt[T](self, p: P, op: Callable[[P], Awaitable[T]], consumed: list[int]) -> T:
         quota = self.quotas.get(p.name)
         limiter: AbstractAsyncContextManager[Any] = self.limiters.get(p.name) or nullcontext()
 
         async def once() -> T:
-            if quota is not None and not quota.try_consume():
-                raise QuotaExhausted(f"{p.name} quota at reserve")
+            if quota is not None:
+                if not quota.try_consume():
+                    raise QuotaExhausted(f"{p.name} quota at reserve")
+                consumed[0] += 1
             try:
                 async with limiter:
                     return await self._clock.wait_for(op(p), self.attempt_timeout_s)
@@ -157,11 +160,30 @@ class FailoverChain[P: ChainProvider]:
 
         return await self._retry(once)
 
-    def _on_failure(self, p: P, exc: Exception) -> None:
+    async def _try[T](self, p: P, op: Callable[[P], Awaitable[T]]) -> T:
+        """One provider, with every outcome settled on its breaker (never left half-open)."""
+        consumed = [0]
+        try:
+            result = await self._attempt(p, op, consumed)
+        except Exception as exc:
+            self._on_failure(p, exc, consumed[0])
+            raise
+        except BaseException:  # cancelled mid-probe: no verdict, hand the probe slot back
+            self.breakers[p.name].release_probe()
+            raise
+        return result
+
+    def _on_failure(self, p: P, exc: Exception, consumed: int = 0) -> None:
         breaker = self.breakers[p.name]
-        undo = None
-        if isinstance(exc, StaleData | QuotaExhausted):
-            pass  # not the provider's health
+        quota = self.quotas.get(p.name)
+        undo: Callable[[], None] | None = None
+        if isinstance(exc, StaleData):
+            # stale is not ill health while CLOSED, but a half-open probe that comes back
+            # stale has not shown recovery: re-open with backoff and retry later
+            if breaker.state is BreakerState.HALF_OPEN:
+                breaker.record_failure()
+        elif isinstance(exc, QuotaExhausted):
+            breaker.release_probe()
         elif isinstance(exc, RateLimited):
             breaker.trip(exc.retry_after)
         elif isinstance(exc, AuthError | BadData):
@@ -170,9 +192,13 @@ class FailoverChain[P: ChainProvider]:
             snap = breaker.snapshot()
             breaker.record_failure()
             if isinstance(exc, TransientError) and exc.is_connect:
+                # if the gate decides this cycle was "offline", put back both the breaker
+                # failure and the quota these attempts used [O-43]
 
                 def undo() -> None:
                     breaker.restore(snap)
+                    if quota is not None and consumed:
+                        quota.refund(consumed)
 
         log.info("provider.failed", provider=p.name, error=type(exc).__name__, detail=str(exc))
         self._report(p.name, exc, undo)
@@ -202,18 +228,17 @@ class FailoverChain[P: ChainProvider]:
         async def body() -> tuple[T, str]:
             errors: dict[str, Exception] = {}
             top = next((p.name for p in self.providers if need in p.capabilities), None)
-            for p in self._ordered(use_sticky=True):
+            for p in self._ordered(need, use_sticky=True):
                 skip = self._skip_reason(p, need)
                 if skip is not None:
                     errors[p.name] = skip
                     continue
                 try:
-                    result = await self._attempt(p, op)
+                    result = await self._try(p, op)
                 except Exception as exc:
-                    self._on_failure(p, exc)
                     errors[p.name] = exc
                     continue
-                self._on_success(p.name, failed_over=p.name != top)
+                self._on_success(p.name, need, failed_over=p.name != top)
                 return result, p.name
             raise AllProvidersFailed(errors)
 
@@ -229,7 +254,7 @@ class FailoverChain[P: ChainProvider]:
         async def body() -> list[tuple[T, str]]:
             errors: dict[str, Exception] = {}
             out: list[tuple[T, str]] = []
-            for p in self._ordered(use_sticky=False):
+            for p in self._ordered(need, use_sticky=False):
                 if len(out) >= n:
                     break
                 skip = self._skip_reason(p, need)
@@ -237,9 +262,8 @@ class FailoverChain[P: ChainProvider]:
                     errors[p.name] = skip
                     continue
                 try:
-                    result = await self._attempt(p, op)
+                    result = await self._try(p, op)
                 except Exception as exc:
-                    self._on_failure(p, exc)
                     errors[p.name] = exc
                     continue
                 self._mark_ok(p.name)
@@ -255,18 +279,27 @@ class FailoverChain[P: ChainProvider]:
         self._last_ok[name] = self._clock.now()
         self._report(name, None, None)
 
-    def _on_success(self, name: str, *, failed_over: bool) -> None:
+    def _on_success(self, name: str, need: Hashable, *, failed_over: bool) -> None:
+        """Stickiness is per capability: a bars failover must not move quotes [review #13]."""
         self._mark_ok(name)
         self._active = name
         if not failed_over:
-            self._sticky = self._sticky_until = None
-        elif self._sticky != name:
-            self._sticky = name
-            self._sticky_until = self._clock.now() + timedelta(seconds=self.sticky_s)
-            log.info("provider.failover", to=name, sticky_until=self._sticky_until.isoformat())
+            self._sticky.pop(need, None)
+        elif self._sticky_for(need) != name:
+            until = self._clock.now() + timedelta(seconds=self.sticky_s)
+            self._sticky[need] = (name, until)
+            log.info("provider.failover", need=str(need), to=name, sticky_until=until.isoformat())
+
+    def sticky_until(self, name: str, need: Hashable | None = None) -> datetime | None:
+        """When ``name`` stops being sticky for ``need`` (or, with no need, the latest across
+        all capabilities); None if it is not sticky."""
+        needs = [need] if need is not None else list(self._sticky)
+        ends = [
+            self._sticky[n][1] for n in needs if self._sticky_for(n) == name and n in self._sticky
+        ]
+        return max(ends) if ends else None
 
     def status(self) -> list[ProviderStatus]:
-        sticky = self._sticky_name()
         out = []
         for p in self.providers:
             quota = self.quotas.get(p.name)
@@ -281,7 +314,7 @@ class FailoverChain[P: ChainProvider]:
                     consecutive_failures=breaker.failures,
                     quota_used=quota.used if quota else None,
                     quota_left=quota.left if quota else None,
-                    sticky_until=self._sticky_until if p.name == sticky else None,
+                    sticky_until=self.sticky_until(p.name),
                 )
             )
         return out

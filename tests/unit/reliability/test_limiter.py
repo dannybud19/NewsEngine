@@ -87,3 +87,12 @@ async def test_limiter_uses_aiolimiter_live() -> None:
     async with lim:
         pass
     assert lim.has_capacity() is False
+
+
+def test_refund_never_goes_negative(db: LocalDB, fake_clock: FakeClock) -> None:
+    q = QuotaCounter(db, "finnhub", 100, clock=fake_clock)
+    q.try_consume(3)
+    q.refund(2)
+    assert q.used == 1
+    q.refund(5)
+    assert q.used == 0
