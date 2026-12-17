@@ -9,8 +9,8 @@ cooldowns after the Wi-Fi came back. Instead:
 2. ``observe_cycle(results)``: if EVERY attempt in the cycle failed with a connect/DNS error
    AND those attempts span at least ``min_hosts`` different hosts (default 2; providers on one
    host, like finnhub and finnhub_news, count once via ``hosts``), the gate goes offline,
-   emits one ``offline`` status event, and rolls back the breaker failures (and quota) those attempts recorded. Otherwise the failures
-   stand: one blocked host trips that provider's breaker and never toggles the gate.
+   emits one ``offline`` status event, and rolls back the breaker failures (and quota) those
+   attempts recorded. Otherwise the failures stand: one blocked host trips that provider's breaker and never toggles the gate.
 3. While offline, chains raise :class:`Offline` without touching breakers, quotas or
    failure counters. ``wait_online()`` runs one cheap probe every ``probe_interval_s``
    (10 s, chunked sleeps); the first success flips the gate back, emits one ``online``
