@@ -593,3 +593,50 @@ def test_one_deferred_row_per_story_across_dst_reset() -> None:
     assert same.action == "update"  # digested at 7%: needs the next step
     r4 = g.apply(cand("MSFT", at=work + 5 * M, move=10.6, level=10, **kw), work + 5 * M)
     assert r4.action == "new" and r4.alert is not None and r4.alert.tier is Tier.INTERRUPT
+
+
+# ------------------------------------------------------------------ after hours [O-76]
+
+
+def test_after_hours_drop_climbs_ladder_from_todays_close() -> None:
+    """O-76: NVDA +3% at the close, then -5% after earnings (-2.15% against yesterday). The
+    after-hours move is measured from today's close, so the 4% step fires (down), with both
+    references on the alert."""
+    from newsengine.models import Direction, ReferenceType, Session
+
+    rig = make_rig(start=et(2026, 12, 17, 15, 50))
+    price_path(rig, "NVDA", et(2026, 12, 17, 15, 51), [3.0] * 10)  # 15:51 .. 16:00
+    after = price_path(rig, "NVDA", et(2026, 12, 17, 16, 30), [-2.15] * 10)
+    new = [r.alert for r in after if r.action == "new" and r.alert is not None]
+    assert len(new) == 1
+    a = new[0]
+    assert a.ladder_level == 4 and a.direction is Direction.DOWN
+    assert a.session is Session.POST and a.extended
+    assert a.reference_type is ReferenceType.SESSION_CLOSE
+    assert a.ref_price == 103.0 and a.move_pct is not None and round(a.move_pct, 2) == -5.0
+    assert a.prev_close_price == 100.0
+    assert a.move_prev_close_pct is not None and round(a.move_prev_close_pct, 2) == -2.15
+
+
+def test_after_hours_same_direction_step_is_a_new_arm() -> None:
+    """O-76: +4.2% fired the 4% step in the day; another +4.5% after the bell (against today's
+    close) is a new arm with its own key, not dropped as 'already fired'."""
+    from newsengine.models import ReferenceType
+
+    rig = make_rig(start=et(2026, 12, 17, 15, 40))
+    price_path(rig, "NVDA", et(2026, 12, 17, 15, 41), [4.2] * 20)  # 15:41 .. 16:00
+    day = [r.alert for r in rig.new() if r.alert is not None]
+    assert [a.ladder_level for a in day] == [4]
+    price_path(rig, "NVDA", et(2026, 12, 17, 16, 30), [9.1] * 10)  # +4.7% vs 104.2
+    later = [r.alert for r in rig.new() if r.alert is not None][1:]
+    assert len(later) == 1 and later[0].reference_type is ReferenceType.SESSION_CLOSE
+    assert later[0].arm == day[0].arm + 1 and later[0].dedupe_key != day[0].dedupe_key
+
+
+def test_pre_market_alert_keeps_previous_close_reference() -> None:
+    from newsengine.models import ReferenceType
+
+    rig = make_rig(start=et(2026, 12, 18, 4, 30))
+    price_path(rig, "NVDA", et(2026, 12, 18, 5, 0), [-4.5] * 10)
+    new = [r.alert for r in rig.new() if r.alert is not None]
+    assert new and all(a.reference_type is ReferenceType.PREV_REGULAR_CLOSE for a in new)

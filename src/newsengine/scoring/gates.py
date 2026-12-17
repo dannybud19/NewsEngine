@@ -31,7 +31,9 @@ Order (each gate can stop the candidate or lower its tier)::
 
 Re-arming (O-51): ``observe(ticker, state, now)`` must be called on every poll. When
 abs(move_day) falls below ``rearm_below_pct`` (3%) after a ladder step fired, the ticker's arm
-counter goes up, so the next 4% is a new alert with a new dedupe key.
+counter goes up, so the next 4% is a new alert with a new dedupe key. The arm also goes up
+when the reference switches to today's close after the bell, so after-hours steps are new
+alerts measured from that close [O-76].
 
 Gate state is per session day (04:00 ET reset); story state survives the reset (O-52). It is
 snapshotted with ``state_snapshot``/``restore`` and rebuilt on start from today's stored alerts
@@ -58,6 +60,7 @@ from newsengine.models import (
     Direction,
     IngestState,
     ReasonStatus,
+    ReferenceType,
     Tier,
     sha1_hex,
 )
@@ -107,6 +110,7 @@ class _Ladder:
     digest_dirs: set[str] = field(default_factory=set)  # 2.5% row fired today, per direction
     ladder_dirs: set[str] = field(default_factory=set)  # any ladder step fired today
     alert_ids: dict[tuple[int, str, int], str] = field(default_factory=dict)
+    ref_type: str | None = None  # reference the fired steps were measured against [O-76]
 
 
 @dataclass
@@ -221,6 +225,8 @@ class AlertGates:
     def _adjusted_move(self, ticker: str, st: PriceState) -> float | None:
         if st.price is None or st.ref_price is None:
             return st.move_day
+        if st.reference_type is ReferenceType.SESSION_CLOSE:  # already post-action [O-76]
+            return st.move_day
         ref = self.split.adjusted_ref(ticker, st.session_day, st.ref_price)
         return (st.price - ref) / ref * 100.0
 
@@ -247,6 +253,18 @@ class AlertGates:
         if move is None:
             return False
         lad = self._lad(ticker)
+        rt = state.reference_type.value
+        if lad.ref_type is not None and lad.ref_type != rt and state.ref_price is not None:
+            # after the bell the ladder measures from today's close: a new arm, so the
+            # after-hours move gets its own steps and keys [O-76, O-51]
+            if lad.digest_dirs or lad.ladder_dirs or any(f[2] == lad.arm for f in lad.fired):
+                lad.arm += 1
+                rearmed = True
+                log.info("gates.rearm_reference", ticker=ticker, arm=lad.arm, reference=rt)
+            lad.digest_dirs.clear()
+            lad.ladder_dirs.clear()
+        if state.ref_price is not None:
+            lad.ref_type = rt
         if abs(move) < self.rearm:
             current = [f for f in lad.fired if f[2] == lad.arm and f[0] >= self.first_rung]
             if current:
@@ -709,6 +727,8 @@ class AlertGates:
             members=list(c.members),
             deferred=deferred,
             hourly_cap_exempt=exempt,
+            prev_close_price=c.prev_close_price,
+            move_prev_close_pct=c.move_prev_close,
             gate_trace=[*trace, f"tier:{tier.value}"],
             created_at=now,
             updated_at=now,
@@ -748,6 +768,7 @@ class AlertGates:
             lad = self._lad(alert.tickers[0])
             if c is None:  # rebuild from stored rows: the arm comes from the row [O-51]
                 lad.arm = max(lad.arm, alert.arm)
+                lad.ref_type = alert.reference_type.value  # rows are replayed in time order
             self._fire_ladder(lad, alert.ladder_level, d, alert.id, alert.arm)
         self._record_rest(alert)
 
@@ -879,6 +900,7 @@ class AlertGates:
                     "digest_dirs": sorted(lad.digest_dirs),
                     "ladder_dirs": sorted(lad.ladder_dirs),
                     "alert_ids": [[lvl, d, arm, i] for (lvl, d, arm), i in lad.alert_ids.items()],
+                    "ref_type": lad.ref_type,
                 }
                 for tk, lad in self.ladders.items()
             },
@@ -930,6 +952,7 @@ class AlertGates:
             lad.alert_ids = {
                 (int(lv), str(d), int(arm)): str(i) for lv, d, arm, i in raw["alert_ids"]
             }
+            lad.ref_type = raw.get("ref_type")
         for tk, (lvl, d, obs, polls) in (data.get("holds") or {}).items():
             self.holds[tk] = _Held(int(lvl), str(d), _dt(obs), int(polls))
         self.split_holds = set(data.get("split_holds") or [])
