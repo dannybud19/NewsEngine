@@ -86,6 +86,7 @@ TIER_RANK: dict[Tier, int] = {
 HOLD_MAX_GAP = timedelta(minutes=10)  # a held poll older than this does not count as "previous"
 SNAPSHOT_VERSION = 1
 ARMS_KEY = "gates:arms"  # IngestState row holding today's arm counters
+STORY_REBUILD_LOOKBACK = timedelta(hours=24)
 NEWS_CONDITIONS = frozenset({AlertKind.EARLY_MOVE, AlertKind.CRITICAL_NEWS})  # O-66
 DIGEST_DELIVERED = "digest"  # Alert.delivered key the digest builder stamps (P6b)
 
@@ -314,6 +315,13 @@ class AlertGates:
         st.digested_at = at
         st.digested_level = ladder_level
         st.baseline = None
+
+    def note_delivered(self, alert_id: str, key: str, at: datetime) -> None:
+        """Stamp the gates' own copy of an alert (``delivered[key]``, first time wins), so a
+        later update written back from that copy carries the stamp too."""
+        for a in (self.alerts.get(alert_id), self.story_alerts.get(alert_id)):
+            if a is not None and key not in a.delivered:
+                a.delivered = {**a.delivered, key: at}
 
     # ------------------------------------------------------------ the gates
     def apply(self, candidate: AlertCandidate, now: datetime) -> GateResult:
@@ -747,7 +755,7 @@ class AlertGates:
             )
         self.story_alerts[alert.id] = alert
 
-    def _record_rest(self, alert: Alert) -> None:
+    def _record_rest(self, alert: Alert, *, today: bool = True) -> None:
         if alert.story_id is not None:
             st = self.stories.setdefault(alert.story_id, _StoryState())
             if alert.kind in NEWS_CONDITIONS:
@@ -776,7 +784,7 @@ class AlertGates:
                 if st.deferred_until is None or until > st.deferred_until:
                     st.deferred_id, st.deferred_until = alert.id, until
             self.story_alerts[alert.id] = alert
-        if alert.tier is Tier.INTERRUPT:
+        if alert.tier is Tier.INTERRUPT and today:
             self.interrupts.append(alert.created_at)
             for tk in alert.tickers:
                 prev = self.last_interrupt.get(tk.upper())
@@ -800,8 +808,14 @@ class AlertGates:
         return res
 
     async def rebuild(self, store: Store, now: datetime) -> int:
+        """Rebuild from today's stored alerts plus the last 24 h of story alerts, so an
+        overnight story keeps its one-per-story, digested and O-66 state across the 04:00 ET
+        reset even without a snapshot (PR #19 review)."""
         day = self.calendar.session_day(now)
-        alerts = await store.alerts_on(day)
+        today = await store.alerts_on(day)
+        recent = await store.alerts(since=now - STORY_REBUILD_LOOKBACK, limit=100_000)
+        seen = {a.id for a in today}
+        alerts = today + [a for a in recent if a.id not in seen and a.story_id is not None]
         arms = self.arms_from_record(await store.get_ingest_state(ARMS_KEY), day)
         self.rebuild_from_alerts(alerts, day, arms=arms)
         return len(alerts)
@@ -826,7 +840,14 @@ class AlertGates:
             self.alerts[a.id] = a
             self.keys.add(a.dedupe_key)
         for a in sorted(alerts, key=lambda x: x.created_at):
-            if a.session_day != session_day and a.story_id is None:
+            if a.session_day != session_day:
+                if a.story_id is None:
+                    continue
+                # an earlier day's story alert: story state only (one alert per story,
+                # digested, O-66 conditions); no ladder steps or budget for today
+                self.keys.add(a.dedupe_key)
+                self.alerts[a.id] = a
+                self._record_rest(a, today=False)
                 continue
             self._record(a)
         for tk, arm in keep.items():

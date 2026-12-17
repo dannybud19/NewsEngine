@@ -151,6 +151,8 @@ class DigestBuilder:
         rows, superseded = await self._collect(since, until)
         for a in superseded:  # stamped so it never counts as pending again (review #19)
             a.delivered = {**a.delivered, SUPERSEDED: now}
+            if self.gates is not None:
+                self.gates.note_delivered(a.id, SUPERSEDED, now)
             a.updated_at = now
             try:
                 await self.store.update_alert(a)
@@ -193,6 +195,8 @@ class DigestBuilder:
         for best, members, _ in picked:
             for a in members:
                 a.delivered = {**a.delivered, DIGEST_DELIVERED: now}
+                if self.gates is not None:
+                    self.gates.note_delivered(a.id, DIGEST_DELIVERED, now)
                 a.updated_at = now
                 try:
                     await self.store.update_alert(a)

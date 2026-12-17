@@ -319,3 +319,75 @@ async def test_rows_of_pushed_stories_are_superseded() -> None:
     assert d.items == []
     (row,) = await st.store.alerts(tiers=[Tier.DIGEST])
     assert SUPERSEDED in row.delivered and DIGEST_DELIVERED not in row.delivered
+
+
+async def _overnight_critical(st: Setup) -> tuple[Story, datetime]:
+    from newsengine.scoring.decide import Decider
+    from tests.fakes.scenarios import CAL, price_state
+
+    s = story(E.TAKEOVER_TARGET, story_id="c", outlets=("reuters", "bloomberg"), primary=True)
+    s = s.model_copy(update={"first_seen": NIGHT, "last_seen": NIGHT, "first_seen_price": 100.0})
+    await st.stories(s)
+    dec = Decider(CFG, CAL)
+
+    async def poll(gates: AlertGates, t: datetime) -> list[str]:
+        ps = price_state("NVDA", 0.2, t)
+        gates.observe("NVDA", ps, t)
+        out = []
+        for c in dec.evaluate("NVDA", t, ps, [s]):
+            r = await gates.submit(c, t, st.store)
+            out.append(r.action if r.alert is None else f"{r.action}:{r.alert.tier.value}")
+        return out
+
+    st.poll = poll  # type: ignore[attr-defined]
+    for m in (1, 2, 3):
+        await poll(st.gates, NIGHT + m * M)
+    return s, uk(2026, 12, 18, 9, 1)
+
+
+async def test_update_after_digest_keeps_delivered_stamp() -> None:
+    """Review #19: digest, then work-hour polls update the row, then a wake -> no repeat."""
+    st = Setup()
+    s, work = await _overnight_critical(st)
+    d1 = await st.builder.build("work_start", None, work, work)
+    assert [i.story_id for i in d1.items] == [s.id]
+    for m in (5, 6, 7):
+        await st.poll(st.gates, work + m * M)  # type: ignore[attr-defined]
+    (row,) = await st.store.alerts(tiers=[Tier.DIGEST_PRIORITY])
+    assert DIGEST_DELIVERED in row.delivered
+    later = work + 120 * M
+    assert await st.builder.pending_count(None, later) == 0
+    assert st.builder.due(later, work, 0, woke=True) is None
+    d2 = await st.builder.build("wake", None, later, later)
+    assert d2.items == []
+
+
+async def test_restart_after_digest_keeps_story_state() -> None:
+    """Restart without a snapshot after the 04:00 ET reset: the overnight story's alert,
+    digested state and O-66 conditions are rebuilt; it does not push again."""
+    st = Setup()
+    s, work = await _overnight_critical(st)
+    await st.builder.build("work_start", None, work, work)
+    fresh = bare_gates(CFG)
+    await fresh.rebuild(st.store, work + 2 * M)
+    state_ = fresh.stories[s.id]
+    assert state_.digested_at == work and "critical_news" in state_.conds
+    actions = []
+    for m in (5, 6, 7, 30):
+        actions += await st.poll(fresh, work + m * M)  # type: ignore[attr-defined]
+    assert all(a.startswith("update") for a in actions), actions
+    assert fresh.interrupts == []  # yesterday's rows do not spend today's budget
+
+
+async def test_memory_store_update_never_clears_delivered() -> None:
+    st = Setup()
+    s = story(E.MAJOR_LEGAL, story_id="s")
+    await st.add(news_cand(s, NIGHT, tier=Tier.DIGEST, score=50), NIGHT)
+    (row,) = await st.store.alerts()
+    stale = row.model_copy(deep=True)
+    row.delivered = {DIGEST_DELIVERED: NIGHT + M}
+    await st.store.update_alert(row)
+    stale.reason = "patched"
+    await st.store.update_alert(stale)  # an older copy without the stamp
+    (after,) = await st.store.alerts()
+    assert after.delivered == {DIGEST_DELIVERED: NIGHT + M} and after.reason == "patched"

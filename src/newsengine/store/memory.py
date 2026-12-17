@@ -214,7 +214,14 @@ class InMemoryStore:
         if owner is not None and owner != a.id:
             raise ValueError(f"dedupe key {new_key!r} already belongs to alert {owner!r}")
         del self._alert_keys[old.dedupe_key]
-        self._alerts[a.id] = _copy(a)
+        stored = _copy(a)
+        # delivery stamps are monotonic: an update from a stale copy never clears one
+        # (digest stamps survive the gates' next update, PR #19 review)
+        merged = {**old.delivered, **stored.delivered}
+        for k, t in old.delivered.items():
+            merged[k] = min(t, merged[k])
+        stored.delivered = merged
+        self._alerts[a.id] = stored
         self._alert_keys[new_key] = a.id
 
     async def alerts(
