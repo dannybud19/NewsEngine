@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 
 import httpx
@@ -10,6 +11,7 @@ from structlog.testing import capture_logs
 
 from newsengine.clock import FakeClock
 from newsengine.config import DEFAULT_TICKERS, NewsProviders
+from newsengine.news.normalise import to_article
 from newsengine.providers.base import Capability
 from newsengine.providers.news.edgar import (
     GETCURRENT_URL,
@@ -131,3 +133,32 @@ def test_item_mapping_most_severe_wins() -> None:
 def test_rate_limit_config_under_sec_limit() -> None:
     per_minute = NewsProviders().limits["edgar"].per_minute
     assert per_minute is not None and per_minute / 60 <= MAX_REQ_PER_S
+
+
+@respx.mock
+async def test_amendments_kept_and_marked(client: httpx.AsyncClient, clock: FakeClock) -> None:
+    respx.get(GETCURRENT_URL).mock(return_value=_atom("getcurrent_amendments.atom"))
+    edgar = EdgarFilings(client, UA, CIKS, clock=clock, forms=("4",))
+    (form4a,) = await edgar.get_news(["NVDA"], clock.now() - timedelta(hours=2))
+    assert form4a.extra["form"] == "4/A" and form4a.extra["amendment"] is True
+    assert form4a.extra["event_type"] == EventType.INSIDER
+    assert "amendment" in form4a.headline
+    edgar8 = EdgarFilings(client, UA, CIKS, clock=clock, forms=("8-K",))
+    (k8a,) = await edgar8.get_news(["NVDA"], clock.now() - timedelta(hours=2))
+    assert k8a.extra["form"] == "8-K/A" and k8a.extra["amendment"] is True
+    assert k8a.extra["event_type"] == EventType.EARNINGS
+    art = to_article(k8a, clock)
+    assert art is not None and "amendment" in art.flags
+
+
+@respx.mock
+async def test_backfill_keeps_amendments(client: httpx.AsyncClient, clock: FakeClock) -> None:
+    subs = json.loads(fixture_bytes("edgar", "submissions_nvda.json"))
+    subs["filings"]["recent"]["form"][1] = "4/A"
+    respx.get(SUBMISSIONS_NVDA).mock(return_value=httpx.Response(200, json=subs))
+    edgar = EdgarFilings(client, UA, CIKS, clock=clock)
+    items = await edgar.filings_since("NVDA", clock.now() - timedelta(days=3))
+    amended = next(i for i in items if i.extra["form"] == "4/A")
+    assert amended.extra["amendment"] is True
+    assert amended.extra["event_type"] == EventType.INSIDER
+    assert not items[0].extra["amendment"]

@@ -9,8 +9,10 @@
   ``NewsItem.extra["event_type"]``; Form 4 is ``INSIDER``. ``source_kind="filing"``.
 - SEC requires a declared ``User-Agent`` (name and email) and asks for
   ``Accept-Encoding: gzip, deflate``; the limit is 10 requests/s (the poller's limiter is set
-  well under it, ``providers.news.limits.edgar``). Without ``SEC_USER_AGENT`` the adapter is
-  disabled (logged once) and never sends a request. The recorder scrubs the header [O-45].
+  well under it, ``providers.news.limits.edgar``). Amendments (8-K/A, 4/A) are kept with
+  their base form's event type and ``extra["amendment"] = True``. Without ``SEC_USER_AGENT``
+  the adapter is disabled (logged once) and never sends a request. The recorder scrubs the
+  header [O-45].
 """
 
 from __future__ import annotations
@@ -53,6 +55,12 @@ _ACCESSION = re.compile(r"accession-number=([\d-]+)|(\d{10}-\d{2}-\d{6})")
 
 def pad_cik(cik: str | int) -> str:
     return str(int(str(cik))).zfill(10)
+
+
+def base_form(form: str) -> tuple[str, bool]:
+    """``"4/A"`` -> ``("4", True)``; amendments keep their base form's mapping [review #15]."""
+    f = form.strip().upper()
+    return (f[:-2], True) if f.endswith("/A") else (f, False)
 
 
 def event_type_for_items(items: Sequence[str]) -> EventType:
@@ -158,26 +166,28 @@ class EdgarFilings:
         if ticker is None:
             return None  # another company (or the reporting insider's own entry)
         form = m.group("form").upper()
-        if form_query == "4" and form != "4":
+        base, amendment = base_form(form)
+        if base != base_form(form_query)[0]:
             return None
         acc_match = _ACCESSION.search(entry.guid or "") or _ACCESSION.search(entry.link)
         accession = next((g for g in acc_match.groups() if g), None) if acc_match else None
         published = entry.published or self._clock.now()
         name = m.group("name")
-        extra: dict[str, Any] = {"form": form, "cik": cik}
+        extra: dict[str, Any] = {"form": form, "cik": cik, "amendment": amendment}
+        note = " amendment" if amendment else ""
         if accession:
             extra["accession"] = accession
-        if form.startswith("8-K"):
+        if base == "8-K":
             items = _ITEM.findall(entry.summary or "")
             if not items and accession:
                 items = await self._items_for(cik, accession)
             event = event_type_for_items(items)
             extra["items"] = items
             label = ", ".join(items) if items else "no items"
-            headline = f"{name} files 8-K ({label})"
+            headline = f"{name} files {form}{note} ({label})"
         else:
-            event = FORM_TYPE_MAP.get(form, EventType.OTHER)
-            headline = f"{name} Form {form}: insider transaction filed"
+            event = FORM_TYPE_MAP.get(base, EventType.OTHER)
+            headline = f"{name} Form {form}: insider transaction{note} filed"
         extra["event_type"] = event.value
         return NewsItem(
             provider=self.name,
@@ -231,8 +241,10 @@ class EdgarFilings:
         rows = zip(*(recent.get(c) or [] for c in cols), strict=False)
         out: list[NewsItem] = []
         for acc, accepted, form, items, doc in rows:
-            if form not in self.forms:
+            base, amendment = base_form(str(form))
+            if base not in self.forms:
                 continue
+            note = " amendment" if amendment else ""
             try:
                 published = parse_ts(str(accepted))
             except ValueError:
@@ -240,14 +252,14 @@ class EdgarFilings:
             if published < since:
                 continue
             codes = [c.strip() for c in str(items or "").split(",") if c.strip()]
-            event = event_type_for_items(codes) if form == "8-K" else FORM_TYPE_MAP["4"]
+            event = event_type_for_items(codes) if base == "8-K" else FORM_TYPE_MAP["4"]
             folder = acc.replace("-", "")
             url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{folder}/{doc}"
             label = ", ".join(codes) if codes else "no items"
             headline = (
-                f"{name} files 8-K ({label})"
-                if form == "8-K"
-                else f"{name} Form {form}: insider transaction filed"
+                f"{name} files {form}{note} ({label})"
+                if base == "8-K"
+                else f"{name} Form {form}: insider transaction{note} filed"
             )
             out.append(
                 NewsItem(
@@ -262,6 +274,7 @@ class EdgarFilings:
                     source_kind=SourceKind.FILING,
                     extra={
                         "form": form,
+                        "amendment": amendment,
                         "cik": cik,
                         "accession": acc,
                         "items": codes,

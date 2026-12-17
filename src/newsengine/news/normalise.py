@@ -348,6 +348,8 @@ def to_article(item: NewsItem, clock: Clock, outlet_id: str | None = None) -> Ar
     credit = wire_credit(item.snippet) or wire_credit(item.headline)
     if credit is not None and credit != outlet_id:
         flag_list.append(f"credit:{credit}")
+    if item.extra.get("amendment"):
+        flag_list.append("amendment")  # SEC 8-K/A, 4/A
     event_type = item.extra.get("event_type")
     return Article(
         id=key,
