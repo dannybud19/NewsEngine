@@ -6,9 +6,11 @@ cooldowns after the Wi-Fi came back. Instead:
 1. A *cycle* is one round of polling across all chains (``async with gate.cycle():``). Each
    chain reports every attempt to the gate. A chain call made outside a cycle is a cycle of
    its own.
-2. ``observe_cycle(results)``: if at least one provider was tried and EVERY attempt failed
-   with a connect/DNS error, the gate goes offline, emits one ``offline`` status event, and
-   rolls back the breaker failures those attempts recorded. Otherwise the failures stand.
+2. ``observe_cycle(results)``: if EVERY attempt in the cycle failed with a connect/DNS error
+   AND those attempts span at least ``min_hosts`` different hosts (default 2; providers on one
+   host, like finnhub and finnhub_news, count once via ``hosts``), the gate goes offline,
+   emits one ``offline`` status event, and rolls back the breaker failures (and quota) those attempts recorded. Otherwise the failures
+   stand: one blocked host trips that provider's breaker and never toggles the gate.
 3. While offline, chains raise :class:`Offline` without touching breakers, quotas or
    failure counters. ``wait_online()`` runs one cheap probe every ``probe_interval_s``
    (10 s, chunked sleeps); the first success flips the gate back, emits one ``online``
@@ -18,7 +20,7 @@ cooldowns after the Wi-Fi came back. Instead:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -56,7 +58,14 @@ class NetworkGate:
         bus_cb: StatusCallback | None = None,
         probe: Probe | None = None,
         probe_interval_s: float = 10.0,
+        *,
+        min_hosts: int = 2,
+        hosts: Mapping[str, str] | None = None,
     ) -> None:
+        if min_hosts < 1:
+            raise ValueError("min_hosts must be at least 1")
+        self.min_hosts = min_hosts
+        self._hosts = dict(hosts or {})
         self._clock = clock
         self._bus_cb = bus_cb
         self._probe = probe
@@ -108,9 +117,13 @@ class NetworkGate:
         if not results:
             return False
         if all(is_connect_error(exc) for _, exc in results):
-            if not self.offline:
+            if self.offline:
+                return True  # still offline; nothing this cycle counts against providers
+            distinct = {self._hosts.get(name, name) for name, _ in results}
+            if len(distinct) >= self.min_hosts:
                 self._set_offline(len(results))
-            return True
+                return True
+            return False  # one host unreachable: a provider problem, let its breaker count
         if any(exc is None for _, exc in results) and self.offline:
             self._set_online("cycle")
         return False

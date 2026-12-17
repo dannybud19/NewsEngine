@@ -180,7 +180,7 @@ async def test_wait_online_without_probe_lets_one_trial_cycle_through(
     fake_clock: FakeClock,
 ) -> None:
     gate = NetworkGate(fake_clock, probe=None, probe_interval_s=10)
-    gate.observe_cycle([("a", connect_error())])
+    gate.observe_cycle([("a", connect_error()), ("b", connect_error())])
     assert gate.blocks()
     task = asyncio.ensure_future(gate.wait_online())
     await fake_clock.run_until(fake_clock.now() + timedelta(seconds=10))
@@ -208,3 +208,32 @@ def test_probe_interval_comes_from_config(clean_env) -> None:  # type: ignore[no
     clock = FakeClock(datetime(2026, 12, 17, 15, 0, tzinfo=UTC))
     gate = NetworkGate(clock, probe_interval_s=settings.network.offline_probe_interval_s)
     assert gate.probe_interval_s == 10.0
+
+
+async def test_one_blocked_host_for_six_cycles_trips_breaker_not_gate(
+    fake_clock: FakeClock,
+) -> None:
+    """A firewall blocks one API host while the rest of the network works [review #13]."""
+    events = Events()
+    events.clock = fake_clock
+    gate = NetworkGate(fake_clock, events)
+    a = ScriptedProvider.of("A", fail(connect_error()))
+    c = FailoverChain([a], clock=fake_clock, netgate=gate, retry=RetryConfig(attempts=1))
+    for _ in range(6):
+        async with gate.cycle():
+            with pytest.raises(AllProvidersFailed):
+                await c.call(fetch, "quote")
+        assert gate.offline is False
+        fake_clock.advance(10)
+    assert events.kinds() == []  # no flapping
+    assert c.breakers["A"].state is BreakerState.OPEN  # opened after 5 failures
+    assert a.calls == 5  # the 6th cycle skipped the open breaker
+
+
+def test_providers_on_one_host_count_once(fake_clock: FakeClock) -> None:
+    gate = NetworkGate(fake_clock, hosts={"finnhub": "finnhub.io", "finnhub_news": "finnhub.io"})
+    cycle = [("finnhub", connect_error()), ("finnhub_news", connect_error())]
+    assert gate.observe_cycle(cycle) is False and not gate.offline
+    assert gate.observe_cycle([*cycle, ("alpaca", connect_error())]) is True and gate.offline
+    with pytest.raises(ValueError):
+        NetworkGate(fake_clock, min_hosts=0)
