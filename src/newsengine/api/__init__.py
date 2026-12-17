@@ -1,4 +1,4 @@
-"""Local REST API (ARCH 13) [D-04, D-15, O-05]. The SSE stream is P8b."""
+"""Local REST API and the SSE stream (ARCH 12, 13) [D-04, D-15, O-05]."""
 
 from newsengine.api.app import create_app
 

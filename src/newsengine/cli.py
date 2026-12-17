@@ -1,4 +1,4 @@
-"""Command line: ``python -m newsengine serve | check-config`` (ARCH 2, BUILD_PLAN P8a).
+"""Command line: ``python -m newsengine serve | check-config | feed`` (ARCH 2, BUILD_PLAN P8a).
 
 ``serve`` runs the whole engine and the REST API in one process and one asyncio loop
 (O-07), bound to ``api.host`` (127.0.0.1 by default, O-05). Without Mongo (P9b) it runs on the
@@ -10,7 +10,7 @@ at the fixture's first recording and runs ``--speed`` times faster than real tim
 ``/state``, ``/alerts`` and ``/tickers/NVDA`` fill in.
 
 ``check-config`` prints the effective config with secrets masked and says which providers
-are enabled. P8b adds ``feed``, P9b ``init-db``.
+are enabled. ``feed`` follows ``GET /stream`` in the terminal (P8b); P9b adds ``init-db``.
 
 ``replay`` (P9a, D-14) runs recorded days through the real engine on simulated time and
 writes ``alerts.jsonl``, ``stories.jsonl``, ``report.md`` ... to ``--out``; with ``--labels``
@@ -90,6 +90,13 @@ def _parser() -> argparse.ArgumentParser:
         metavar="KEY=VALUE",
         help="trial = base with this change, e.g. price.trigger_pct=3 (repeatable)",
     )
+    f = sub.add_parser("feed", help="follow the live stream in this terminal (P8b)")
+    f.add_argument(
+        "--url",
+        default=None,
+        help="stream URL (default http://<api.host>:<api.port>/stream from the config)",
+    )
+    f.add_argument("--config", type=Path, default=None)
     return p
 
 
@@ -358,10 +365,29 @@ async def compare_cmd(args: argparse.Namespace, *, configured: bool = False) -> 
     return 0
 
 
+def feed_url(settings: Settings) -> str:
+    """Where the feed connects: the configured API, with 0.0.0.0 (Docker) read as loopback."""
+    host = settings.api.host
+    if host in ("0.0.0.0", "::", ""):
+        host = "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{settings.api.port}/stream"
+
+
+def feed(args: argparse.Namespace) -> int:
+    from newsengine.feed import main as feed_main
+
+    url = args.url or feed_url(load_settings(args.config))
+    return feed_main(url)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.cmd == "check-config":
         return check_config(args.config)
+    if args.cmd == "feed":
+        return feed(args)
     if args.cmd == "serve":
         return asyncio.run(serve(args))
     if args.cmd in ("replay", "compare"):

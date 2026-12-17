@@ -36,3 +36,28 @@ python -m newsengine compare --days 2026-12-10..2026-12-17 --labels labels.yaml 
 
 `labels.yaml` is your list of what really mattered each day; see
 `tests/fixtures/labels/fixture-day.yaml` for the format.
+
+## Running
+
+```
+make demo       # keyless: replays the recorded fixture day at 60x on http://127.0.0.1:8787
+make feed       # in a second terminal: live terminal feed of GET /stream (reconnects by itself)
+make run        # the real engine (keys from .env)
+```
+
+The API binds 127.0.0.1 only. `GET /stream` is a Server-Sent Events feed (resume with
+`Last-Event-ID`); `make feed` is a client of it, like the future notch UI.
+
+### Docker (build it on the laptop; the cloud build box cannot run Docker)
+
+```
+cp .env.example .env            # fill in the keys you have
+docker compose up -d --build    # publishes 127.0.0.1:8787 on the host only (O-29)
+curl http://127.0.0.1:8787/healthz
+make feed                       # the feed runs on the host
+make docker-lint                # static Dockerfile check (hadolint), no Docker needed
+```
+
+Inside the container the server listens on 0.0.0.0 (`serve --unsafe-bind`), but compose only
+publishes it on the host's loopback, so nothing on your network can reach the unauthenticated
+API. On Linux hosts make `./state` and `./data` writable by uid 10001 first.

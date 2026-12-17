@@ -22,6 +22,8 @@ dependencies = [
     "anthropic>=2.22",  # P7: summariser, ARCH 2.2 [O-02]
     "fastapi>=0.135",  # P8a: local REST API, ARCH 2.2 [O-05, D-15]
     "uvicorn>=0.30",  # P8a: ASGI server for `newsengine serve`, ARCH 2.2
+    "httpx-sse>=0.4",  # P8b: terminal feed SSE client, ARCH 2.2
+    "rich>=13.7",  # P8b: terminal feed rendering, ARCH 2.2
 ]
 
 [project.scripts]
@@ -39,6 +41,7 @@ dev = [
     "ruff>=0.8",
     "mypy>=1.13",
     "detect-secrets>=1.5",
+    "pyyaml>=6.0",  # P8b: test_docker_files parses docker-compose.yml
 ]
 yahoo = ["yfinance>=0.2.50"]  # P3: extended-hours price filler (ARCH 2.2 extra)
 ml = ["sentence-transformers>=3.0"]  # P5: MiniLM embedder (ARCH 2.2 extra) [O-19]

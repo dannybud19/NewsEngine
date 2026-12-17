@@ -5,7 +5,7 @@ BIN    := $(VENV)/bin
 PY     := $(BIN)/python
 UV     := $(shell command -v uv 2>/dev/null || echo $(HOME)/.local/bin/uv)
 
-.PHONY: install lint format typecheck test test-integration check secrets run demo replay-demo compare-demo feed clean
+.PHONY: install lint format typecheck test test-integration check secrets run demo replay-demo compare-demo feed docker-lint clean
 
 install:
 	@if [ -x "$(UV)" ]; then \
@@ -60,6 +60,12 @@ compare-demo:
 
 feed:
 	$(PY) -m newsengine feed
+
+# Static Dockerfile check (P8b). Docker itself is not needed; build the image with
+# `docker compose up -d --build` on the laptop.
+docker-lint:
+	@if [ -x "$(BIN)/hadolint" ]; then $(BIN)/hadolint Dockerfile; \
+	else $(UV) tool run --from hadolint-bin hadolint Dockerfile; fi
 
 clean:
 	rm -rf .pytest_cache .mypy_cache .ruff_cache .coverage htmlcov
