@@ -10,6 +10,11 @@ Info fields used: ``regularMarketPrice``/``regularMarketTime``, ``preMarketPrice
 ``preMarketTime``, ``postMarketPrice``/``postMarketTime``, ``regularMarketPreviousClose``
 (undated: a cross-check only, never the pinned reference) [O-39].
 
+Pacing: at most one quote call every ``min_interval_s`` (5 min, O-20), also when it is the
+chain's fallback; a call inside that window raises :class:`PacedOut` (a ``QuotaExhausted``),
+which the chain treats as "skip", not a failure. A quote without a timestamp is unknown, never
+"now": it is dropped, and a batch with only untimed prices is ``StaleData``.
+
 With a :class:`Recorder`, every call is written in the same JSONL format as HTTP exchanges
 (``yfinance://quote``) so replays see the same answers.
 """
@@ -30,7 +35,14 @@ from newsengine.models import BarRes, PriceBar, PriceQuote, Session
 from newsengine.providers.base import Capability
 from newsengine.providers.price.common import check_quotes
 from newsengine.recording.recorder import Recorder
-from newsengine.reliability.errors import BadData, ProviderError, RateLimited, classify_http
+from newsengine.reliability.errors import (
+    BadData,
+    ProviderError,
+    QuotaExhausted,
+    RateLimited,
+    StaleData,
+    classify_http,
+)
 
 log = get_logger(__name__)
 
@@ -97,6 +109,10 @@ def _map_error(exc: BaseException, now: datetime) -> ProviderError:
     return classify_http(exc, now=now)
 
 
+class PacedOut(QuotaExhausted):
+    """Called again inside ``min_interval_s``: skipped, not a failure."""
+
+
 class YFinancePrice:
     name = "yfinance"
 
@@ -109,6 +125,7 @@ class YFinancePrice:
         history_fn: HistoryFn | None = None,
         recorder: Recorder | None = None,
         stale_after_s: float = 180.0,
+        min_interval_s: float = 300.0,
         extended_stale_after_s: float = 1800.0,
     ) -> None:
         self.clock = clock
@@ -116,6 +133,8 @@ class YFinancePrice:
         self.recorder = recorder
         self.stale_after_s = stale_after_s
         self.extended_stale_after_s = extended_stale_after_s
+        self.min_interval_s = min_interval_s
+        self._last_quote_call: datetime | None = None
         self.capabilities: frozenset[Capability] = ALL_CAPS
         if fetch_fn is None or history_fn is None:
             defaults = _default_fns()
@@ -146,13 +165,17 @@ class YFinancePrice:
         elif session in (Session.POST, Session.CLOSED) and _positive(info.get("postMarketPrice")):
             pick = (_positive(info.get("postMarketPrice")), info.get("postMarketTime"))
         price, ts = pick
-        if price is None:
+        observed = _epoch(ts)
+        if price is None or observed is None:
+            # no timestamp = unknown age: never pretend it is "now" [review #16 item 5]
+            if price is not None:
+                log.info("yfinance.untimed", ticker=ticker)
             return None
         return PriceQuote(
             ticker=ticker,
             price=price,
             prev_close=_positive(info.get("regularMarketPreviousClose")),
-            observed_at=_epoch(ts) or now,
+            observed_at=observed,
             fetched_at=now,
             source=self.name,
             session=session,
@@ -162,6 +185,16 @@ class YFinancePrice:
     async def get_quotes(self, tickers: Sequence[str]) -> list[PriceQuote]:
         if self._fetch is None:
             raise ProviderError("yfinance: extra 'yahoo' not installed", provider=self.name)
+        now = self.clock.now()
+        last = self._last_quote_call
+        if last is not None and (now - last).total_seconds() < self.min_interval_s:
+            # O-20: yfinance is polled at most every 5 min, also when it is the fallback.
+            # QuotaExhausted makes the chain skip it without touching its breaker.
+            raise PacedOut(
+                f"yfinance: next call allowed {self.min_interval_s:.0f} s after the last",
+                provider=self.name,
+            )
+        self._last_quote_call = now
         wanted = list(tickers)
         try:
             raw = await asyncio.to_thread(self._fetch, wanted)
@@ -172,12 +205,17 @@ class YFinancePrice:
         if not isinstance(raw, Mapping):
             raise BadData("yfinance: expected a mapping of info dicts", provider=self.name)
         quotes = []
+        untimed = 0
         for ticker in wanted:
             info = raw.get(ticker)
             if isinstance(info, Mapping):
                 q = self.parse_info(ticker, info)
                 if q is not None:
                     quotes.append(q)
+                elif _positive(info.get("regularMarketPrice")):
+                    untimed += 1
+        if untimed and not quotes:
+            raise StaleData("yfinance: prices without timestamps", data=[], provider=self.name)
         return check_quotes(
             quotes,
             now=self.clock.now(),

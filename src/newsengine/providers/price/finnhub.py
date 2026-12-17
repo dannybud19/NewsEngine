@@ -8,12 +8,17 @@ Response: ``{"c": last, "d": change, "dp": change %, "h", "l", "o", "pc": previo
 - ``c == 0`` and ``t == 0`` is Finnhub's answer for an unknown symbol: :class:`BadData`.
 - ``pc`` is undated, so ``prev_close_date`` stays None: it is a cross-check only, never the
   pinned reference (a provider can still serve the day-before close at 04:00 ET) [O-39].
+- Rate limit: one call per symbol, so a 5-ticker poll is 5 HTTP calls. Pass the Finnhub
+  ``limiter`` (the same object the ``finnhub_news`` adapter uses: one key, one limit) and it
+  is acquired per HTTP call; do not also give the chain a ``finnhub`` limiter, or calls are
+  counted twice [review #16 item 9, O-54].
 - Bars (``/stock/candle``) are not on the free tier, so there is no ``BARS`` capability.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
@@ -45,6 +50,7 @@ class FinnhubPrice:
         stale_after_s: float = 180.0,
         extended_stale_after_s: float = 1800.0,
         base_url: str = BASE_URL,
+        limiter: AbstractAsyncContextManager[Any] | None = None,
     ) -> None:
         self.client = client
         self._key = api_key
@@ -53,15 +59,17 @@ class FinnhubPrice:
         self.stale_after_s = stale_after_s
         self.extended_stale_after_s = extended_stale_after_s
         self.base_url = base_url.rstrip("/")
+        self.limiter = limiter
 
     async def _get(self, path: str, params: dict[str, str]) -> Any:
-        resp = await fetch(
-            self.client,
-            f"{self.base_url}{path}",
-            params=params,
-            headers={"X-Finnhub-Token": self._key},
-            now=self.clock.now(),
-        )
+        async with self.limiter or nullcontext():
+            resp = await fetch(
+                self.client,
+                f"{self.base_url}{path}",
+                params=params,
+                headers={"X-Finnhub-Token": self._key},
+                now=self.clock.now(),
+            )
         try:
             return resp.json()
         except ValueError as exc:

@@ -6,6 +6,11 @@ Pure functions, no I/O, no clock. Every bar has a deterministic ``_id`` (``Price
 Buckets: 1m, 5m and 1h are aligned in UTC (New York offsets are whole hours); a 1d bar is the
 New York calendar date, stamped at New York midnight. ``expire_at`` follows the TTLs in
 ARCH 14.4: 1m +14 d, 5m +31 d, 1h +92 d, 1d kept forever (None).
+
+A rollup 1d bar is NOT the regular-session close: its ``c`` is the last tick of the day,
+after-hours included. It always has ``session=None`` and ``PriceBook.seed_close_bar`` refuses
+it; the reference close comes from a provider's dated close, our own close print, or a
+provider 1d bar (ARCH 7.2 step 2).
 """
 
 from __future__ import annotations
@@ -46,6 +51,12 @@ def _one_session(sessions: Iterable[Session | None]) -> Session | None:
     return found.pop() if len(found) == 1 else None
 
 
+def _bar_session(res: BarRes, sessions: Iterable[Session | None]) -> Session | None:
+    """A rollup 1d bar never claims a session: its ``c`` is the day's last tick, after-hours
+    included, so it must not be mistaken for the regular close [review #16 item 8]."""
+    return None if res is BarRes.D1 else _one_session(sessions)
+
+
 def ticks_to_bars(ticks: Sequence[PriceTick], res: BarRes | str = BarRes.M1) -> list[PriceBar]:
     """OHLCV per symbol per bucket: open = first tick, close = last, n = tick count."""
     res = BarRes(res)
@@ -66,7 +77,7 @@ def ticks_to_bars(ticks: Sequence[PriceTick], res: BarRes | str = BarRes.M1) -> 
                 c=prices[-1],
                 v=sum(k.volume or 0.0 for k in group),
                 n=len(group),
-                session=_one_session(k.session for k in group),
+                session=_bar_session(res, (k.session for k in group)),
                 expire_at=expire_for(res, start),
             )
         )
@@ -94,7 +105,7 @@ def bars_to_bars(bars: Sequence[PriceBar], res: BarRes | str) -> list[PriceBar]:
                 c=group[-1].c,
                 v=sum(b.v for b in group),
                 n=sum(b.n for b in group),
-                session=_one_session(b.session for b in group),
+                session=_bar_session(res, (b.session for b in group)),
                 expire_at=expire_for(res, start),
             )
         )

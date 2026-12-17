@@ -8,7 +8,7 @@ crash (D-02).
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 import httpx
 
@@ -23,6 +23,7 @@ from newsengine.providers.price.common import check_quotes
 from newsengine.providers.price.finnhub import FinnhubPrice
 from newsengine.providers.price.yfinance import FetchFn, HistoryFn, YFinancePrice
 from newsengine.recording.recorder import Recorder
+from newsengine.reliability.limiter import ProviderLimiter
 
 log = get_logger(__name__)
 
@@ -49,8 +50,12 @@ def make_price_providers(
     transport: httpx.AsyncBaseTransport | None = None,
     yf_fetch: FetchFn | None = None,
     yf_history: HistoryFn | None = None,
+    limiters: Mapping[str, ProviderLimiter] | None = None,
 ) -> list[PriceProvider]:
-    """Providers in ``settings.providers.price.chain`` order, skipping unusable ones."""
+    """Providers in ``settings.providers.price.chain`` order, skipping unusable ones.
+
+    ``limiters["finnhub"]`` goes into the Finnhub adapter (counted per HTTP call and shared
+    with Finnhub news); keep it out of the price chain's ``limiters``."""
     cfg = settings.providers.price
     stale_s, ext_s = float(cfg.stale_after_s), float(cfg.extended_stale_after_s)
     rec = recorder_for or (lambda _name: None)
@@ -72,6 +77,7 @@ def make_price_providers(
                     calendar=calendar,
                     stale_after_s=stale_s,
                     extended_stale_after_s=ext_s,
+                    limiter=(limiters or {}).get("finnhub"),
                 )
             )
         elif name == "alpaca":
@@ -99,6 +105,7 @@ def make_price_providers(
                 calendar=calendar,
                 history_fn=yf_history,
                 recorder=rec(name),
+                min_interval_s=float(cfg.yfinance_interval_s),
                 stale_after_s=stale_s,
                 extended_stale_after_s=ext_s,
             )

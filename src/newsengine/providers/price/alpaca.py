@@ -8,6 +8,7 @@
 - Bars: ``GET /v2/stocks/{symbol}/bars?timeframe=5Min&start&end&feed=iex``, paged with
   ``next_page_token``.
 - Keys go in the ``APCA-API-KEY-ID`` / ``APCA-API-SECRET-KEY`` headers (never recorded).
+- A symbol with no ``latestTrade`` (or an unreadable one) is skipped, the others are kept.
 - IEX only trades 08:00 to 17:00 ET on the free plan: outside that the latest trade is old,
   which :func:`check_quotes` turns into :class:`StaleData` so the chain moves on.
 """
@@ -22,14 +23,17 @@ from typing import Any
 import httpx
 
 from newsengine.clock import Clock
+from newsengine.logging import get_logger
 from newsengine.market.calendar import MarketCalendar
 from newsengine.market.sessions import is_extended
-from newsengine.models import BarRes, PriceBar, PriceQuote, ny_date
+from newsengine.models import BarRes, PriceBar, PriceQuote, Session, ny_date
 from newsengine.providers.base import Capability
 from newsengine.providers.http import fetch
 from newsengine.providers.parsing import parse_ts as _parse_any
 from newsengine.providers.price.common import check_quotes
 from newsengine.reliability.errors import BadData
+
+log = get_logger(__name__)
 
 BASE_URL = "https://data.alpaca.markets"
 TIMEFRAMES = {"1m": "1Min", "5m": "5Min", "1h": "1Hour", "1d": "1Day"}
@@ -99,15 +103,20 @@ class AlpacaPrice:
             snap = snaps.get(ticker)
             if not isinstance(snap, dict):
                 continue
-            trade = snap.get("latestTrade") or {}
+            trade = snap.get("latestTrade")
             prev = snap.get("prevDailyBar") or {}
+            if not isinstance(trade, dict) or not trade.get("t"):
+                # one symbol without a trade must not sink the batch [review #16 item 6]
+                log.info("alpaca.symbol_skipped", ticker=ticker, reason="no latestTrade")
+                continue
             try:
                 price = float(trade.get("p") or 0)
                 observed = parse_ts(trade.get("t"))
                 pc = float(prev.get("c") or 0)
                 pc_date = ny_date(parse_ts(prev["t"])) if pc > 0 and prev.get("t") else None
-            except (TypeError, ValueError) as exc:
-                raise BadData(f"alpaca: {ticker}: {exc}", provider=self.name) from exc
+            except (TypeError, ValueError, BadData) as exc:
+                log.warning("alpaca.symbol_skipped", ticker=ticker, reason=str(exc))
+                continue
             if price <= 0:
                 continue
             out.append(
@@ -170,6 +179,9 @@ class AlpacaPrice:
                             c=float(row["c"]),
                             v=float(row.get("v") or 0),
                             n=int(row.get("n") or 0),
+                            # Alpaca daily bars are regular-session bars: they may seed the
+                            # reference close (PriceBook.seed_close_bar)
+                            session=Session.REGULAR if res == "1d" else None,
                         )
                     )
                 except (KeyError, TypeError, ValueError) as exc:
