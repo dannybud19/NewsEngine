@@ -15,8 +15,8 @@ install:
 	fi
 
 lint:
-	$(BIN)/ruff check src tests
-	$(BIN)/ruff format --check src tests
+	$(BIN)/ruff check src tests scripts
+	$(BIN)/ruff format --check src tests scripts
 
 format:
 	$(BIN)/ruff check --fix src tests

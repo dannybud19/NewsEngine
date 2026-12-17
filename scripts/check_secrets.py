@@ -13,7 +13,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-EXCLUDE = r"^(\.venv|\.git|\.mypy_cache|\.ruff_cache|\.pytest_cache|htmlcov|state|data)/|^\.secrets\.baseline$"
+EXCLUDE = (
+    r"^(\.venv|\.git|\.mypy_cache|\.ruff_cache|\.pytest_cache|htmlcov|state|data)/"
+    r"|^\.secrets\.baseline$"
+)
 
 
 def found(results: dict[str, list[dict[str, str]]]) -> set[tuple[str, str]]:
