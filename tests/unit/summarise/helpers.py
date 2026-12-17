@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
+import pytest
+
+from newsengine.localdb import LocalDB
 from newsengine.models import Session
 from newsengine.summarise.base import SummaryArticle, SummaryRequest, story_version
 
@@ -50,3 +56,20 @@ def request(
         story_version=story_version([a.id for a in articles]),
         articles=tuple(articles),
     )
+
+
+@pytest.fixture(autouse=True)
+def _close_localdbs(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Close every LocalDB a test opened, so no sqlite ResourceWarning leaks into the run."""
+    opened: list[LocalDB] = []
+    original = LocalDB.__init__
+
+    def tracking_init(self: LocalDB, *args: Any, **kwargs: Any) -> None:
+        original(self, *args, **kwargs)
+        opened.append(self)
+
+    monkeypatch.setattr(LocalDB, "__init__", tracking_init)
+    yield
+    for db in opened:
+        with contextlib.suppress(Exception):
+            db.close()
