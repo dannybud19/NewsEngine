@@ -91,7 +91,7 @@ _POSITIVE: Final[tuple[tuple[EventType, re.Pattern[str]], ...]] = (
             r"\bto be (?:acquired|bought|taken private) by\b",
             r"\btakeover (?:target|approach)\b",
             r"\breceives? .{0,30}\b(?:bid|offer|takeover|buyout)\b",
-            r"\bexplor(?:es|ing) (?:a )?sale\b",
+            r"\bexplor(?:es|ing) (?:a )?sale of (?:the company|itself)\b",
             r"\bgo(?:es|ing)? private\b",
         ),
     ),
@@ -99,9 +99,13 @@ _POSITIVE: Final[tuple[tuple[EventType, re.Pattern[str]], ...]] = (
         _E.GOV_ACTION,
         _rx(
             r"\bexport (?:ban|curb|control|restriction|limit|license)s?\b",
-            r"\bbans?\b",
-            r"\bbanned\b",
-            r"\bbanning\b",
+            # a ban needs a government actor or a ban on products/trade, so "Apple bans
+            # employees from using ChatGPT" is not a government action [review #17]
+            r"\b(?:us|u\.s\.|china|chinese|beijing|washington|eu|european union|government|"
+            r"regulators?|commerce department|white house|fcc|india|russia|congress|state)\b"
+            r".{0,40}\bban(?:s|ned|ning)?\b",
+            r"\bban(?:s|ned|ning)?\b.{0,40}\b(?:exports?|imports?|sales?|use|devices?|chips?|"
+            r"products?|iphones?|apps?)\b",
             r"\bban on\b",
             r"\bsanction(?:s|ed)?\b",
             r"\bblocks? (?:the )?(?:sale|deal|merger|acquisition)\b",
@@ -118,6 +122,7 @@ _POSITIVE: Final[tuple[tuple[EventType, re.Pattern[str]], ...]] = (
             r"(?:its\s+|full[- ]year\s+|annual\s+|quarterly\s+|fiscal(?:\s+\d{4})?\s+|"
             r"\d{4}\s+|(?:first|second|third|fourth)[- ]quarter\s+|q[1-4]\s+)*"
             r"(?:guidance|outlook|forecasts?)\b",
+            r"\bleaves? (?:its )?(?:\w+ )?(?:guidance|outlook|forecast) unchanged\b",
             r"\bprofit warning\b",
             r"\bpreliminary (?:results|revenue)\b",
             r"\bwarns\b",
@@ -129,7 +134,9 @@ _POSITIVE: Final[tuple[tuple[EventType, re.Pattern[str]], ...]] = (
         _rx(
             r"\b(?:ceo|cfo|coo|chief executive|chief financial|chief operating|chairman)\b"
             r".{0,40}\b(?:resign\w*|steps? down|stepping down|step down|depart\w*|ousted|fired|"
-            r"exits?|leaves?|leaving|retir\w+|dies|died|death|medical leave|quits?)\b",
+            r"exits?|leaves?|leaving|retir\w+|dies|died|death|medical leave|quits?)\b"
+            r"(?!\s+(?:its\s+|the\s+)?(?:\w+\s+)?(?:guidance|outlook|forecasts?|rates?|"
+            r"targets?|unchanged|door|open|room))",
             r"\b(?:resign\w*|steps? down|stepping down|step down|depart\w*|ousted|fired|exits?|"
             r"leaves?|leaving|retir\w+|quits?)\b.{0,40}\b(?:ceo|cfo|coo|chief executive|"
             r"chief financial|chief operating|chairman)\b",
@@ -177,7 +184,7 @@ _POSITIVE: Final[tuple[tuple[EventType, re.Pattern[str]], ...]] = (
             r"\bacquisition of\b",
             r"\btakeover (?:of|bid|offer)\b",
             r"\bbuyout\b",
-            r"\bbid for\b",
+            r"\b(?:bids?|offers?) for\b",
         ),
     ),
     (
@@ -294,17 +301,25 @@ _HEDGE = _rx(
     r"\bweighs?\b",
     r"\bweighing\b",
     r"\bcould\b",
-    r"\bmay\b",
+    r"(?<!\bin )\bmay\b(?!\s+\d)",  # not the month ("in May", "May 5")
     r"\bmight\b",
     r"\bsources? (?:say|said)\b",
     r"\bpeople familiar\b",
     r"\brumou?r(?:s|ed)?\b",
     r"\bexplor(?:es|ing)\b",
 )
-# The active form "X to acquire Y": when the watched company only appears after the verb,
-# it is the target, not the acquirer.
+# Who is buying whom, for the watched company of one ticker [review #17]:
+# active "X to acquire Y" / "X makes takeover offer for Y": X acquires, Y is the target;
+# passive "Y agrees to be acquired by X" / "Y receives bid from X": Y is the target.
 _ACQUIRE_VERB = re.compile(
-    r"\b(?:acquire|acquires|buy|buys|purchase|purchases|takeover of|bid for|merge with)\b",
+    r"\b(?:acquire|acquires|acquiring|buy|buys|buying|purchase|purchases|takeover of|"
+    r"(?:takeover |buyout )?(?:bids?|offers?|approach) for|merge with|acquisition of|buyout of)\b"
+    r"(?!\s+back)",
+    re.IGNORECASE,
+)
+_PASSIVE_BY = re.compile(
+    r"\b(?:to be|being|was|is|be|agree[sd]? to be) (?:acquired|bought|taken private|taken over)"
+    r"(?: by)?\b|\breceives? .{0,30}\b(?:bid|offer|takeover|buyout|approach)\b(?: from)?",
     re.IGNORECASE,
 )
 
@@ -323,25 +338,42 @@ def _matches(text: str) -> list[EventType]:
     return sorted(found, key=lambda t: (-SPEC[t].severity, _ORDER[t]))
 
 
-def _is_target(text: str, aliases: Sequence[str]) -> bool:
-    m = _ACQUIRE_VERB.search(text)
-    if m is None or not aliases:
-        return False
-    before, after = text[: m.start()].lower(), text[m.end() :].lower()
+def _named(s: str, aliases: Sequence[str]) -> bool:
+    return any(re.search(rf"\b{re.escape(a.lower())}\b", s.lower()) for a in aliases if a)
 
-    def named(s: str) -> bool:
-        return any(re.search(rf"\b{re.escape(a.lower())}\b", s) for a in aliases if a)
 
-    return named(after) and not named(before)
+def deal_role(text: str, aliases: Sequence[str]) -> EventType | None:
+    """TAKEOVER_TARGET or MA_ACQUIRER for the company named by ``aliases``, None when the
+    text does not say (or no aliases are given)."""
+    if not aliases:
+        return None
+    for rx, before_role, after_role in (
+        (_PASSIVE_BY, _E.TAKEOVER_TARGET, _E.MA_ACQUIRER),
+        (_ACQUIRE_VERB, _E.MA_ACQUIRER, _E.TAKEOVER_TARGET),
+    ):
+        m = rx.search(text)
+        if m is None:
+            continue
+        before, after = text[: m.start()], text[m.end() :]
+        if _named(before, aliases):
+            return before_role
+        if _named(after, aliases):
+            return after_role
+    return None
+
+
+def _sorted(found: Sequence[EventType]) -> list[EventType]:
+    return sorted(dict.fromkeys(found), key=lambda t: (-SPEC[t].severity, _ORDER[t]))
 
 
 def _refine(found: list[EventType], text: str, aliases: Sequence[str]) -> list[EventType]:
-    if _E.MA_ACQUIRER in found and _is_target(text, aliases):
-        found = [_E.TAKEOVER_TARGET if t is _E.MA_ACQUIRER else t for t in found]
-        found = sorted(dict.fromkeys(found), key=lambda t: (-SPEC[t].severity, _ORDER[t]))
+    deal = {_E.MA_ACQUIRER, _E.TAKEOVER_TARGET}
+    if deal & set(found):
+        role = deal_role(text, aliases)
+        if role is not None:
+            found = _sorted([role if t in deal else t for t in found])
     if _E.EXEC_EXIT in found and _PLANNED_RETIREMENT.search(text):
-        found = [_E.EXEC_CHANGE_PLANNED if t is _E.EXEC_EXIT else t for t in found]
-        found = sorted(dict.fromkeys(found), key=lambda t: (-SPEC[t].severity, _ORDER[t]))
+        found = _sorted([_E.EXEC_CHANGE_PLANNED if t is _E.EXEC_EXIT else t for t in found])
     return found
 
 

@@ -153,3 +153,48 @@ def test_8k_item_refined_from_wording() -> None:
         event_type=EventType.EXEC_CHANGE_PLANNED.value,
     )
     assert classify(plain).event_type is E.EXEC_CHANGE_PLANNED
+
+
+ALIASES = {
+    "MSFT": ["MSFT", "Microsoft"],
+    "NVDA": ["NVDA", "Nvidia"],
+    "GOOGL": ["GOOGL", "Alphabet", "Google"],
+}
+
+
+@pytest.mark.parametrize(
+    ("headline", "ticker", "expected"),
+    [
+        # review #17 item 1: the passive form is a target only for the company being bought
+        ("Activision agrees to be acquired by Microsoft", "MSFT", E.MA_ACQUIRER),
+        ("Nvidia agrees to be acquired by Microsoft", "NVDA", E.TAKEOVER_TARGET),
+        ("Nvidia agrees to be acquired by Microsoft", "MSFT", E.MA_ACQUIRER),
+        # item 2: one headline, a different type per ticker
+        ("Microsoft to acquire Nvidia for $500 billion", "MSFT", E.MA_ACQUIRER),
+        ("Microsoft to acquire Nvidia for $500 billion", "NVDA", E.TAKEOVER_TARGET),
+        ("Broadcom makes takeover offer for Nvidia", "NVDA", E.TAKEOVER_TARGET),
+        ("Broadcom bids for Nvidia in $500 billion offer", "NVDA", E.TAKEOVER_TARGET),
+        ("Nvidia receives takeover bid from Broadcom", "NVDA", E.TAKEOVER_TARGET),
+    ],
+)
+def test_deal_role_per_ticker(headline: str, ticker: str, expected: EventType) -> None:
+    title, _ = normalise_title(headline)
+    assert classify_text(title, aliases=ALIASES[ticker]).event_type is expected
+
+
+@pytest.mark.parametrize(
+    ("headline", "not_type"),
+    [
+        ("Apple bans employees from using ChatGPT", E.GOV_ACTION),
+        ("Alphabet explores sale of Verily unit", E.TAKEOVER_TARGET),
+        ("Nvidia CFO leaves guidance unchanged", E.EXEC_EXIT),
+    ],
+)
+def test_review_false_positives(headline: str, not_type: EventType) -> None:
+    assert _cls(headline).event_type is not not_type
+
+
+def test_may_the_month_is_not_a_hedge() -> None:
+    assert _cls("Nvidia to report Q1 earnings in May").rumour is False
+    assert _cls("Nvidia Q1 results due May 28").rumour is False
+    assert _cls("Nvidia may cut guidance").rumour is True
