@@ -1,4 +1,4 @@
-"""Decider: the decision table, price rows only in P6a (ARCH 10.2, research 03 section 5.3).
+"""Decider: the decision table, price rows (P6a) and news rows (P6b) (ARCH 10.2, research 03 s5.3).
 
 ``evaluate(ticker, now, price_state, stories)`` runs on every price poll (and, from P6b, on
 every story update) and returns the candidates for that ticker:
@@ -19,8 +19,32 @@ as the PriceBook (2 polls; in PRE/POST also 3 minutes apart). It is counted on t
 against the corporate-action adjusted reference, so a configured split never confirms a fake
 crash. A new reference (re-pin or new session day) restarts every count [O-39, O-59].
 
+News rows (P6b) [D-07, D-08, O-13, O-14, O-16, O-33, O-35, O-38]. For every open story of
+the ticker the news score N is computed (``scoring.score``) and the best row is proposed:
+
+- P1 heavy story and abs(``move_since_news``) >= ``early_bar_pct`` (1.5%) confirmed inside the
+  ``move_since_news_window_min`` (60 min) after ``first_seen`` -> INTERRUPT ``early_move``
+  when abs(move_day) < trigger, else ``news_and_move``. ``move_since_news`` is measured from
+  ``story.first_seen_price`` (the price when the story was first seen) [O-35], so a move that
+  happened before the news never counts. Confirmation uses the ladder rule (2 polls; PRE/POST
+  also 3 minutes apart) on the current value: nothing is latched.
+- P2 critical story and ``critical_news_interrupts`` -> INTERRUPT ``critical_news`` ("price not
+  moved yet") [O-14, O-33].
+- P3 heavy story without the early move, N >= ``digest_news`` (30), a critical story while
+  ``critical_news_interrupts`` is off, or any EARNINGS story -> DIGEST (stored as an Alert
+  row) [O-16, O-38].
+- P4 anything else -> no candidate (AMBIENT: the story stays visible in ``/stories``).
+
+Story candidates have ``origin="news"`` (dedupe key ``{kind}|{story_id}|{tier}``, O-52) and
+carry ``score`` (N), ``corroboration`` (single source = "unconfirmed", O-38) and the news
+reference: ``news_ref_price = story.first_seen_price``, ``news_ref_time = story.first_seen``,
+``move_since_news`` (the current value at decision time). The
+ladder row's attached story carries the same news fields. Ladder candidates come first in the
+returned list, then news candidates by priority.
+
 The Decider holds no alert state: which levels already fired, re-arming and budgets are the
-gates' job (``scoring.gates``).
+gates' job (``scoring.gates``). Its only memory is the confirmation counts (ladder levels and,
+per story, the early bar).
 """
 
 from __future__ import annotations
@@ -42,13 +66,16 @@ from newsengine.models import (
 from newsengine.prices.book import PriceState
 from newsengine.scoring.candidates import (
     DIGEST_ROW_LEVEL,
+    PRIORITY_P1,
     PRIORITY_P2,
     PRIORITY_P3,
     AlertCandidate,
     direction_of,
     level_int,
 )
+from newsengine.scoring.score import NewsVerdict, judge, move_since_news
 from newsengine.scoring.split_guard import SplitGuard
+from newsengine.taxonomy import EventType
 
 EXTENDED_CONFIRM_SPAN = timedelta(minutes=3)  # research 08 row 10, same as the PriceBook
 STORY_ATTACH_WINDOW = timedelta(minutes=60)  # O-15: a story seen within 60 min is the cause
@@ -70,6 +97,18 @@ class _Streak:
     count: int
     first_at: datetime
     sign: int
+
+
+@dataclass
+class _Early:
+    """Early-bar confirmation for one story [O-35]."""
+
+    count: int = 0
+    first_at: datetime | None = None
+    sign: int = 0
+    confirmed: bool = False
+    last_obs: datetime | None = None
+    base: float | None = None  # first_seen_price the counts belong to
 
 
 @dataclass
@@ -95,7 +134,10 @@ class Decider:
         self.confirm_polls = max(1, cfg.price.confirm_polls)
         self.ext_mult = cfg.price.extended_price_multiplier
         self.split = split_guard or SplitGuard(cfg)
+        self.early_bar = cfg.price.early_bar_pct
+        self.early_window = timedelta(minutes=cfg.price.move_since_news_window_min)
         self._t: dict[str, _Track] = {}
+        self._early: dict[str, _Early] = {}
 
     # ------------------------------------------------------------ helpers
     def _threshold(self, level: float, extended: bool) -> float:
@@ -123,8 +165,18 @@ class Decider:
                 tr.confirmed.add(level)
 
     @staticmethod
-    def attached_story(ticker: str, now: datetime, stories: Sequence[Story]) -> Story | None:
-        """The most recently active open story for ``ticker`` seen within the last 60 min."""
+    def attached_story(
+        ticker: str,
+        now: datetime,
+        stories: Sequence[Story],
+        *,
+        heavy_since: datetime | None = None,
+        verdicts: dict[str, NewsVerdict] | None = None,
+    ) -> Story | None:
+        """The story a ladder move is attached to [O-15]: the most recently active open story
+        for ``ticker`` seen within the last 60 min; failing that (P6b), the highest-scoring
+        heavy story first seen since ``heavy_since`` (the reference close), so an overnight
+        earnings story stays the cause of the pre-market move it explains."""
         live = [
             s
             for s in stories
@@ -132,7 +184,19 @@ class Decider:
             and s.status is StoryStatus.OPEN
             and now - STORY_ATTACH_WINDOW <= s.last_seen <= now + timedelta(minutes=5)
         ]
-        return max(live, key=lambda s: s.last_seen) if live else None
+        if live:
+            return max(live, key=lambda s: s.last_seen)
+        if heavy_since is None or not verdicts:
+            return None
+        heavy = [
+            s
+            for s in stories
+            if s.ticker.upper() == ticker.upper()
+            and s.id in verdicts
+            and verdicts[s.id].heavy
+            and heavy_since <= s.first_seen <= now
+        ]
+        return max(heavy, key=lambda s: (verdicts[s.id].n, s.first_seen)) if heavy else None
 
     # ------------------------------------------------------------ evaluate
     def evaluate(
@@ -167,7 +231,9 @@ class Decider:
             for lvl in self.ladder
             if lvl in tr.confirmed and abs(move) >= self._threshold(lvl, ps.extended)
         ]
-        story = self.attached_story(ticker, now, stories)
+        mine = [s for s in stories if s.ticker.upper() == ticker and s.status is StoryStatus.OPEN]
+        verdicts = {s.id: judge(s, self.cfg, stories) for s in mine}
+        story = self.attached_story(ticker, now, mine, heavy_since=ps.ref_time, verdicts=verdicts)
         low = ps.extended or ps.confidence is Confidence.LOW
         base = dict(
             ticker=ticker,
@@ -190,11 +256,14 @@ class Decider:
             ref_provisional=ps.ref_provisional,
             tickers=(ticker,),
         )
+        out: list[AlertCandidate] = []
         if hit:
             level = max(hit)
             trace = (f"decide:ladder {level:g}% move {move:+.2f}%",)
             if story is not None:
-                return [
+                v = verdicts.get(story.id)
+                news = self._news_fields(story, ps)
+                out.append(
                     AlertCandidate(
                         tier=Tier.INTERRUPT,
                         priority=PRIORITY_P2,
@@ -205,26 +274,27 @@ class Decider:
                         needs_summary=True,
                         event_type=story.event_type.value,
                         trace=(*trace, f"decide:story {story.id}"),
+                        **{**base, **news, "score": v.n if v else None},  # type: ignore[arg-type]
+                    )
+                )
+            else:
+                out.append(
+                    AlertCandidate(
+                        tier=Tier.INTERRUPT,
+                        priority=PRIORITY_P2,
+                        kind=AlertKind.PRICE_ONLY,
+                        story_id=None,
+                        ladder_level=level_int(level),
+                        corroboration=None,
+                        needs_summary=False,  # O-15: template reason, no Claude call
+                        trace=trace,
                         **base,  # type: ignore[arg-type]
                     )
-                ]
-            return [
-                AlertCandidate(
-                    tier=Tier.INTERRUPT,
-                    priority=PRIORITY_P2,
-                    kind=AlertKind.PRICE_ONLY,
-                    story_id=None,
-                    ladder_level=level_int(level),
-                    corroboration=None,
-                    needs_summary=False,  # O-15: template reason, no Claude call
-                    trace=trace,
-                    **base,  # type: ignore[arg-type]
                 )
-            ]
-        if self.digest_pct in tr.confirmed and abs(move) >= self._threshold(
+        elif self.digest_pct in tr.confirmed and abs(move) >= self._threshold(
             self.digest_pct, ps.extended
         ):
-            return [
+            out.append(
                 AlertCandidate(
                     tier=Tier.DIGEST,
                     priority=PRIORITY_P3,
@@ -236,5 +306,114 @@ class Decider:
                     trace=(f"decide:digest row {self.digest_pct:g}% move {move:+.2f}%",),
                     **base,  # type: ignore[arg-type]
                 )
-            ]
-        return []
+            )
+        news_rows: list[AlertCandidate] = []
+        for s in mine:
+            c = self._news_row(s, verdicts[s.id], ps, move, base)
+            if c is not None:
+                news_rows.append(c)
+        news_rows.sort(key=lambda c: (c.priority, -(c.score or 0.0), c.story_id or ""))
+        return [*out, *news_rows]
+
+    # ------------------------------------------------------------ news rows (P6b)
+    def _news_fields(self, story: Story, ps: PriceState) -> dict[str, object]:
+        """``move_since_news``, ``news_ref_price``, ``news_ref_time`` for a story [O-35]."""
+        if story.first_seen_price is None:
+            return {"move_since_news": None, "news_ref_price": None, "news_ref_time": None}
+        msn = move_since_news(story, ps.price)
+        return {
+            "move_since_news": msn,
+            "news_ref_price": story.first_seen_price,
+            "news_ref_time": story.first_seen,
+        }
+
+    def early_confirmed(self, story: Story, ps: PriceState) -> bool:
+        """Count the early bar on ``move_since_news`` for ``story`` with this poll. True while
+        the CURRENT move since news has held the bar for ``confirm_polls`` consecutive polls
+        inside the window after ``first_seen`` [O-35, D-08]. Nothing is latched: a spike that
+        reverted before the story turned heavy never interrupts later (PR #19 review)."""
+        base = story.first_seen_price
+        if base is None or ps.price is None or ps.observed_at is None:
+            return False
+        e = self._early.setdefault(story.id, _Early())
+        if e.base != base:  # first_seen_price (re)set: start over
+            self._early[story.id] = e = _Early(base=base)
+        obs = ps.observed_at
+        if e.last_obs is not None and obs <= e.last_obs:
+            return e.confirmed
+        e.last_obs = obs
+        msn = (ps.price - base) / base * 100.0
+        inside = story.first_seen <= obs <= story.first_seen + self.early_window
+        if not inside or abs(msn) < self._threshold(self.early_bar, ps.extended):
+            e.count, e.first_at, e.sign, e.confirmed = 0, None, 0, False
+            return False
+        sign = 1 if msn > 0 else -1
+        if sign != e.sign or e.first_at is None:
+            e.count, e.first_at, e.sign = 0, obs, sign
+        e.count += 1
+        enough = e.count >= self.confirm_polls
+        if enough and ps.extended:
+            enough = obs - e.first_at >= EXTENDED_CONFIRM_SPAN
+        e.confirmed = enough
+        return e.confirmed
+
+    def _news_row(
+        self,
+        story: Story,
+        v: NewsVerdict,
+        ps: PriceState,
+        move: float,
+        base: dict[str, object],
+    ) -> AlertCandidate | None:
+        early = self.early_confirmed(story, ps) and v.heavy
+        trigger = self._threshold(self.ladder[0], ps.extended)
+        score_txt = f"decide:N {v.n:.1f} {story.event_type.value}"
+        common: dict[str, object] = {
+            **base,
+            **self._news_fields(story, ps),
+            "story_id": story.id,
+            "ladder_level": None,
+            "origin": "news",
+            "score": v.n,
+            "corroboration": story.corroboration,
+            "event_type": story.event_type.value,
+        }
+        if early:
+            kind = AlertKind.EARLY_MOVE if abs(move) < trigger else AlertKind.NEWS_AND_MOVE
+            msn = common["move_since_news"]
+            return AlertCandidate(
+                tier=Tier.INTERRUPT,
+                priority=PRIORITY_P1,
+                kind=kind,
+                needs_summary=True,
+                trace=(score_txt, f"decide:P1 heavy + early move {msn:+.2f}% since news"),
+                **common,  # type: ignore[arg-type]
+            )
+        if v.critical and self.cfg.alerts.critical_news_interrupts:
+            return AlertCandidate(
+                tier=Tier.INTERRUPT,
+                priority=PRIORITY_P2,
+                kind=AlertKind.CRITICAL_NEWS,
+                needs_summary=True,
+                trace=(score_txt, "decide:P2 confirmed critical news, price not moved yet"),
+                **common,  # type: ignore[arg-type]
+            )
+        why = None
+        if v.heavy:
+            why = "heavy, no early move"
+        elif v.critical:
+            why = "critical (critical_news_interrupts off)"
+        elif v.n >= self.cfg.scoring.digest_news:
+            why = f"N >= {self.cfg.scoring.digest_news:g}"
+        elif story.event_type is EventType.EARNINGS:
+            why = "earnings always digested [O-16]"
+        if why is None:
+            return None  # P4 AMBIENT: no Alert row
+        return AlertCandidate(
+            tier=Tier.DIGEST,
+            priority=PRIORITY_P3,
+            kind=AlertKind.NEWS_AND_MOVE,
+            needs_summary=False,
+            trace=(score_txt, f"decide:P3 digest ({why})"),
+            **common,  # type: ignore[arg-type]
+        )
