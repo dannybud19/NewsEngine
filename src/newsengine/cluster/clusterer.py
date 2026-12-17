@@ -229,6 +229,17 @@ class Clusterer:
             await self.store.upsert_article(a)
         return await self._finish(touched)
 
+    async def set_first_seen_price(self, story_id: str, price: float | None) -> Story | None:
+        """Set ``first_seen_price`` on a live story (the engine resolves it from the price
+        history, O-35) and persist it. Returns a copy of the story, or None if unknown."""
+        lv = self._stories.get(story_id)
+        if lv is None:
+            return None
+        if lv.story.first_seen_price != price:
+            lv.story.first_seen_price = price
+            await self.store.upsert_story(lv.story)
+        return lv.story.model_copy(deep=True)
+
     async def load_active(self, now: datetime) -> int:
         """Rebuild in-memory state from the store after a restart. Returns stories loaded."""
         since = now - timedelta(hours=self.cfg.follows_lookback_h)

@@ -127,11 +127,13 @@ class FailoverChain[P: ChainProvider]:
         # the sticky provider first, then the ones below it, then the ones above it
         return self.providers[idx:] + self.providers[:idx]
 
-    def _skip_reason(self, p: P, need: Hashable) -> ProviderError | None:
+    def _skip_reason(
+        self, p: P, need: Hashable, *, reserve_ok: bool = False
+    ) -> ProviderError | None:
         if need not in p.capabilities:
             return LacksCapability(f"{p.name} lacks {need}")
         quota = self.quotas.get(p.name)
-        if quota is not None and not quota.has_room():
+        if quota is not None and not quota.has_room(reserve_ok=reserve_ok):
             return QuotaExhausted(f"{p.name} quota at reserve")
         limiter = self.limiters.get(p.name)
         if limiter is not None and not limiter.has_capacity():
@@ -141,13 +143,19 @@ class FailoverChain[P: ChainProvider]:
         return None
 
     # ------------------------------------------------------------ one attempt
-    async def _attempt[T](self, p: P, op: Callable[[P], Awaitable[T]], consumed: list[int]) -> T:
+    async def _attempt[T](
+        self,
+        p: P,
+        op: Callable[[P], Awaitable[T]],
+        consumed: list[int],
+        reserve_ok: bool = False,
+    ) -> T:
         quota = self.quotas.get(p.name)
         limiter: AbstractAsyncContextManager[Any] = self.limiters.get(p.name) or nullcontext()
 
         async def once() -> T:
             if quota is not None:
-                if not quota.try_consume():
+                if not quota.try_consume(reserve_ok=reserve_ok):
                     raise QuotaExhausted(f"{p.name} quota at reserve")
                 consumed[0] += 1
             try:
@@ -160,11 +168,11 @@ class FailoverChain[P: ChainProvider]:
 
         return await self._retry(once)
 
-    async def _try[T](self, p: P, op: Callable[[P], Awaitable[T]]) -> T:
+    async def _try[T](self, p: P, op: Callable[[P], Awaitable[T]], reserve_ok: bool = False) -> T:
         """One provider, with every outcome settled on its breaker (never left half-open)."""
         consumed = [0]
         try:
-            result = await self._attempt(p, op, consumed)
+            result = await self._attempt(p, op, consumed, reserve_ok)
         except Exception as exc:
             self._on_failure(p, exc, consumed[0])
             raise
@@ -221,20 +229,23 @@ class FailoverChain[P: ChainProvider]:
             return await body()
 
     # ------------------------------------------------------------ public API
-    async def call[T](self, op: Callable[[P], Awaitable[T]], need: Hashable) -> tuple[T, str]:
+    async def call[T](
+        self, op: Callable[[P], Awaitable[T]], need: Hashable, *, reserve_ok: bool = False
+    ) -> tuple[T, str]:
         """First good answer as ``(result, provider_name)``; raises :class:`Offline` or
-        :class:`AllProvidersFailed`."""
+        :class:`AllProvidersFailed`. ``reserve_ok`` lets backfill and on-demand calls use the
+        10% daily quota reserve (P8a backfill)."""
 
         async def body() -> tuple[T, str]:
             errors: dict[str, Exception] = {}
             top = next((p.name for p in self.providers if need in p.capabilities), None)
             for p in self._ordered(need, use_sticky=True):
-                skip = self._skip_reason(p, need)
+                skip = self._skip_reason(p, need, reserve_ok=reserve_ok)
                 if skip is not None:
                     errors[p.name] = skip
                     continue
                 try:
-                    result = await self._try(p, op)
+                    result = await self._try(p, op, reserve_ok)
                 except Exception as exc:
                     errors[p.name] = exc
                     continue
@@ -251,6 +262,7 @@ class FailoverChain[P: ChainProvider]:
         n: int = 2,
         *,
         exclude: Collection[str] = (),
+        reserve_ok: bool = False,
     ) -> list[tuple[T, str]]:
         """Answers from the top ``n`` healthy providers, in config order (news uses this so
         outlet counts see more than one feed, D-07). Providers named in ``exclude`` are not
@@ -265,12 +277,12 @@ class FailoverChain[P: ChainProvider]:
                     break
                 if p.name in exclude:
                     continue
-                skip = self._skip_reason(p, need)
+                skip = self._skip_reason(p, need, reserve_ok=reserve_ok)
                 if skip is not None:
                     errors[p.name] = skip
                     continue
                 try:
-                    result = await self._try(p, op)
+                    result = await self._try(p, op, reserve_ok)
                 except Exception as exc:
                     errors[p.name] = exc
                     continue

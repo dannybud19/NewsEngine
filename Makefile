@@ -5,7 +5,7 @@ BIN    := $(VENV)/bin
 PY     := $(BIN)/python
 UV     := $(shell command -v uv 2>/dev/null || echo $(HOME)/.local/bin/uv)
 
-.PHONY: install lint format typecheck test test-integration check secrets run feed clean
+.PHONY: install lint format typecheck test test-integration check secrets run demo feed clean
 
 install:
 	@if [ -x "$(UV)" ]; then \
@@ -43,6 +43,10 @@ secrets:
 
 run:
 	$(PY) -m newsengine serve
+
+# Keyless demo: replays the recorded fixture day at 60x on http://127.0.0.1:8787 (P8a)
+demo:
+	$(PY) -m newsengine serve --demo --speed 60
 
 feed:
 	$(PY) -m newsengine feed

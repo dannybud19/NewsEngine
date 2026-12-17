@@ -392,7 +392,8 @@ class AlertGates:
 
         # ---- price-only hold + peer check [O-24, O-40, O-50]
         if is_price_interrupt and direction is not None:
-            if not released and self.hold_polls > 0:
+            # backfilled moves go to the digest anyway: no confirm-poll hold (P8a backfill)
+            if not released and self.hold_polls > 0 and not c.is_backfill:
                 res = self._hold(ticker, c, direction, trace)
                 if res is not None:
                     return res

@@ -158,6 +158,8 @@ class DigestReason(StrEnum):
     WORK_START = "work_start"
     WAKE = "wake"
     RESTART = "restart"
+    RECONNECT = "reconnect"  # after a network outage longer than 5 min (P8a)
+    ON_DEMAND = "on_demand"  # GET /digest?since= preview, never delivered (P8a)
 
 
 class BreakerState(StrEnum):

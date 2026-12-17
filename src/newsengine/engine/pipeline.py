@@ -1,0 +1,1208 @@
+"""Engine: the one place that wires every component (ARCH 3, 16) [O-07, O-09, O-38, O-41,
+O-43, D-02, D-04, D-10].
+
+One process, one asyncio loop. ``Engine.build`` creates the components; ``start`` restores the
+last-known state and launches the supervised children:
+
+| child       | what it does                                                             |
+|-------------|--------------------------------------------------------------------------|
+| heartbeat   | wake detection every 5 s (``engine.wake``)                               |
+| prices      | price polls on the session cadence; offline -> waits on the network gate |
+| news        | primaries + media fan-in, clustering, story evaluation                  |
+| enrichment  | on-demand outlet lookups (Google News), never blocking a decision       |
+| summaries   | re-summarise unsummarised alerts once the summariser is back            |
+| digest      | work-start digest (also checked before every price evaluation)          |
+| snapshot    | ``state/last_known.json`` every 30 s and on stop                        |
+| sweeper     | closes stories past their window                                        |
+| catch-up    | wake and restart: network wait, backfill, digest                        |
+
+Start-up order (ARCH 3.2): load the snapshot (the API can serve at once), re-add alerts the
+durable event log knows but the store lost, seed reference closes, reload open stories,
+rebuild gate state from today's stored alerts [O-38], then poll. A restart and a wake share
+the catch-up path: backfill ``[watermark, now]`` with ``is_backfill`` (digest only, never a
+live push), then the digest, then live polling judges the current state once; a move still
+ongoing at wake pushes only if it was not alerted before (dedupe keys and rebuilt gates stop
+re-fires) [O-09, O-41].
+
+Every price poll and every story update runs the same path: ``evaluate(ticker)`` ->
+``Decider`` -> ``AlertGates.submit`` (store dedupe backstop) -> composer -> bus. Ingestion,
+backfill and evaluation hold one lock, so a backfill never interleaves with a live poll.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import random
+from collections.abc import Callable, Coroutine, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, cast
+
+import httpx
+
+from newsengine import __version__
+from newsengine.alerts.composer import AlertComposer, PriceStateLike
+from newsengine.bus.bus import EventBus
+from newsengine.bus.log import EventLog, MemoryEventLog, SqliteEventLog
+from newsengine.clock import Clock
+from newsengine.cluster.clusterer import Clusterer
+from newsengine.cluster.embedder import Embedder, make_embedder
+from newsengine.config import Settings
+from newsengine.digest.builder import DigestBuilder
+from newsengine.engine.backfill import Backfiller, BackfillOffline, BackfillReport
+from newsengine.engine.factory import (
+    PROVIDER_HOSTS,
+    LimitedEnricher,
+    ProviderSet,
+    build_chains,
+    build_providers,
+    make_quotas,
+)
+from newsengine.engine.supervisor import Supervisor
+from newsengine.engine.wake import Heartbeat, WakeEvent
+from newsengine.localdb import LocalDB
+from newsengine.logging import get_logger
+from newsengine.market.calendar import MarketCalendar, StaticCalendar
+from newsengine.market.quiet import QuietHours
+from newsengine.models import (
+    Alert,
+    AlertKind,
+    Article,
+    BarRes,
+    BreakerState,
+    Digest,
+    DigestReason,
+    Freshness,
+    IngestState,
+    LatestPrice,
+    ReasonStatus,
+    Session,
+    Story,
+    StoryStatus,
+    Tier,
+)
+from newsengine.news.poller import NewsPoller
+from newsengine.news.relevance import RelevanceGate
+from newsengine.prices.book import PriceBook, PriceState
+from newsengine.prices.poller import PricePoller
+from newsengine.prices.service import PriceService
+from newsengine.reliability.netgate import NetworkGate
+from newsengine.scheduling import Cadence
+from newsengine.scoring.candidates import AlertCandidate
+from newsengine.scoring.decide import Decider
+from newsengine.scoring.enrich import EnrichmentTrigger
+from newsengine.scoring.gates import AlertGates, GateResult
+from newsengine.scoring.score import judge
+from newsengine.scoring.split_guard import SplitGuard
+from newsengine.store.base import Store
+from newsengine.store.snapshot import SNAPSHOT_FILE, Snapshot
+from newsengine.summarise.base import Summariser
+from newsengine.summarise.service import SummaryService, build_summary_service
+
+log = get_logger(__name__)
+
+PRICE_WATERMARK_KEY = "price:poll"
+NAP_CHUNK_S = 5.0  # O-30: sleeps never longer than 5 s
+NEWS_MAX_NAP = timedelta(seconds=60)
+MIN_NAP = timedelta(seconds=1)  # a loop always sleeps a little, so it can never spin
+OUTAGE_BACKFILL_S = 300.0  # an outage longer than this is backfilled on reconnect
+CATCHUP_MAX_BACKOFF_S = 300.0
+# live polling waits for a failing catch-up at most this long (or this many failures),
+# then resumes and the gap is retried in the background [D-02, O-07]
+CATCHUP_BLOCK_S = 120.0
+CATCHUP_BLOCK_FAILURES = 3
+SWEEP_EVERY = timedelta(minutes=10)
+SUMMARY_SWEEP_EVERY = timedelta(seconds=60)
+SUMMARY_SWEEP_LOOKBACK = timedelta(hours=2)
+DIGEST_CHECK_EVERY = timedelta(seconds=30)
+SEED_CLOSE_LOOKBACK = timedelta(days=10)
+STORY_ARTICLE_LOOKBACK = timedelta(hours=72)
+REHYDRATE_EVENTS = 10_000
+ALERT_EVENT_TYPES = ("alert", "alert_deferred", "alert_updated")
+PUBLISHED_TIERS = (Tier.INTERRUPT, Tier.DIGEST_PRIORITY)
+
+Divert = Callable[[AlertCandidate], bool]
+
+
+@dataclass(frozen=True)
+class CatchUp:
+    """A pending wake or restart catch-up (ARCH 3.2 steps 3 to 7)."""
+
+    reason: DigestReason
+    requested_at: datetime
+    gap_s: float = 0.0
+
+
+def _fingerprint(a: Alert) -> tuple[Any, ...]:
+    """The fields whose change is worth an ``alert_updated`` event. A drifting move alone is
+    not (story candidates come back as an update on every poll, P6b note)."""
+    return (
+        a.tier,
+        a.story_id,
+        tuple(a.members),
+        a.ladder_level,
+        a.reason,
+        a.reason_status,
+        a.corroboration,
+    )
+
+
+class Engine:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        clock: Clock,
+        store: Store,
+        calendar: MarketCalendar,
+        localdb: LocalDB,
+        event_log: EventLog,
+        providers: ProviderSet,
+        summary_service: SummaryService,
+        embedder: Embedder,
+        snapshot: Snapshot | None,
+        heartbeat_tick: float = 5.0,
+        heartbeat_gap: float = 30.0,
+    ) -> None:
+        self.settings = settings
+        self.clock = clock
+        self.store = store
+        self.calendar = calendar
+        self.localdb = localdb
+        self.event_log = event_log
+        self.providers = providers
+        self.snapshot = snapshot
+        self.symbols = list(settings.symbols)
+        self.quiet = QuietHours(settings.quiet_hours)
+        self.bus = EventBus(event_log, clock)
+        self._bg: set[asyncio.Future[Any]] = set()
+
+        # ---- network gate and chains [O-43, O-54]
+        probe = self._probe if providers.price else None
+        self.netgate = NetworkGate(
+            clock,
+            bus_cb=self._on_netgate,
+            probe=probe,
+            probe_interval_s=settings.network.offline_probe_interval_s,
+            hosts=PROVIDER_HOSTS,
+        )
+        names = [p.name for p in providers.price] + [p.name for p in providers.media]
+        self.quotas = make_quotas(settings, localdb, clock, names)
+        self.price_chain, self.news_chain = build_chains(
+            providers, settings, clock, self.netgate, self.quotas
+        )
+
+        # ---- prices
+        self.book = PriceBook(calendar, settings, clock=clock)
+        pcfg = settings.providers.price
+        self.price_service = PriceService(
+            self.price_chain,
+            clock,
+            self.book,
+            cross_check_every=pcfg.cross_check_every,
+            frozen_polls=pcfg.frozen_polls,
+            on_event=self._on_price_event,
+        )
+        self.price_poller = PricePoller(
+            self.price_service,
+            store,
+            calendar,
+            Cadence.price(float(pcfg.regular_interval_s), float(pcfg.extended_interval_s)),
+            tickers=self.symbols,
+            rng=random.Random(settings.app.seed),
+        )
+
+        # ---- news
+        self.relevance = RelevanceGate(
+            settings.tickers,
+            relevance_min=settings.scoring.relevance_min,
+            roundup_min_tickers=settings.scoring.roundup_min_tickers,
+        )
+        self.news_poller = NewsPoller(
+            providers.primaries,
+            self.news_chain,
+            store,
+            self.relevance,
+            clock,
+            fan_in=settings.providers.news.fan_in,
+            limiters={
+                p.name: providers.limiters[p.name]
+                for p in providers.primaries
+                if p.name in providers.limiters
+            },
+            seed=settings.app.seed,
+        )
+        aliases = {t.symbol: [t.company, *t.aliases] for t in settings.tickers}
+        self.clusterer = Clusterer(store, embedder, settings.clustering, clock, aliases=aliases)
+
+        # ---- decisions [O-38, O-40, O-41]
+        split = SplitGuard(settings)
+        self.decider = Decider(settings, calendar, split_guard=split)
+        self._states: dict[str, PriceState] = {}
+        self.gates = AlertGates(
+            settings, self.quiet, calendar, clock, peers=self._peer_states, split_guard=split
+        )
+        self.summary_service = summary_service
+        companies = {t.symbol: t.company for t in settings.tickers}
+        # store=None: the engine writes alerts itself, so a late patch never overwrites the
+        # gates' row with the composer's copy
+        self.composer = AlertComposer(
+            summary_service,
+            _ComposerBook(self),
+            None,
+            clock,
+            companies=companies,
+            max_articles=settings.summariser.max_articles,
+        )
+        self.digest_builder = DigestBuilder(store, self.quiet, settings, gates=self.gates)
+        self.enrichment: EnrichmentTrigger | None = None
+        if providers.enricher is not None:
+            enricher = LimitedEnricher(
+                providers.enricher,
+                providers.limiters.get(providers.enricher.name),
+                self.netgate,
+            )
+            self.enrichment = EnrichmentTrigger(
+                enricher, 64, clock, cfg=settings, on_result=self._on_enriched
+            )
+
+        # ---- runtime
+        self.supervisor = Supervisor(clock)
+        self.heartbeat = Heartbeat(
+            clock, self.bus, tick=heartbeat_tick, gap=heartbeat_gap, on_wake=self._on_wake
+        )
+        self.backfiller = Backfiller(
+            self,
+            {"price": self.price_chain, "news": self.news_chain},
+            store,
+            calendar,
+        )
+        self._lock = asyncio.Lock()
+        self._catchup: CatchUp | None = None
+        self._catchup_event = asyncio.Event()
+        self._catchup_retry_at: datetime | None = None
+        self._catchup_failures = 0
+        self._catchup_first_try: datetime | None = None
+        # set once live polling stopped waiting: the frozen gap is retried in the background
+        self._catchup_gap: tuple[datetime, datetime] | None = None
+        self._fingerprints: dict[str, tuple[Any, ...]] = {}
+        self._fsp_at: dict[str, datetime] = {}  # story id -> first_seen its price belongs to
+        self._stale: dict[str, bool] = {}
+        self._summary_tried: dict[str, datetime] = {}  # alert id -> last sweeper attempt
+        self.started_at: datetime | None = None
+        self.last_price_poll: datetime | None = None
+        self.last_digest_at: datetime | None = None
+        self.last_backfill: BackfillReport | None = None
+        self.running = False
+        self.backfill_min_gap = timedelta(seconds=3 * float(pcfg.regular_interval_s))
+
+    # ================================================================ build
+    @classmethod
+    def build(
+        cls,
+        settings: Settings,
+        clock: Clock,
+        store: Store,
+        *,
+        providers: ProviderSet | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        summariser: Summariser | None = None,
+        embedder: Embedder | None = None,
+        event_log: EventLog | None = None,
+        calendar: MarketCalendar | None = None,
+        localdb: LocalDB | None = None,
+        state_dir: str | Path | None = None,
+        record: bool | None = None,
+        heartbeat_tick: float = 5.0,
+    ) -> Engine:
+        """Wire the engine. ``state_dir`` enables the snapshot and the durable SQLite event
+        log (serve mode); without it everything stays in memory (tests, replay).
+        ``providers`` overrides the adapters; else they are built from settings with
+        ``transport`` (respx, ``ReplayTransport`` or a fake market) in place of the network."""
+        cal = calendar or StaticCalendar(
+            pre=settings.market.pre,
+            post_end=settings.market.post_end,
+            early_close_post_end=settings.market.early_close_post_end,
+        )
+        state = Path(state_dir) if state_dir is not None else None
+        db = localdb or LocalDB(state / "local.sqlite3" if state is not None else ":memory:")
+        log_ = event_log or (SqliteEventLog(db) if state is not None else MemoryEventLog())
+        provs = providers or build_providers(
+            settings, clock, cal, transport=transport, record=record
+        )
+        service = build_summary_service(settings, clock, db, summariser=summariser)
+        return cls(
+            settings=settings,
+            clock=clock,
+            store=store,
+            calendar=cal,
+            localdb=db,
+            event_log=log_,
+            providers=provs,
+            summary_service=service,
+            embedder=embedder or make_embedder(settings.clustering),
+            snapshot=Snapshot(state / SNAPSHOT_FILE, clock) if state is not None else None,
+            heartbeat_tick=heartbeat_tick,
+        )
+
+    # ================================================================ small helpers
+    def _spawn(self, coro: Coroutine[Any, Any, Any]) -> None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:  # called outside the loop (sync code): nothing to run it on
+            coro.close()
+            return
+        task = asyncio.ensure_future(coro)
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+
+    def _on_netgate(self, kind: str, payload: dict[str, Any]) -> None:
+        self._spawn(self.bus.publish("status", {"kind": kind, **payload}))
+        if kind == "online" and float(payload.get("down_s") or 0.0) > OUTAGE_BACKFILL_S:
+            # a long Wi-Fi outage is a gap like a sleep: backfill it before polling on
+            self._request_catch_up(
+                CatchUp(DigestReason.RECONNECT, self.clock.now(), float(payload["down_s"]))
+            )
+
+    def _on_price_event(self, kind: str, payload: dict[str, Any]) -> None:
+        if kind in ("price_provider_changed", "price_disagreement", "prev_close_mismatch"):
+            self._spawn(self.bus.publish("status", {"kind": kind, **payload}))
+
+    async def _probe(self) -> object:
+        """One cheap call to the first price provider, outside the chain, so a probe never
+        touches breakers or quotas [O-43]."""
+        return await self.providers.price[0].get_quotes(self.symbols[:1])
+
+    def _peer_states(self) -> dict[str, PriceState]:
+        return dict(self._states)
+
+    def ticker_config(self, symbol: str) -> Any:
+        return self.settings.ticker(symbol)
+
+    # ================================================================ lifecycle
+    async def start(self, *, run_children: bool = True) -> None:
+        """Restore state, rebuild gates [O-38], then start the supervised children."""
+        now = self.clock.now()
+        self.started_at = now
+        await self.store.init()
+        data = self.snapshot.load() if self.snapshot is not None else None
+        if data is not None:
+            await self._restore(data)
+        await self._rehydrate_alerts()
+        await self._seed_closes(now)
+        if self.last_price_poll is None:
+            st = await self.store.get_ingest_state(PRICE_WATERMARK_KEY)
+            self.last_price_poll = st.watermark if st is not None else None
+        await self.clusterer.load_active(now)
+        await self.gates.rebuild(self.store, now)
+        for a in list(self.gates.alerts.values()) + list(self.gates.story_alerts.values()):
+            self._fingerprints[a.id] = _fingerprint(a)
+        if self.last_digest_at is None:
+            latest = await self.store.latest_digest()
+            self.last_digest_at = latest.created_at if latest is not None else now
+        self._request_catch_up(CatchUp(DigestReason.RESTART, now))
+        self.running = True
+        log.info("engine.started", tickers=self.symbols, snapshot=data is not None)
+        if run_children:
+            self._add_children()
+            await self.supervisor.start()
+
+    def _add_children(self) -> None:
+        sup = self.supervisor
+        sup.add("heartbeat", self.heartbeat.run)
+        sup.add("prices", self._price_loop)
+        sup.add("news", self._news_loop)
+        if self.enrichment is not None:
+            sup.add("enrichment", self.enrichment.worker)
+        sup.add("summaries", self._summary_loop)
+        sup.add("digest", self._digest_loop)
+        sup.add("sweeper", self._sweep_loop)
+        sup.add("catch_up", self._catch_up_loop)
+        if self.snapshot is not None:
+            sup.add("snapshot", self._snapshot_loop)
+
+    async def stop(self) -> None:
+        await self.supervisor.stop()
+        for t in list(self._bg):
+            t.cancel()
+        await asyncio.gather(*self._bg, return_exceptions=True)
+        if self.snapshot is not None and self.running:
+            try:
+                await self.save_snapshot()
+            except Exception as exc:  # shutdown must finish
+                log.warning("snapshot.save_failed", error=type(exc).__name__)
+        self.running = False
+        await self.summary_service.aclose()
+        await self.providers.aclose()
+        self.localdb.close()
+        log.info("engine.stopped")
+
+    # ================================================================ snapshot [O-25]
+    async def snapshot_state(self) -> dict[str, Any]:
+        now = self.clock.now()
+        keys = [f"news:{p.name}" for p in [*self.providers.primaries, *self.providers.media]]
+        keys += [PRICE_WATERMARK_KEY, "gates:arms"]
+        ingest = []
+        for k in keys:
+            st = await self.store.get_ingest_state(k)
+            if st is not None:
+                ingest.append(st.model_dump(mode="json"))
+        return {
+            "book": self.book.to_snapshot(),
+            "gates": self.gates.state_snapshot(),
+            "latest": [v.model_dump(mode="json") for v in self.book.latest_views(now)],
+            "ingest": ingest,
+            "last_digest_at": None if self.last_digest_at is None else self.last_digest_at,
+            "last_price_poll": self.last_price_poll,
+        }
+
+    async def save_snapshot(self) -> None:
+        if self.snapshot is not None:
+            await self.snapshot.save(await self.snapshot_state())
+
+    def _set_book(self, book: PriceBook) -> None:
+        self.book = book
+        self.price_service.book = book
+
+    async def _restore(self, data: dict[str, Any]) -> None:
+        if data.get("book"):
+            self._set_book(
+                PriceBook.from_snapshot(
+                    data["book"], self.calendar, self.settings, clock=self.clock
+                )
+            )
+        if data.get("gates"):
+            self.gates.restore(data["gates"])
+        for raw in data.get("latest") or []:
+            await self.store.set_latest(LatestPrice.model_validate(raw))
+        for raw in data.get("ingest") or []:
+            st = IngestState.model_validate(raw)
+            if await self.store.get_ingest_state(st.key) is None:
+                await self.store.set_ingest_state(st)
+        if data.get("last_digest_at"):
+            self.last_digest_at = datetime.fromisoformat(str(data["last_digest_at"]))
+        if data.get("last_price_poll"):
+            self.last_price_poll = datetime.fromisoformat(str(data["last_price_poll"]))
+        log.info("engine.snapshot_loaded", saved_at=data.get("saved_at"))
+
+    async def _rehydrate_alerts(self) -> None:
+        """Put back alerts the store lost but the durable event log (or the snapshot) knows,
+        so a restart on the in-memory store cannot re-alert (P9b's Mongo makes this a no-op)
+        [O-38, O-41]."""
+        found: dict[str, Alert] = {}
+        first_seq: dict[str, int] = {}
+        last = self.event_log.last_seq()
+        events = await self.event_log.since(max(0, last - REHYDRATE_EVENTS)) if last else []
+        for ev in events or []:
+            if ev.type not in ALERT_EVENT_TYPES:
+                continue
+            try:
+                a = Alert.model_validate(ev.payload)
+            except ValueError:
+                continue
+            first_seq.setdefault(a.id, ev.seq)
+            found[a.id] = a
+        for a in [*self.gates.alerts.values(), *self.gates.story_alerts.values()]:
+            found.setdefault(a.id, a.model_copy(deep=True))
+        added = 0
+        for aid, a in found.items():
+            if a.seq is None and aid in first_seq:
+                a.seq = first_seq[aid]
+            if await self.store.add_alert(a):
+                added += 1
+        if added:
+            log.info("engine.alerts_rehydrated", added=added)
+
+    async def _seed_closes(self, now: datetime) -> None:
+        """Seed reference closes from stored regular-session provider 1d bars (P3 note)."""
+        for sym in self.symbols:
+            for bar in await self.store.bars(sym, BarRes.D1.value, now - SEED_CLOSE_LOOKBACK, now):
+                if bar.session is Session.REGULAR:
+                    try:
+                        self.book.seed_close_bar(bar)
+                    except ValueError:
+                        continue
+
+    # ================================================================ wake and catch-up
+    def _request_catch_up(self, req: CatchUp) -> None:
+        """A pending catch-up is kept (its gap starts at the same price watermark)."""
+        if self._catchup is None:
+            self._catchup = req
+            self._catchup_retry_at = None
+        self._catchup_event.set()
+
+    async def _on_wake(self, ev: WakeEvent) -> None:
+        self._request_catch_up(CatchUp(DigestReason.WAKE, ev.at, ev.gap_s))
+
+    @property
+    def catch_up_blocking(self) -> bool:
+        """True while live polls must stand aside for a catch-up: only until it succeeds,
+        fails ``CATCHUP_BLOCK_FAILURES`` times, or has been trying (online) for
+        ``CATCHUP_BLOCK_S`` seconds; then the gap is retried in the background [D-02]."""
+        return self._catchup is not None and self._catchup_gap is None
+
+    async def process_catch_up(self) -> BackfillReport | None:
+        """Run a pending wake, restart or reconnect catch-up. Call with the ingest lock held.
+
+        While the network is down (the gate went offline during the fetch) the request
+        stays pending and live polls stand aside, so gap items are never ingested as live
+        news and the gap is never skipped [D-10, O-09, O-43]. Other errors retry with
+        backoff (5 s doubling to 5 min); after 3 failures or 2 minutes of trying, live
+        polling resumes (a ``catchup_failed`` status event names the gap), news watermarks
+        jump past the gap, and the frozen gap is retried in the background, digest only."""
+        await self.heartbeat.check()
+        req = self._catchup
+        if req is None or self.netgate.offline:
+            return None
+        now = self.clock.now()
+        if self._catchup_retry_at is not None and now < self._catchup_retry_at:
+            return None
+        if self._catchup_first_try is None:
+            self._catchup_first_try = now
+        report = None
+        gap = self._catchup_gap
+        since = self.last_price_poll if gap is None else gap[0]
+        try:
+            if gap is not None:
+                report = await self.backfiller.run(gap[0], gap[1], detached=True)
+                self.last_backfill = report
+            elif since is not None and now - since > self.backfill_min_gap:
+                report = await self.backfiller.run(since, now)
+                self.last_backfill = report
+            # the digest goes out before live polling judges the current state, so a
+            # backfilled story is "digested" and cannot also push in the same minute [O-41]
+            await self.digest_if_due(
+                self.clock.now(),
+                woke=req.reason in (DigestReason.WAKE, DigestReason.RECONNECT),
+                restarted=req.reason is DigestReason.RESTART,
+                reason=req.reason,
+            )
+        except BackfillOffline as exc:
+            log.warning("engine.catch_up_offline", reason=req.reason.value, detail=str(exc))
+            return None  # pending; the loops wait on the gate, then we run again
+        except Exception as exc:
+            await self._catch_up_failed(req, since, exc)
+            return None
+        self._catchup = None
+        self._catchup_failures = 0
+        self._catchup_retry_at = None
+        self._catchup_first_try = None
+        self._catchup_gap = None
+        if report is not None and gap is None:
+            # the gap is covered: the price watermark moves to the end of the backfill
+            self.last_price_poll = report.until
+        log.info("engine.caught_up", reason=req.reason.value, backfilled=report is not None)
+        return report
+
+    async def _catch_up_failed(self, req: CatchUp, since: datetime | None, exc: Exception) -> None:
+        now = self.clock.now()
+        self._catchup_failures += 1
+        delay = min(CATCHUP_MAX_BACKOFF_S, 5.0 * 2 ** (self._catchup_failures - 1))
+        self._catchup_retry_at = now + timedelta(seconds=delay)
+        log.error(
+            "engine.catch_up_failed",
+            reason=req.reason.value,
+            error=type(exc).__name__,
+            detail=str(exc)[:300],
+            retry_in_s=delay,
+        )
+        first = self._catchup_first_try or now
+        too_long = (now - first).total_seconds() >= CATCHUP_BLOCK_S
+        if self._catchup_gap is not None or not (
+            self._catchup_failures >= CATCHUP_BLOCK_FAILURES or too_long
+        ):
+            return
+        # stop blocking live polling: freeze the gap, move the news watermarks past it so
+        # live polls never fetch gap items, and keep retrying the gap in the background
+        gap_from = since or req.requested_at
+        self._catchup_gap = (gap_from, now)
+        for p in [*self.providers.primaries, *self.providers.media]:
+            await self.backfiller.mark(p.name, now)
+        await self.bus.publish(
+            "status",
+            {
+                "kind": "catchup_failed",
+                "reason": req.reason.value,
+                "gap_from": gap_from.isoformat(),
+                "gap_to": now.isoformat(),
+                "failures": self._catchup_failures,
+                "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                "retrying": True,
+            },
+        )
+
+    async def _wait_catch_up(self) -> None:
+        """While a catch-up is pending: wait for the network when it is down, else nap."""
+        if self.netgate.offline:
+            await self.netgate.wait_online()  # probes every 10 s [O-43]
+        else:
+            await self.clock.sleep(NAP_CHUNK_S)
+
+    async def _catch_up_loop(self) -> None:
+        """Runs catch-ups promptly even while the market is closed (pollers asleep). Woken
+        by the wake detector, a reconnect or start-up, never by polling; retries until done."""
+        while True:
+            await self._catchup_event.wait()
+            self._catchup_event.clear()
+            while self._catchup is not None:
+                async with self._lock:
+                    await self.process_catch_up()
+                if self._catchup is not None:
+                    await self._wait_catch_up()
+
+    async def _nap_until(self, t: datetime) -> None:
+        """Sleep until ``t`` in chunks of <= 5 s [O-30]; return early on a wake."""
+        while True:
+            now = self.clock.now()
+            if now >= t:
+                return
+            await self.clock.sleep(min(NAP_CHUNK_S, (t - now).total_seconds()))
+            await self.heartbeat.check()
+            if self.catch_up_blocking:
+                return
+
+    # ================================================================ prices
+    async def _price_loop(self) -> None:
+        while True:
+            if self.netgate.offline:
+                await self.netgate.wait_online()  # probes every 10 s [O-43]
+                continue
+            async with self._lock:
+                await self.process_catch_up()
+                pending = self.catch_up_blocking
+                now = self.clock.now()
+                if not pending and self.price_poller.due_now(now):
+                    await self.poll_prices(now)
+            if pending:  # no live poll may jump the gap before it is backfilled
+                await self._wait_catch_up()
+                continue
+            now = self.clock.now()
+            await self._nap_until(max(self.price_poller.next_due(now), now + MIN_NAP))
+
+    async def poll_prices(self, now: datetime | None = None) -> list[Any]:
+        """One price poll (one network-gate cycle), then evaluation of every ticker."""
+        now = now or self.clock.now()
+        async with self.netgate.cycle():
+            quotes = await self.price_poller.tick(now)
+        if quotes:
+            self.last_price_poll = now
+            await self.store.set_ingest_state(
+                IngestState(key=PRICE_WATERMARK_KEY, last_success=now, watermark=now)
+            )
+        await self.on_price_quotes(quotes, now)
+        await self._publish_staleness(now)
+        return quotes
+
+    async def on_price_quotes(self, quotes: Sequence[Any], now: datetime | None = None) -> None:
+        """After a poll: the work-start digest first (so 09:00 UK never sees a digest and an
+        interrupt for the same story in the same minute, O-41), then ``observe`` every ticker
+        (re-arming, P6a), then evaluate every ticker."""
+        now = now or self.clock.now()
+        await self.digest_if_due(now)
+        self.observe_all(now)
+        for sym in self.symbols:
+            await self.gates.observe_persist(sym, self._states[sym], now, self.store)
+        for sym in self.symbols:
+            await self.evaluate(sym, now)
+
+    def observe_all(self, now: datetime) -> dict[str, PriceState]:
+        self._states = {sym: self.book.state(sym, now) for sym in self.symbols}
+        return self._states
+
+    async def _publish_staleness(self, now: datetime) -> None:
+        for sym in self.symbols:
+            st = self._states.get(sym)
+            if st is None or st.price is None:
+                continue
+            stale = st.freshness is not Freshness.FRESH
+            if self._stale.get(sym, False) != stale:
+                self._stale[sym] = stale
+                await self.bus.publish(
+                    "status",
+                    {"kind": "staleness", "ticker": sym, "stale": stale, "at": now.isoformat()},
+                )
+
+    # ================================================================ news
+    async def _news_loop(self) -> None:
+        while True:
+            now = self.clock.now()
+            if not self.netgate.offline:
+                async with self._lock:
+                    await self.process_catch_up()
+                    if not self.catch_up_blocking:  # gap news is backfill, never live
+                        now = self.clock.now()
+                        async with self.netgate.cycle():
+                            articles = await self.news_poller.tick(now)
+                        await self.on_news(articles, now)
+                if self.enrichment is not None:
+                    self.enrichment.schedule_rechecks(now)
+            now = self.clock.now()
+            if self.netgate.offline:
+                nxt = now + timedelta(seconds=NAP_CHUNK_S)  # the price loop probes
+            else:
+                nxt = min(self.news_poller.next_due(now), now + NEWS_MAX_NAP)
+                nxt = max(nxt, now + MIN_NAP)  # never spin
+            await self._nap_until(nxt)
+
+    async def on_news(
+        self,
+        articles: Sequence[Article],
+        now: datetime | None = None,
+        *,
+        is_backfill: bool = False,
+        divert: Divert | None = None,
+    ) -> list[GateResult]:
+        """Cluster new articles, then evaluate every ticker whose stories changed."""
+        if not articles:
+            return []
+        now = now or self.clock.now()
+        updates = await self.clusterer.ingest(articles)
+        out: list[GateResult] = []
+        for sym in sorted({u.story.ticker for u in updates}):
+            if sym in self.symbols:
+                out += await self.evaluate(sym, now, is_backfill=is_backfill, divert=divert)
+        return out
+
+    async def _on_enriched(self, story: Story, articles: list[Article]) -> None:
+        async with self._lock:
+            updates = await self.clusterer.attach(story.id, articles)
+            if updates:
+                await self.evaluate(story.ticker, self.clock.now())
+
+    # ================================================================ evaluate
+    async def _fill_first_seen(self, stories: Sequence[Story]) -> None:
+        """``story.first_seen_price`` from the price history at ``first_seen``; re-resolved
+        when ``first_seen`` moves earlier [O-35, O-62, P6b note]."""
+        for s in stories:
+            seen_for = self._fsp_at.get(s.id)
+            if s.first_seen_price is not None and seen_for in (None, s.first_seen):
+                self._fsp_at[s.id] = s.first_seen
+                continue
+            p = self.book.price_at(s.ticker, s.first_seen)
+            if p is None or p <= 0:
+                continue
+            await self.clusterer.set_first_seen_price(s.id, p)
+            s.first_seen_price = p
+            self._fsp_at[s.id] = s.first_seen
+
+    async def evaluate(
+        self,
+        ticker: str,
+        now: datetime | None = None,
+        *,
+        is_backfill: bool = False,
+        divert: Divert | None = None,
+    ) -> list[GateResult]:
+        """The decision table and the gates for one ticker (ARCH 10.2, 10.3)."""
+        now = now or self.clock.now()
+        ticker = ticker.upper()
+        ps = self.book.state(ticker, now)
+        self._states[ticker] = ps
+        stories = self.clusterer.stories(ticker)
+        open_ = [s for s in stories if s.status is StoryStatus.OPEN]
+        await self._fill_first_seen(open_)
+        by_id = {s.id: s for s in stories}
+        out: list[GateResult] = []
+        for c in self.decider.evaluate(ticker, now, ps, stories):
+            if is_backfill:
+                c = c.with_(is_backfill=True)
+            if divert is not None and divert(c):
+                continue
+            out.append(await self.submit(c, now, by_id.get(c.story_id or "")))
+        if self.enrichment is not None and not is_backfill:
+            for s in open_:
+                self.enrichment.submit(s, judge(s, self.settings, stories).n, ps)
+        return out
+
+    async def submit(
+        self, c: AlertCandidate, now: datetime, story: Story | None = None
+    ) -> GateResult:
+        """Gates (with the store dedupe backstop), then compose and publish."""
+        if story is None and c.story_id is not None:
+            story = next((s for s in self.clusterer.stories(c.ticker) if s.id == c.story_id), None)
+        res = await self.gates.submit(c, now, self.store)
+        if res.alert is None:
+            return res
+        if res.action == "new":
+            await self._on_new(res.alert, c, story, now)
+        elif res.action == "update":
+            await self._on_update(res.alert, c, story, now)
+        return res
+
+    async def _articles_for(self, story: Story) -> list[Article]:
+        ids = set(story.article_ids)
+        arts = await self.store.recent_articles(
+            story.ticker, story.first_seen - STORY_ARTICLE_LOOKBACK
+        )
+        return [a for a in arts if a.id in ids]
+
+    async def _compose(self, alert: Alert, c: AlertCandidate, story: Story | None) -> Alert | None:
+        """Fill the reason slot (numbers stay the gates'); Claude only for pushed tiers [O-28]."""
+        if alert.kind is AlertKind.MARKET_WIDE or story is None:
+            return None
+        articles = await self._articles_for(story)
+        needs = c.needs_summary and alert.tier in PUBLISHED_TIERS and not alert.is_backfill
+        cand = c.with_(
+            tier=alert.tier,
+            kind=alert.kind,
+            story_id=alert.story_id,
+            ladder_level=alert.ladder_level,
+            arm=alert.arm,
+            direction=alert.direction,
+            needs_summary=needs,
+            tickers=tuple(alert.tickers),
+        )
+        composed = await self.composer.compose(cand, story, articles)
+        alert.reason = composed.reason
+        alert.reason_status = composed.reason_status
+        alert.sources = composed.sources
+        alert.url = composed.url
+        if alert.corroboration is None:
+            alert.corroboration = story.corroboration
+        return composed
+
+    async def _publish(self, alert: Alert, type_: str) -> None:
+        ev = await self.bus.publish(type_, alert.model_dump(mode="json"))
+        if alert.seq is None:
+            alert.seq = ev.seq
+            await self._write(alert)
+
+    async def _write(self, alert: Alert) -> None:
+        try:
+            await self.store.update_alert(alert)
+        except KeyError:
+            log.warning("engine.alert_missing", alert_id=alert.id)
+
+    async def _on_new(
+        self, alert: Alert, c: AlertCandidate, story: Story | None, now: datetime
+    ) -> None:
+        composed = await self._compose(alert, c, story)
+        alert.updated_at = now
+        await self._write(alert)
+        self._fingerprints[alert.id] = _fingerprint(alert)
+        if alert.is_backfill:
+            return  # backfilled rows reach Danny through the wake digest only [D-10, O-09]
+        if alert.tier is Tier.INTERRUPT:
+            await self._publish(alert, "alert")
+        elif alert.tier is Tier.DIGEST_PRIORITY:
+            await self._publish(alert, "alert_deferred")
+        if composed is not None and composed.reason_status is ReasonStatus.UNSUMMARISED:
+            # a summary that missed the 8 s deadline may still land: patch it then
+            self._spawn(self._late_patch(alert, composed))
+
+    async def _late_patch(self, alert: Alert, composed: Alert) -> None:
+        """A summary that missed the 8 s deadline patches the alert when it lands."""
+        patched = await self.composer.late_patch(composed)
+        if patched is None:
+            return
+        alert.reason, alert.reason_status = patched.reason, patched.reason_status
+        alert.updated_at = self.clock.now()
+        await self._updated(alert)
+
+    async def _on_update(
+        self, alert: Alert, c: AlertCandidate, story: Story | None, now: datetime
+    ) -> None:
+        if (
+            story is not None
+            and alert.story_id == story.id
+            and alert.reason_status is ReasonStatus.NO_CATALYST
+            and alert.kind is AlertKind.PRICE_ONLY
+        ):
+            # the cause arrived for a price-only alert: same alert, new reason [O-15]
+            await self._compose(alert, c, story)
+            alert.updated_at = now
+        await self._updated(alert)
+
+    async def _updated(self, alert: Alert) -> None:
+        fp = _fingerprint(alert)
+        if self._fingerprints.get(alert.id) == fp:
+            return
+        self._fingerprints[alert.id] = fp
+        await self._write(alert)
+        if alert.tier in PUBLISHED_TIERS and not alert.is_backfill:
+            await self._publish(alert, "alert_updated")
+
+    # ================================================================ summaries sweeper
+    async def sweep_summaries(self, now: datetime | None = None) -> int:
+        """Re-summarise pushed alerts from the last 2 h that shipped with the fallback reason,
+        once the summariser's breaker lets calls through (ARCH 16). Returns alerts patched."""
+        now = now or self.clock.now()
+        svc = self.summary_service
+        if svc.primary is None or svc.disabled_reason is not None:
+            return 0
+        if self._summariser_open():
+            return 0
+        patched = 0
+        retry_after = timedelta(minutes=self.settings.summariser.resummarise_after_min)
+        rows = await self.store.alerts(
+            since=now - SUMMARY_SWEEP_LOOKBACK, tiers=PUBLISHED_TIERS, limit=1000
+        )
+        for a in rows:
+            if a.reason_status is not ReasonStatus.UNSUMMARISED or a.story_id is None:
+                continue
+            if a.is_backfill:
+                continue
+            # one retry per alert every ``resummarise_after_min`` (10 min): a summariser
+            # that is still down must not burn the per-story budget (3/day) in a minute
+            tried = self._summary_tried.get(a.id, a.created_at)
+            if now - tried < retry_after:
+                continue
+            if self._summariser_open():
+                break  # it failed again during this sweep: try later
+            self._summary_tried[a.id] = now
+            story = await self.store.get_story(a.story_id)
+            if story is None:
+                continue
+            articles = await self._articles_for(story)
+            if not articles:
+                continue
+            req = self.composer.build_request(_RowCandidate(a), story, articles, None)
+            result = await self.summary_service.summarise(req)
+            if not result.is_model_output:
+                continue
+            a.reason, a.reason_status = result.reason, result.status
+            a.updated_at = now
+            for live in (self.gates.alerts.get(a.id), self.gates.story_alerts.get(a.id)):
+                if live is not None:
+                    live.reason, live.reason_status = a.reason, a.reason_status
+            await self._updated(a)
+            patched += 1
+        return patched
+
+    def _summariser_open(self) -> bool:
+        return self.summary_service.breaker.state is BreakerState.OPEN
+
+    async def _summary_loop(self) -> None:
+        while True:
+            await self._nap_until(self.clock.now() + SUMMARY_SWEEP_EVERY)
+            async with self._lock:
+                await self.sweep_summaries()
+
+    # ================================================================ digest [D-10, O-32, O-47]
+    def _digest_since(self, now: datetime) -> datetime:
+        base = self.last_digest_at or now
+        return base - timedelta(days=1)
+
+    async def build_digest(self, reason: str | DigestReason) -> Digest:
+        now = self.clock.now()
+        digest = await self.digest_builder.build(reason, self._digest_since(now), now, now)
+        self.last_digest_at = now
+        if digest.items:
+            await self.bus.publish("digest", digest.model_dump(mode="json"))
+        return digest
+
+    async def digest_if_due(
+        self,
+        now: datetime,
+        *,
+        woke: bool = False,
+        restarted: bool = False,
+        reason: DigestReason | None = None,
+    ) -> Digest | None:
+        pending = await self.digest_builder.pending_count(self._digest_since(now), now)
+        due = self.digest_builder.due(now, self.last_digest_at, pending, woke, restarted)
+        if due is not None and reason is DigestReason.RECONNECT:
+            due = reason.value
+        if due is None:
+            # nothing pending: still move the work-start marker past today's 09:00
+            if (
+                not self.quiet.is_quiet(now)
+                and self.last_digest_at is not None
+                and self.quiet.work_start_crossed(self.last_digest_at, now)
+            ):
+                self.last_digest_at = now
+            return None
+        return await self.build_digest(due)
+
+    async def _digest_loop(self) -> None:
+        while True:
+            await self._nap_until(self.clock.now() + DIGEST_CHECK_EVERY)
+            async with self._lock:
+                await self.digest_if_due(self.clock.now())
+
+    # ================================================================ maintenance
+    async def _sweep_loop(self) -> None:
+        while True:
+            await self._nap_until(self.clock.now() + SWEEP_EVERY)
+            async with self._lock:
+                await self.clusterer.sweep(self.clock.now())
+
+    async def _snapshot_loop(self) -> None:
+        every = timedelta(seconds=self.settings.storage.snapshot_interval_s)
+        while True:
+            await self._nap_until(self.clock.now() + every)
+            await self.save_snapshot()
+
+    # ================================================================ health
+    async def health(self) -> dict[str, Any]:
+        now = self.clock.now()
+        providers = [s.model_dump(mode="json") for s in self.price_chain.status()]
+        providers += [s.model_dump(mode="json") for s in self.news_chain.status()]
+        for p in self.providers.primaries:
+            st = await self.store.get_ingest_state(f"news:{p.name}")
+            providers.append(
+                {
+                    "name": p.name,
+                    "kind": "news_primary",
+                    "enabled": bool(p.capabilities),
+                    "last_ok": None if st is None or st.last_success is None else st.last_success,
+                    "consecutive_failures": 0 if st is None else st.consecutive_failures,
+                    "last_error": None if st is None else st.last_error,
+                }
+            )
+        tickers = []
+        stale_any = False
+        for sym in self.symbols:
+            s = self.book.state(sym, now)
+            stale = s.price is None or s.freshness is not Freshness.FRESH
+            stale_any = stale_any or stale
+            tickers.append(
+                {
+                    "symbol": sym,
+                    "freshness": s.freshness.value if s.price is not None else "none",
+                    "stale": stale,
+                    "age_s": s.age_s,
+                    "provider": s.provider,
+                }
+            )
+        breakers_open = any(p.get("breaker") not in (None, "closed") for p in providers)
+        svc = self.summary_service
+        budget = svc.budget
+        wake = self.heartbeat.last_wake
+        try:
+            store_ok = await self.store.ping()
+        except Exception:
+            store_ok = False
+        return {
+            "version": __version__,
+            "now": now,
+            "started_at": self.started_at,
+            "uptime_s": None
+            if self.started_at is None
+            else (now - self.started_at).total_seconds(),
+            "degraded": self.netgate.offline or stale_any or breakers_open or not store_ok,
+            "network": {
+                "offline": self.netgate.offline,
+                "offline_since": self.netgate.offline_since,
+            },
+            "heartbeat": {
+                "last_beat": self.heartbeat.last_beat,
+                "healthy": self.heartbeat.healthy(now),
+                "last_wake_gap_s": None if wake is None else round(wake.gap_s, 1),
+                "last_wake_at": None if wake is None else wake.at,
+            },
+            "providers": providers,
+            "tickers": tickers,
+            "store": {"mode": "memory", "ok": store_ok, "outbox_depth": 0},
+            "summariser": {
+                "enabled": svc.primary is not None and svc.disabled_reason is None,
+                "disabled_reason": svc.disabled_reason,
+                "breaker": svc.breaker.state.value,
+                "calls_today": None if budget is None else budget.calls_today(),
+                "spend_today_usd": None if budget is None else round(budget.usd_today(), 4),
+                "spend_month_usd": None if budget is None else round(budget.usd_month(), 4),
+            },
+            "supervisor": {"alive": self.supervisor.alive(), "children": self.supervisor.status()},
+            "bus": {
+                "last_seq": self.bus.last_seq,
+                "subscribers": self.bus.subscribers,
+                "dropped": self.bus.dropped,
+            },
+            "last_price_poll": self.last_price_poll,
+            "last_digest_at": self.last_digest_at,
+            "last_backfill": None if self.last_backfill is None else self.last_backfill.as_dict(),
+        }
+
+    def alive(self) -> bool:
+        """``/healthz``: heartbeat within 3 ticks and the supervisor alive."""
+        return self.running and self.supervisor.alive() and self.heartbeat.healthy()
+
+
+class _ComposerBook:
+    """The engine's current PriceBook through the composer's ``PriceBookLike`` lens (the
+    book object is replaced when a snapshot is restored)."""
+
+    def __init__(self, engine: Engine) -> None:
+        self.engine = engine
+
+    def state(self, ticker: str) -> PriceStateLike | None:
+        s = self.engine.book.state(ticker)
+        if s.price is None or s.ref_price is None:
+            return None
+        return cast(PriceStateLike, s)
+
+
+@dataclass(frozen=True)
+class _RowCandidate:
+    """A stored alert seen through the composer's ``CandidateLike`` lens (sweeper)."""
+
+    alert: Alert
+
+    @property
+    def tier(self) -> Tier:
+        return self.alert.tier
+
+    @property
+    def priority(self) -> int:
+        return self.alert.priority
+
+    @property
+    def kind(self) -> AlertKind:
+        return self.alert.kind
+
+    @property
+    def ticker(self) -> str:
+        return self.alert.tickers[0]
+
+    @property
+    def story_id(self) -> str | None:
+        return self.alert.story_id
+
+    @property
+    def session_day(self) -> date:
+        return self.alert.session_day
+
+    @property
+    def move_day(self) -> float | None:
+        return self.alert.move_pct
+
+    @property
+    def ref_price(self) -> float:
+        return self.alert.ref_price
+
+    @property
+    def ref_time(self) -> datetime | None:
+        return self.alert.ref_time
+
+    @property
+    def move_since_news(self) -> float | None:
+        return self.alert.move_since_news_pct
+
+    @property
+    def news_ref_price(self) -> float | None:
+        return self.alert.news_ref_price
+
+    @property
+    def news_ref_time(self) -> datetime | None:
+        return self.alert.news_ref_time
+
+    @property
+    def ladder_level(self) -> int | None:
+        return self.alert.ladder_level
+
+    @property
+    def confidence(self) -> Any:
+        return self.alert.confidence
+
+    @property
+    def corroboration(self) -> Any:
+        return self.alert.corroboration
+
+    @property
+    def needs_summary(self) -> bool:
+        return True
+
+    @property
+    def score(self) -> float | None:
+        return self.alert.score

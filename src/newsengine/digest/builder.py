@@ -158,26 +158,7 @@ class DigestBuilder:
                 await self.store.update_alert(a)
             except KeyError:
                 log.warning("digest.row_missing", alert_id=a.id)
-        groups: dict[str, list[Alert]] = {}
-        for r in rows:
-            if r.story_id is not None:
-                key = f"story:{r.story_id}"
-            elif r.kind is AlertKind.MARKET_WIDE:
-                key = f"mw:{r.id}"
-            else:
-                key = f"price:{'+'.join(r.tickers)}"
-            groups.setdefault(key, []).append(r)
-
-        picked: list[tuple[Alert, list[Alert], Story | None]] = []
-        for members in groups.values():
-            best = max(
-                members,
-                key=lambda a: (TIER_RANK[a.tier], abs(a.move_pct or 0.0), a.updated_at),
-            )
-            story = await self.store.get_story(best.story_id) if best.story_id else None
-            picked.append((best, members, story))
-        picked.sort(key=lambda p: self._order(p[0], p[2]))
-
+        picked = await self._pick(rows)
         items = [self._item(a, s) for a, _, s in picked]
         tickers = sorted({t for a, _, _ in picked for t in a.tickers})
         digest = Digest(
@@ -210,6 +191,60 @@ class DigestBuilder:
                 self.gates.mark_digested(best.story_id, level, now)
         log.info("digest.built", reason=why.value, items=len(items), id=digest.id)
         return digest
+
+    async def _pick(self, rows: Sequence[Alert]) -> list[tuple[Alert, list[Alert], Story | None]]:
+        """One entry per story (or market-wide alert, or price-only ticker), in digest order."""
+        groups: dict[str, list[Alert]] = {}
+        for r in rows:
+            if r.story_id is not None:
+                key = f"story:{r.story_id}"
+            elif r.kind is AlertKind.MARKET_WIDE:
+                key = f"mw:{r.id}"
+            else:
+                key = f"price:{'+'.join(r.tickers)}"
+            groups.setdefault(key, []).append(r)
+        picked: list[tuple[Alert, list[Alert], Story | None]] = []
+        for members in groups.values():
+            best = max(
+                members,
+                key=lambda a: (TIER_RANK[a.tier], abs(a.move_pct or 0.0), a.updated_at),
+            )
+            story = await self.store.get_story(best.story_id) if best.story_id else None
+            picked.append((best, members, story))
+        picked.sort(key=lambda p: self._order(p[0], p[2]))
+        return picked
+
+    async def preview(self, since: datetime | None, until: datetime) -> Digest:
+        """Read-only digest of the digest-tier rows created in ``[since, until]``, delivered or
+        not (``GET /digest?since=``, used by clients after a stream resync). It never stamps a
+        row, never stores the digest and never calls the summariser [D-04, BUILD_PLAN P8a].
+        Rows of stories that were pushed as an interrupt are left out, as in :meth:`build`."""
+        rows = [
+            r
+            for r in await self.store.alerts(since=since, tiers=DIGEST_TIERS, limit=ROW_LIMIT)
+            if r.created_at <= until and SUPERSEDED not in r.delivered
+        ]
+        if rows:
+            start = min(r.created_at for r in rows)
+            pushed = {
+                a.story_id
+                for a in await self.store.alerts(
+                    since=start, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT
+                )
+                if a.story_id is not None and a.created_at <= until
+            }
+            rows = [r for r in rows if r.story_id is None or r.story_id not in pushed]
+        picked = await self._pick(rows)
+        return Digest(
+            id="dg_preview_" + sha1_hex(f"{since}|{until.isoformat()}")[:12],
+            created_at=until,
+            window_from=since or min((a.created_at for a, _, _ in picked), default=until),
+            window_to=until,
+            reason=DigestReason.ON_DEMAND,
+            alert_ids=[a.id for a, _, _ in picked],
+            items=[self._item(a, s) for a, _, s in picked],
+            tickers=sorted({t for a, _, _ in picked for t in a.tickers}),
+        )
 
     @staticmethod
     def _order(a: Alert, story: Story | None) -> tuple[int, int, int, float, float]:
