@@ -47,3 +47,7 @@ Every decision, who made it, and why. `D-xx` = decided by Danny in the planning 
 | O-10 | Calendar | pandas_market_calendars behind own wrapper; store UTC, sessions in New York time, quiet hours in London time; DST tests | Research #6 and #8 |
 | O-11 | Mongo driver | PyMongo `AsyncMongoClient` (pymongo>=4.13,<5); Motor is end-of-life | Research #5 |
 | O-12 | Storage shape | `Store` protocol with `InMemoryStore` (default in tests/offline) and `MongoStore`; raw ticks in a 14-day time series; bars and news in normal collections; retention job in Python steps T0..T5; url+headline+one-line summary never removed (schema validator enforces) | D-11, D-12, D-23 |
+| O-13 | Scoring | 16 event types with severity 0-10; news score `N = 10*S*conf*novelty*(0.7+0.3V)`; heavy news N>=55; tiers interrupt/digest/ambient per research #3; cooldowns: one alert per story, price ladder 4/7/10% re-arm below 3%, 60 min per stock, max 2/hour and 6/day | Research #3, D-06..D-08 |
+| O-14 | No-move critical news | A confirmed critical event (filing or two major newsrooms) interrupts even before the price moves | Danny wants the cause before the outcome (D-07) |
+| O-15 | Move with no news | A 4% move with no news interrupts immediately; the cause is attached when found | D-06 plain % trigger |
+| O-16 | Earnings with small move | Earnings always get a digest entry, interrupt only via normal rules | Avoid alert fatigue |
