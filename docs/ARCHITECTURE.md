@@ -136,12 +136,12 @@ newsengine/                                  repo root
       snapshot.py            atomic JSON snapshot of last-known state             (P8)
       mongo.py               MongoStore (PyMongo AsyncMongoClient)                (P9)
       durable.py             DurableStore: hot cache + SQLite outbox -> MongoStore drain (P9)
-      retention.py           tier table T0..T5, RetentionJob                      (P9)
     engine/
       pipeline.py            Engine: wires everything, handles price and news ticks (P8)
       supervisor.py          supervised tasks, restart with backoff               (P8)
       wake.py                heartbeat, WakeEvent                                 (P8)
       backfill.py            watermarks, gap backfill, digest-on-wake             (P8)
+      retention.py           TIER_FIELDS table T0..T5, RetentionJob (needs market + prices, so not in store/) (P9)
     api/
       app.py                 create_app(...), lifespan starts Engine              (P8)
       schemas.py             response models                                      (P8)
@@ -180,7 +180,7 @@ newsengine/                                  repo root
   +---------------------------------------------------------------+
 ```
 
-A test in P1 (`tests/unit/test_layering.py`) walks the AST of `src/newsengine` and fails if a lower layer imports a higher one.
+A test in P1 (`tests/unit/test_layering.py`) walks the AST of `src/newsengine` and fails if a lower layer imports a higher one, or if a module is missing from the table. The retention job sits in `engine/` because it needs `market/calendar` and `prices/rollup`; `store/` only offers the generic `compact()` and `expire()` it calls (consultant review 2, P1-E).
 
 ### 2.2 Dependencies
 
@@ -360,6 +360,8 @@ class Clock(Protocol):
     def wall(self) -> float: ...              # epoch seconds (wake detector only)
     def mono(self) -> float: ...              # monotonic seconds (wake detector only)
     async def sleep(self, seconds: float) -> None: ...   # primitive, callers never pass > 5 s
+    async def wait_for[T](self, aw: Awaitable[T], timeout: float) -> T: ...
+        # the only timeout primitive; FakeClock drives it with its own sleepers (review 2 P1-A)
 
 async def sleep_until(clock: Clock, t: datetime, max_chunk: float = 5.0) -> None:
     """The ONLY way to wait for a time. Re-checks clock.now() after every <=5 s chunk,
@@ -371,7 +373,7 @@ async def sleep_until(clock: Clock, t: datetime, max_chunk: float = 5.0) -> None
 | `SystemClock` | live | `now()` = `datetime.now(UTC)` (the only allowed call site), `sleep()` = `asyncio.sleep` |
 | `FakeClock` | tests and replay | `advance(seconds, sleep_gap=False)` moves both clocks and resolves due sleepers in (time, tie-counter) order; `advance(..., sleep_gap=True)` moves wall only, simulating laptop sleep; `run_until(t)` is the discrete-event driver for replay (jump to next sleeper when all tasks idle) |
 
-O-30 is honoured because chunking lives in `sleep_until()`, which both clocks go through. Ruff rule TID251 bans `datetime.datetime.now`, `datetime.datetime.utcnow`, `time.time`, `time.monotonic`, `asyncio.sleep` everywhere except `clock.py` and `feed/`. Ruff `DTZ` rules ban naive datetimes [O-32 G7].
+O-30 is honoured because chunking lives in `sleep_until()`, which both clocks go through. Ruff rule TID251 bans `datetime.datetime.now`, `datetime.datetime.utcnow`, `time.time`, `time.monotonic`, `asyncio.sleep`, `asyncio.wait_for`, `asyncio.timeout` everywhere except `clock.py` and `feed/`; `tests/unit/test_no_wallclock.py` also greps for `loop.time()`, `call_later`, `call_at` and `date.today()`. Libraries that keep their own timers (tenacity, aiolimiter) must be given `clock.sleep` or replaced by a Clock-driven version in their phase. Ruff `DTZ` rules ban naive datetimes [O-32 G7].
 
 ### 4.3 Models (pydantic v2, frozen where possible)  [O-12, O-24, O-32]
 
@@ -388,8 +390,8 @@ O-30 is honoured because chunking lives in `sleep_until()`, which both clocks go
 | `LatestPrice` | `symbol, price, as_of, source, prev_close, prev_close_time, move_day_pct, session, stale, freshness, age_s, confidence` |
 | `NewsItem` | provider output: `provider, provider_id, url, headline, snippet, outlet_label, published_at, first_seen_at, tickers, source_kind, extra` |
 | `Article` | stored: `id (sha1 url_key), canonical_url, provider_ids, outlet_id, source_kind, title, title_norm, flags, snippet, one_line, published_at, seen_at, tickers, relevance, event_type, type_confidence, story_ids{ticker: id}, syndicated_of, content_hash, versions, embedding, embedder, tier` |
-| `Story` | clustered news for one ticker (research 04/05 call this "event"; renamed so it does not clash with bus events): `id, ticker, event_type, status, first_seen, last_seen, seed_article_id, headline_article_id, article_ids, centroid, outlets, weighted_outlets_30m, tier1_outlets_30m, has_primary_source, novelty, corrected, follows, alerted_tier, one_line, summary, summary_status, tier` |
-| `Alert` | `id, seq, tier, kind, priority, tickers, story_id, move_pct, ref_price, reference_type, ref_time, price, session, extended, confidence, reason, reason_status, url, sources[{url, headline, outlet}], score, ladder_level, deferred, gate_trace, created_at, updated_at, is_backfill, tier_retention` |
+| `Story` | clustered news for one ticker (research 04/05 call this "event"; renamed so it does not clash with bus events): `id, ticker, event_type, status, first_seen, last_seen, seed_article_id, headline_article_id, article_ids, centroid, outlets, weighted_outlets_30m, tier1_outlets_30m, has_primary_source, novelty, corrected, follows, alerted_tier, one_line, summary, summary_status, tier`, plus `headline, sources, price_path` (kept for retention) and `corroboration` (`confirmed` / `multi_source` / `single_source`; single source is shown as "unconfirmed", research 08 row 18) |
+| `Alert` | `id, seq, tier, kind, priority, tickers, story_id, session_day, move_pct, ref_price, reference_type, ref_time` (previous close, O-24), `move_since_news_pct, news_ref_price, news_ref_time` (price when the story was first seen, O-35), `price, session, extended, direction, window_start, confidence, corroboration, reason, reason_status, url, sources[{url, headline, outlet}], score, ladder_level, deferred, gate_trace, delivered, created_at, updated_at, is_backfill, tier_retention`. DIGEST and DIGEST_PRIORITY candidates are stored as Alert rows too. `dedupe_key`: story alerts `{kind}|{tickers}|story:{id}|{tier}|{session_day}`, ladder `{kind}|{tickers}|ladder:{level}|{session_day}`, market-wide `market_wide|mw|{direction}|{window_start}|{session_day}` |
 | `Digest` | `id, created_at, window_from, window_to, reason (work_start/wake/restart), items, tickers` |
 | `IngestState` | `key, last_success, watermark, cursor, consecutive_failures, last_error` |
 | `BusEvent` | `seq, type, ts, payload` |
@@ -866,12 +868,16 @@ class Store(Protocol):
                       k: int = 10) -> list[tuple[Article, float]]: ...       # O-22
     async def upsert_story(self, s: Story) -> None: ...
     async def get_story(self, story_id: str) -> Story | None: ...
-    async def active_stories(self, ticker: str, since: datetime) -> list[Story]: ...
+    async def active_stories(self, ticker: str, since: datetime) -> list[Story]: ...  # open only
+    async def stories(self, since: datetime, ticker: str | None = None,
+                      limit: int = 100) -> list[Story]: ...                   # all, newest first
     # alerts and digests
     async def add_alert(self, a: Alert) -> bool: ...                        # False if dedupe key exists
     async def update_alert(self, a: Alert) -> None: ...
     async def alerts(self, since: datetime | None = None, symbol: str | None = None,
-                     after_seq: int | None = None, limit: int = 100) -> list[Alert]: ...
+                     after_seq: int | None = None, limit: int = 100,
+                     tiers: Collection[Tier] | None = None) -> list[Alert]: ...
+    async def alerts_on(self, session_day: date) -> list[Alert]: ...       # gate state rebuild
     async def add_digest(self, d: Digest) -> None: ...
     async def latest_digest(self) -> Digest | None: ...
     # ingest state
@@ -883,7 +889,7 @@ class Store(Protocol):
     async def expire(self, now: datetime) -> int: ...                       # memory emulates TTL; Mongo no-op
 ```
 
-Rules: stores never read the clock (every time-dependent call takes `now`/`since`); they take and return models; BSON mapping only lives in `MongoStore`; the tier field table lives in `retention.py`, shared by both stores.
+Rules: stores never read the clock (every time-dependent call takes `now`/`since`); they take and return models; BSON mapping only lives in `MongoStore`; the tier field table lives in `engine/retention.py` and is passed into the generic `compact()`; the store itself only enforces `FOREVER_FIELDS` (URL, headline, one-line summary never unset, D-12). At start-up the gates are rebuilt from `alerts_on(today)`, not only from the snapshot, so a crash between publish and snapshot cannot re-alert (review 2 P1-B).
 
 ### 14.2 Three implementations, one contract
 
@@ -1042,7 +1048,7 @@ Determinism: sorted inputs by `(ts, symbol, id)`, seeded jitter, FakeClock tie c
 | Docker, config file, no hardcoded keys | `config.py`, `Dockerfile`, compose | D-09, O-29 |
 | Backfill + digest on wake/restart | `engine/wake.py`, `engine/backfill.py`, `digest/builder.py` | D-10, O-09, O-32 (digest timing) |
 | MongoDB time series, documents, vector search | `store/mongo.py`, `store/base.py` | D-11, O-11, O-12, O-22 |
-| Retention tiers, links forever | `store/retention.py`, `prices/rollup.py` | D-12, O-12 |
+| Retention tiers, links forever | `engine/retention.py`, `prices/rollup.py`, `store/base.py` FOREVER_FIELDS | D-12, O-12 |
 | Claude Sonnet summaries only past the trigger | `summarise/*`, `alerts/composer.py` | D-13, O-02, O-03, O-28; O-04 removed by O-27 |
 | Record everything, replay | `recording/*`, `replay/*` | D-14, O-06, O-32 (keys stripped) |
 | FastAPI + SSE + terminal feed | `api/*`, `bus/*`, `feed/*` | D-15, O-05, O-29 |

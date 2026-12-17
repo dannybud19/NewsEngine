@@ -9,3 +9,12 @@ Status: being built overnight by an orchestrated set of agents. Start here:
 - [docs/PROGRESS.md](docs/PROGRESS.md): where the build is
 - [docs/ORCHESTRATION.md](docs/ORCHESTRATION.md): how the agents work
 - [research/](research/): research notes
+
+## Developing
+
+```
+make install    # .venv with the package and dev tools (uv, pip fallback)
+make check      # lint + typecheck + tests, fully offline
+```
+
+Config lives in `config.toml`; secrets go in `.env` (copy `.env.example`).

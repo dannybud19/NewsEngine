@@ -100,9 +100,10 @@ tests/contract/__init__.py  conftest.py  test_store_contract.py
 | `clock.Clock` | Protocol: `now()`, `wall()`, `mono()`, `async sleep(seconds)` |
 | `clock.SystemClock`, `clock.FakeClock` | `FakeClock(start: datetime)`, `advance(seconds, *, sleep_gap=False) -> None` (async-aware: resolves due sleepers in time + tie order), `async run_until(t: datetime)` |
 | `clock.sleep_until(clock, t, max_chunk=5.0)` | the only wait-for-time helper [O-30] |
+| `Clock.wait_for(aw, timeout)` | the only timeout helper; FakeClock-driven (review 2 P1-A) |
 | `models.*` | every model in ARCH 4.3 with tz-aware validators; `Article.url_key`, `Alert.dedupe_key` properties |
 | `taxonomy.*` | `EventType` (18 members), `TypeSpec(severity, critical, singleton, generic)`, `SPEC: dict[EventType, TypeSpec]`, `SourceTier`, `TIER_WEIGHT`, `AGGREGATORS`, `PRIMARY_WIRES`, `OUTLET_ALIASES`, `EIGHT_K_ITEM_MAP`, `VELOCITY_WINDOW`, `ROUNDUP_MIN_TICKERS` |
-| `store.base.Store` | Protocol exactly as ARCH 14.1 |
+| `store.base.Store` | Protocol exactly as ARCH 14.1, including `alerts(tiers=)`, `stories()`, `alerts_on()` (review 2 P1-F, P1-B) |
 | `store.memory.InMemoryStore` | full implementation incl. numpy `similar()`, `compact()` (generic `$unset`-like on model fields), `expire(now)` emulating TTL for ticks/bars/digests |
 | `tests/contract/test_store_contract.py` | parametrised fixture `store` over backends (`memory` now; later phases add `durable`, `mongo`) |
 
@@ -657,7 +658,8 @@ tests/unit/feed/test_render.py
 **Files to create**
 
 ```
-src/newsengine/store/mongo.py  durable.py  retention.py
+src/newsengine/store/mongo.py  durable.py
+src/newsengine/engine/retention.py   (moved out of store/ by review 2 P1-E)
 src/newsengine/replay/__init__.py  runner.py  labels.py  metrics.py  sweep.py
 scripts/create_vector_index.py  scripts/install_launchd.sh   (launchd optional)
 tests/fakes/fake_mongo.py   (records calls; in-memory collections good enough for DurableStore tests)
@@ -673,7 +675,7 @@ tests/fixtures/golden/alerts.jsonl  tests/fixtures/labels/fixture-day.yaml
 |---|---|
 | `store.mongo.MongoStore(uri, db, client_factory=AsyncMongoClient)` | full `Store`; `init()` creates `price_ticks` time series (TTL 14 d), other collections, indexes and `$jsonSchema` validators idempotently (ARCH 14.4); `similar()` via `$vectorSearch` (`exact: true`, filters ticker + time) with numpy fallback if the index is missing |
 | `store.durable.DurableStore(remote: Store, hot: InMemoryStore, localdb, clock, hot_window_h=72)` | writes -> hot + outbox; `async drain()` loop; `mode` in {`mongo`, `mongo_degraded`}; emits status via callback |
-| `store.retention` | `TIER_FIELDS` table (ARCH 15), `RetentionJob(store, clock, calendar)`, `async run(now) -> RetentionReport` |
+| `engine.retention` | `TIER_FIELDS` table (ARCH 15), `RetentionJob(store, clock, calendar)`, `async run(now) -> RetentionReport` |
 | `replay.runner` | `async run_replay(day: date, recordings_dir, settings, out_dir) -> RunResult`; CLI `newsengine replay --day / --days --sweep --labels --out` |
 | `replay.labels` | `load_labels(path) -> list[Label]`, `match(alert, label) -> bool` ([start - 15 min, end + 60 min]) |
 | `replay.metrics` | `compute(alerts, labels) -> Metrics(recall, precision, alerts_per_day, lead_time_median, duplicate_rate, deferred, claude_calls)` |
