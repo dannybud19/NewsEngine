@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from newsengine.models import AlertKind, Direction, Tier
+from newsengine.prices.book import PriceState
 from tests.fakes.prices import et
 from tests.fakes.scenarios import run_scenario
 
@@ -105,3 +108,71 @@ def test_restart_after_group_does_not_regroup() -> None:
     later = T + timedelta(minutes=30)  # past the 10 min window
     run_scenario({"NVDA": [-4.4] * 4, "AAPL": [-4.3] * 4, "MSFT": [-4.2] * 4}, later, rig=rig)
     assert len(rig.pushes()) == 1
+
+
+def test_member_still_gets_its_own_seven_and_ten() -> None:
+    """Review #18 item 1: joining or leading a group suppresses only the 4% step."""
+    rig = run_scenario(
+        {
+            "NVDA": [-4.6, -4.6, -4.6, -4.6, -7.5, -7.5, -7.5, -10.5, -10.5, -10.5],
+            "AAPL": [-3.5] * 10,
+            "MSFT": [-3.5] * 10,
+        },
+        T,
+    )
+    pushes = [p.alert for p in rig.pushes() if p.alert]
+    assert [(a.kind, a.ladder_level) for a in pushes] == [
+        (AlertKind.MARKET_WIDE, None),
+        (AlertKind.PRICE_ONLY, 7),
+        (AlertKind.PRICE_ONLY, 10),
+    ]
+    assert all(a.tickers == ["NVDA"] for a in pushes[1:])
+
+
+def test_joined_member_still_gets_its_own_seven() -> None:
+    rig = run_scenario(
+        {
+            "NVDA": [-4.6] * 12,
+            "AAPL": [-3.5, -3.5, -3.5, -3.5, -4.5, -4.5, -4.5, -7.6, -7.6, -7.6, -7.6, -7.6],
+            "MSFT": [-3.5] * 12,
+        },
+        T,
+    )
+    pushes = [p.alert for p in rig.pushes() if p.alert]
+    assert [(a.kind, a.tickers[0] if a.kind is AlertKind.PRICE_ONLY else None) for a in pushes] == [
+        (AlertKind.MARKET_WIDE, None),
+        (AlertKind.PRICE_ONLY, "AAPL"),
+    ]
+    assert pushes[1].ladder_level == 7
+    assert any(tk == "AAPL" and r.action == "update" for tk, _, r in rig.results)
+
+
+def test_market_wide_exempt_when_a_member_moved_seven() -> None:
+    """Review #18 item 2: the cap exemption looks at the biggest member move, any origin."""
+    from tests.fakes.scenarios import bare_gates, price_state, push
+
+    peers: dict[str, PriceState] = {}
+    g = bare_gates(peers=peers)
+    push(g, "AMZN", T - timedelta(minutes=20), move=4.2)  # spend the hourly cap
+    push(g, "GOOGL", T - timedelta(minutes=15), move=4.2)
+    peers.update({"AAPL": price_state("AAPL", -8.5, T), "MSFT": price_state("MSFT", -3.5, T)})
+    for tk, st in peers.items():
+        g.observe(tk, st, T)
+    res = push(g, "NVDA", T, move=-4.2)
+    assert res.alert is not None and res.alert.kind is AlertKind.MARKET_WIDE
+    assert res.alert.tier is Tier.INTERRUPT and res.alert.hourly_cap_exempt
+
+
+def test_market_wide_not_exempt_when_members_small() -> None:
+    from tests.fakes.scenarios import bare_gates, price_state, push
+
+    peers: dict[str, PriceState] = {}
+    g = bare_gates(peers=peers)
+    push(g, "AMZN", T - timedelta(minutes=20), move=4.2)  # spend the hourly cap
+    push(g, "GOOGL", T - timedelta(minutes=15), move=4.2)
+    peers.update({"AAPL": price_state("AAPL", -3.6, T), "MSFT": price_state("MSFT", -3.5, T)})
+    for tk, st in peers.items():
+        g.observe(tk, st, T)
+    res = push(g, "NVDA", T, move=-4.2)
+    assert res.alert is not None and res.alert.kind is AlertKind.MARKET_WIDE
+    assert res.alert.tier is Tier.DIGEST_PRIORITY
