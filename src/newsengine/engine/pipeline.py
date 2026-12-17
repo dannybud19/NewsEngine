@@ -105,9 +105,13 @@ log = get_logger(__name__)
 PRICE_WATERMARK_KEY = "price:poll"
 NAP_CHUNK_S = 5.0  # O-30: sleeps never longer than 5 s
 NEWS_MAX_NAP = timedelta(seconds=60)
-MIN_NAP = timedelta(seconds=1)
+MIN_NAP = timedelta(seconds=1)  # a loop always sleeps a little, so it can never spin
 OUTAGE_BACKFILL_S = 300.0  # an outage longer than this is backfilled on reconnect
-CATCHUP_MAX_BACKOFF_S = 300.0  # a loop always sleeps a little, so it can never spin
+CATCHUP_MAX_BACKOFF_S = 300.0
+# live polling waits for a failing catch-up at most this long (or this many failures),
+# then resumes and the gap is retried in the background [D-02, O-07]
+CATCHUP_BLOCK_S = 120.0
+CATCHUP_BLOCK_FAILURES = 3
 SWEEP_EVERY = timedelta(minutes=10)
 SUMMARY_SWEEP_EVERY = timedelta(seconds=60)
 SUMMARY_SWEEP_LOOKBACK = timedelta(hours=2)
@@ -279,6 +283,9 @@ class Engine:
         self._catchup_event = asyncio.Event()
         self._catchup_retry_at: datetime | None = None
         self._catchup_failures = 0
+        self._catchup_first_try: datetime | None = None
+        # set once live polling stopped waiting: the frozen gap is retried in the background
+        self._catchup_gap: tuple[datetime, datetime] | None = None
         self._fingerprints: dict[str, tuple[Any, ...]] = {}
         self._fsp_at: dict[str, datetime] = {}  # story id -> first_seen its price belongs to
         self._stale: dict[str, bool] = {}
@@ -528,14 +535,22 @@ class Engine:
     async def _on_wake(self, ev: WakeEvent) -> None:
         self._request_catch_up(CatchUp(DigestReason.WAKE, ev.at, ev.gap_s))
 
+    @property
+    def catch_up_blocking(self) -> bool:
+        """True while live polls must stand aside for a catch-up: only until it succeeds,
+        fails ``CATCHUP_BLOCK_FAILURES`` times, or has been trying (online) for
+        ``CATCHUP_BLOCK_S`` seconds; then the gap is retried in the background [D-02]."""
+        return self._catchup is not None and self._catchup_gap is None
+
     async def process_catch_up(self) -> BackfillReport | None:
         """Run a pending wake, restart or reconnect catch-up. Call with the ingest lock held.
 
-        The request is cleared only when the backfill and the digest are done: while the
-        network is down (the gate went offline during the fetch) or after any error, it
-        stays pending and the live pollers stand aside, so gap items are never ingested as
-        live news and the gap is never skipped [D-10, O-09, O-43]. Errors retry with
-        backoff (5 s doubling to 5 min)."""
+        While the network is down (the gate went offline during the fetch) the request
+        stays pending and live polls stand aside, so gap items are never ingested as live
+        news and the gap is never skipped [D-10, O-09, O-43]. Other errors retry with
+        backoff (5 s doubling to 5 min); after 3 failures or 2 minutes of trying, live
+        polling resumes (a ``catchup_failed`` status event names the gap), news watermarks
+        jump past the gap, and the frozen gap is retried in the background, digest only."""
         await self.heartbeat.check()
         req = self._catchup
         if req is None or self.netgate.offline:
@@ -543,10 +558,16 @@ class Engine:
         now = self.clock.now()
         if self._catchup_retry_at is not None and now < self._catchup_retry_at:
             return None
+        if self._catchup_first_try is None:
+            self._catchup_first_try = now
         report = None
-        since = self.last_price_poll
+        gap = self._catchup_gap
+        since = self.last_price_poll if gap is None else gap[0]
         try:
-            if since is not None and now - since > self.backfill_min_gap:
+            if gap is not None:
+                report = await self.backfiller.run(gap[0], gap[1], detached=True)
+                self.last_backfill = report
+            elif since is not None and now - since > self.backfill_min_gap:
                 report = await self.backfiller.run(since, now)
                 self.last_backfill = report
             # the digest goes out before live polling judges the current state, so a
@@ -559,27 +580,57 @@ class Engine:
             )
         except BackfillOffline as exc:
             log.warning("engine.catch_up_offline", reason=req.reason.value, detail=str(exc))
-            return None  # pending; the price loop waits on the gate, then we run again
+            return None  # pending; the loops wait on the gate, then we run again
         except Exception as exc:
-            self._catchup_failures += 1
-            delay = min(CATCHUP_MAX_BACKOFF_S, 5.0 * 2 ** (self._catchup_failures - 1))
-            self._catchup_retry_at = self.clock.now() + timedelta(seconds=delay)
-            log.error(
-                "engine.catch_up_failed",
-                reason=req.reason.value,
-                error=type(exc).__name__,
-                detail=str(exc)[:300],
-                retry_in_s=delay,
-            )
+            await self._catch_up_failed(req, since, exc)
             return None
         self._catchup = None
         self._catchup_failures = 0
         self._catchup_retry_at = None
-        if report is not None:
+        self._catchup_first_try = None
+        self._catchup_gap = None
+        if report is not None and gap is None:
             # the gap is covered: the price watermark moves to the end of the backfill
             self.last_price_poll = report.until
         log.info("engine.caught_up", reason=req.reason.value, backfilled=report is not None)
         return report
+
+    async def _catch_up_failed(self, req: CatchUp, since: datetime | None, exc: Exception) -> None:
+        now = self.clock.now()
+        self._catchup_failures += 1
+        delay = min(CATCHUP_MAX_BACKOFF_S, 5.0 * 2 ** (self._catchup_failures - 1))
+        self._catchup_retry_at = now + timedelta(seconds=delay)
+        log.error(
+            "engine.catch_up_failed",
+            reason=req.reason.value,
+            error=type(exc).__name__,
+            detail=str(exc)[:300],
+            retry_in_s=delay,
+        )
+        first = self._catchup_first_try or now
+        too_long = (now - first).total_seconds() >= CATCHUP_BLOCK_S
+        if self._catchup_gap is not None or not (
+            self._catchup_failures >= CATCHUP_BLOCK_FAILURES or too_long
+        ):
+            return
+        # stop blocking live polling: freeze the gap, move the news watermarks past it so
+        # live polls never fetch gap items, and keep retrying the gap in the background
+        gap_from = since or req.requested_at
+        self._catchup_gap = (gap_from, now)
+        for p in [*self.providers.primaries, *self.providers.media]:
+            await self.backfiller.mark(p.name, now)
+        await self.bus.publish(
+            "status",
+            {
+                "kind": "catchup_failed",
+                "reason": req.reason.value,
+                "gap_from": gap_from.isoformat(),
+                "gap_to": now.isoformat(),
+                "failures": self._catchup_failures,
+                "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                "retrying": True,
+            },
+        )
 
     async def _wait_catch_up(self) -> None:
         """While a catch-up is pending: wait for the network when it is down, else nap."""
@@ -608,7 +659,7 @@ class Engine:
                 return
             await self.clock.sleep(min(NAP_CHUNK_S, (t - now).total_seconds()))
             await self.heartbeat.check()
-            if self._catchup is not None:
+            if self.catch_up_blocking:
                 return
 
     # ================================================================ prices
@@ -619,7 +670,7 @@ class Engine:
                 continue
             async with self._lock:
                 await self.process_catch_up()
-                pending = self._catchup is not None
+                pending = self.catch_up_blocking
                 now = self.clock.now()
                 if not pending and self.price_poller.due_now(now):
                     await self.poll_prices(now)
@@ -679,7 +730,7 @@ class Engine:
             if not self.netgate.offline:
                 async with self._lock:
                     await self.process_catch_up()
-                    if self._catchup is None:  # gap news is backfill, never live
+                    if not self.catch_up_blocking:  # gap news is backfill, never live
                         now = self.clock.now()
                         async with self.netgate.cycle():
                             articles = await self.news_poller.tick(now)

@@ -36,12 +36,16 @@ from newsengine.models import (
     PriceQuote,
     PriceTick,
     Tier,
+    ny_date,
 )
 from newsengine.news.poller import state_key
+from newsengine.prices.book import PriceBook, PriceState
 from newsengine.providers.base import Capability, NewsProvider, PriceProvider
 from newsengine.reliability.chain import FailoverChain
 from newsengine.reliability.errors import AllProvidersFailed, Offline
 from newsengine.scoring.candidates import DIGEST_ROW_LEVEL, AlertCandidate, direction_of
+from newsengine.scoring.decide import Decider
+from newsengine.scoring.gates import AlertGates
 from newsengine.store.base import Store
 
 if TYPE_CHECKING:
@@ -131,7 +135,7 @@ class Backfiller:
             return start
         return max(start, st.watermark - self.engine.news_poller.overlap(name))
 
-    async def _mark(self, name: str, until: datetime) -> None:
+    async def mark(self, name: str, until: datetime) -> None:
         old = await self.store.get_ingest_state(state_key(name))
         await self.store.set_ingest_state(
             IngestState(
@@ -215,7 +219,9 @@ class Backfiller:
         if self._report is not None:
             self._report.rows += sum(1 for r in results if r.action == "new")
 
-    async def run(self, since: datetime, until: datetime) -> BackfillReport:
+    async def run(
+        self, since: datetime, until: datetime, *, detached: bool = False
+    ) -> BackfillReport:
         """Fetch the gap inside one network-gate cycle, then replay it.
 
         The fetches run in a gate cycle: if every attempt fails to connect, the gate goes
@@ -260,6 +266,9 @@ class Backfiller:
         news_at: dict[datetime, list[Article]] = {}
         for a in articles:
             news_at.setdefault(max(start, a.published_at), []).append(a)
+        if detached:
+            await self._replay_detached(by_t, news_at)
+            return await self._finish(rep, until)
         last_t: datetime | None = None
         for t in sorted({*by_t, *news_at}):
             if t in news_at:
@@ -289,11 +298,58 @@ class Backfiller:
             self._pending[sym] = keep
             await self._file(sym)
         self._pending = {}
+        return await self._finish(rep, until)
+
+    async def _finish(self, rep: BackfillReport, until: datetime) -> BackfillReport:
         self._report = None
         for name in self._marks:  # watermarks move only once the gap is replayed
-            await self._mark(name, until)
+            await self.mark(name, until)
         log.info("backfill.done", **rep.as_dict())
         return rep
+
+    async def _replay_detached(
+        self,
+        by_t: dict[datetime, list[PriceQuote]],
+        news_at: dict[datetime, list[Article]],
+    ) -> None:
+        """A late backfill of a gap that live polling has already moved past (the catch-up
+        failed and live polling resumed, D-02). The live PriceBook, Decider and gates are
+        ahead of the gap, so its prices are judged on scratch copies: a fresh book that
+        keeps only the known closes, a fresh Decider and fresh gates. Every row is
+        ``is_backfill`` (digest only); the store's dedupe key stops a row the live gates
+        already made. Gap news goes through the engine as backfill, never live."""
+        eng = self.engine
+        data = eng.book.to_snapshot()
+        for raw in (data.get("tickers") or {}).values():
+            ref = raw.get("ref")
+            if ref:  # the pinned close stays known (as a dated close for its day)
+                t = datetime.fromisoformat(ref["time"])
+                closes = raw.setdefault("own_closes", [])
+                closes.append([ny_date(t).isoformat(), ref["price"], ref["time"], ref["source"]])
+            raw.update(last=None, history=[], ref=None, day=None, streaks=[], confirmed=[])
+            raw.update(high_water=0.0, disagreement=False, ref_mismatch=False)
+        book = PriceBook.from_snapshot(data, self.calendar, eng.settings)
+        decider = Decider(eng.settings, self.calendar)
+        states: dict[str, PriceState] = {}
+        gates = AlertGates(
+            eng.settings, eng.quiet, self.calendar, eng.clock, peers=lambda: dict(states)
+        )
+        for t in sorted({*by_t, *news_at}):
+            if t in news_at:
+                self._count(await eng.on_news(news_at[t], t, is_backfill=True))
+            if t not in by_t:
+                continue
+            quotes = sorted(by_t[t], key=lambda q: q.ticker)
+            for q in quotes:
+                book.update(q)
+            for sym in eng.symbols:
+                states[sym] = book.state(sym, t)
+                gates.observe(sym, states[sym], t)
+            for q in quotes:
+                for c in decider.evaluate(q.ticker, t, states[q.ticker], []):
+                    res = await gates.submit(c.with_(is_backfill=True), t, self.store)
+                    self._count([res])
+            await self._ticks(quotes)
 
     async def _ticks(self, quotes: Sequence[PriceQuote]) -> None:
         try:

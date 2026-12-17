@@ -216,3 +216,48 @@ async def test_long_outage_is_backfilled_on_reconnect() -> None:
     assert len(digests) == 1 and digests[0].payload["reason"] == "reconnect"
     assert await bus_events(eng, "alert", "alert_deferred") == []
     await eng.stop()
+
+
+async def test_catch_up_that_never_succeeds_stops_blocking_live_polling() -> None:
+    """A backfill bug must not freeze live prices: after the bounded wait live polling
+    resumes (a ``catchup_failed`` status names the gap) and a +5% move alerts; the gap is
+    retried in the background and digested once it works, never pushed live [D-02, O-07]."""
+    clock = FakeClock(START)
+    market = FakeMarket(clock)
+    market.set_move("NVDA", et(2026, 12, 16, 9, 0), 0.2)
+    market.set_move("NVDA", et(2026, 12, 16, 11, 0), 5.0)  # in the gap
+    market.set_move("NVDA", et(2026, 12, 16, 11, 30), 0.5)
+    market.set_move("AMZN", et(2026, 12, 16, 12, 44), -5.0)  # live, right after the wake
+    eng = make_engine(clock, market)
+    real = eng.backfiller.run
+    broken = [True]
+
+    async def run(since: object, until: object, **kw: object) -> object:
+        if broken[0]:
+            raise RuntimeError("deterministic replay bug")
+        return await real(since, until, **kw)  # type: ignore[arg-type]
+
+    eng.backfiller.run = run  # type: ignore[method-assign]
+    await eng.start()
+    await clock.run_until(et(2026, 12, 16, 9, 40))
+    clock.advance(3 * 3600, sleep_gap=True)
+    wake = clock.now()
+    await clock.run_until(wake + timedelta(minutes=2, seconds=30))
+    failed = [e for e in await bus_events(eng, "status") if e.payload["kind"] == "catchup_failed"]
+    assert len(failed) == 1 and failed[0].ts <= wake + timedelta(minutes=2, seconds=5)
+    assert failed[0].payload["gap_from"] < failed[0].payload["gap_to"]
+    await clock.run_until(wake + timedelta(minutes=8))
+    amzn = eng.book.state("AMZN")
+    assert amzn.observed_at is not None and amzn.observed_at > wake  # live prices flow
+    alerts = await bus_events(eng, "alert")
+    assert [(a.payload["tickers"], a.payload["kind"]) for a in alerts] == [(["AMZN"], "price_only")]
+    assert eng._catchup is not None  # the gap is still owed
+    broken[0] = False  # the bug is fixed (or the transient cause passed)
+    await clock.run_until(clock.now() + timedelta(minutes=10))
+    assert eng._catchup is None
+    rows = [a for a in await eng.store.alerts(limit=100) if a.tickers == ["NVDA"]]
+    assert rows and all(r.is_backfill and r.tier is not Tier.INTERRUPT for r in rows)
+    digests = await bus_events(eng, "digest")
+    assert digests and any(i["ticker"] == "NVDA" for i in digests[-1].payload["items"])
+    assert len(await bus_events(eng, "alert")) == 1  # nothing from the gap went live
+    await eng.stop()
