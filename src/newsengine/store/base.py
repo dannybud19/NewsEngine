@@ -37,7 +37,29 @@ CompactKind = Literal["articles", "stories", "alerts"]
 FOREVER_FIELDS: Final[dict[str, frozenset[str]]] = {
     "articles": frozenset({"id", "canonical_url", "title", "one_line", "published_at", "tickers"}),
     "stories": frozenset({"id", "ticker", "headline", "one_line", "sources", "first_seen"}),
-    "alerts": frozenset({"id", "url", "sources", "reason", "tickers", "created_at"}),
+    # alerts also keep every field their dedupe key or a paired validator depends on
+    "alerts": frozenset(
+        {
+            "id",
+            "url",
+            "sources",
+            "reason",
+            "tickers",
+            "created_at",
+            "kind",
+            "tier",
+            "story_id",
+            "session_day",
+            "ladder_level",
+            "arm",
+            "direction",
+            "window_start",
+            "ref_price",
+            "reference_type",
+            "news_ref_price",
+            "news_ref_time",
+        }
+    ),
 }
 # Which field holds the retention tier, and which timestamp ages the document.
 TIER_FIELD: Final[dict[str, str]] = {

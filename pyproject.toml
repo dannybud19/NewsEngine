@@ -13,6 +13,7 @@ dependencies = [
     "pydantic-settings>=2.6",
     "structlog>=24.1",
     "numpy>=1.26",
+    "tzdata>=2024.1",  # ARCH 2.2; New York dates on any OS
 ]
 
 [project.optional-dependencies]

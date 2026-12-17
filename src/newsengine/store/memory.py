@@ -7,6 +7,7 @@ Everything handed in or out is deep-copied, like a real database round trip.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Collection, Sequence
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -25,6 +26,7 @@ from newsengine.models import (
     Story,
     StoryStatus,
     Tier,
+    check_provider_key,
 )
 from newsengine.store.base import AGE_FIELD, FOREVER_FIELDS, TICK_TTL_DAYS, TIER_FIELD
 
@@ -97,6 +99,7 @@ class InMemoryStore:
     ) -> Article | None:
         art_id: str | None = None
         if provider_id is not None:
+            check_provider_key(provider_id)
             art_id = self._by_provider_id.get(provider_id)
         if art_id is None and url_key in self._articles:
             art_id = url_key
@@ -140,10 +143,16 @@ class InMemoryStore:
         if k <= 0:
             return []
         q = np.asarray(vector, dtype=np.float64)
+        if q.ndim != 1 or not np.all(np.isfinite(q)):
+            raise ValueError("query vector must be a finite 1-d vector")
         q_norm = float(np.linalg.norm(q))
         if q_norm == 0.0:
-            return []
-        candidates = [a for a in self._ticker_articles(ticker, since) if a.embedding]
+            raise ValueError("query vector has zero length")
+        candidates = [
+            a
+            for a in self._ticker_articles(ticker, since)
+            if a.embedding and all(math.isfinite(x) for x in a.embedding)
+        ]
         if not candidates:
             return []
         dims = {len(a.embedding or ()) for a in candidates}
@@ -218,11 +227,12 @@ class InMemoryStore:
     ) -> list[Alert]:
         """Oldest first, ordered by (seq, created_at, id); ``after_seq`` is the stream cursor."""
         wanted = set(tiers) if tiers is not None else None
+        sym = symbol.upper() if symbol is not None else None
         found = [
             a
             for a in self._alerts.values()
             if (since is None or a.created_at >= since)
-            and (symbol is None or symbol in a.tickers)
+            and (sym is None or sym in {t.upper() for t in a.tickers})
             and (after_seq is None or (a.seq is not None and a.seq > after_seq))
             and (wanted is None or a.tier in wanted)
         ]
@@ -279,13 +289,24 @@ class InMemoryStore:
                 raise ValueError(f"{kind}.{name} is required and cannot be unset")
             resets[name] = field.get_default(call_default_factory=True)
         tier_field, age_field = TIER_FIELD[kind], AGE_FIELD[kind]
-        count = 0
-        for doc_id, doc in list(coll.items()):
+        # Build and re-validate every new version first, then write: all or nothing.
+        updated: dict[str, BaseModel] = {}
+        for doc_id, doc in coll.items():
             if getattr(doc, tier_field) != from_tier or getattr(doc, age_field) >= older_than:
                 continue
-            coll[doc_id] = doc.model_copy(update={**resets, tier_field: to_tier}, deep=True)
-            count += 1
-        return count
+            data = doc.model_dump()
+            data.update(resets)
+            data[tier_field] = to_tier
+            updated[doc_id] = model.model_validate(data)  # raises if the result is invalid
+        for doc_id, new in updated.items():
+            if kind == "alerts":
+                assert isinstance(new, Alert)
+                old_key = coll[doc_id].dedupe_key
+                if self._alert_keys.get(old_key) == doc_id:
+                    del self._alert_keys[old_key]
+                self._alert_keys[new.dedupe_key] = doc_id
+            coll[doc_id] = new
+        return len(updated)
 
     def _collection(self, kind: str) -> dict[str, Any]:
         if kind == "articles":

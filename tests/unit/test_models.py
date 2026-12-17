@@ -23,6 +23,8 @@ from newsengine.models import (
     Session,
     Story,
     Tier,
+    ny_date,
+    provider_key,
     title_key_for,
     url_key_for,
 )
@@ -54,6 +56,7 @@ def alert_kwargs(**kw: Any) -> dict[str, Any]:
         tickers=["NVDA"],
         session_day=DAY,
         ladder_level=4,
+        direction=Direction.UP,
         move_pct=4.2,
         ref_price=136.0,
         reference_type=ReferenceType.PREV_REGULAR_CLOSE,
@@ -123,20 +126,36 @@ def test_alert_needs_tickers_and_key_material() -> None:
     with pytest.raises(ValidationError, match="dedupe"):
         Alert(**alert_kwargs(ladder_level=None))
     with pytest.raises(ValidationError, match="market_wide"):
-        Alert(**alert_kwargs(kind=AlertKind.MARKET_WIDE))
+        Alert(**alert_kwargs(kind=AlertKind.MARKET_WIDE, direction=None))
 
 
 def test_dedupe_key_shapes() -> None:
     price = Alert(**alert_kwargs())
-    assert price.dedupe_key == "price_only|NVDA|ladder:4|2026-12-17"
-    # same step same day = same key, even with a different id, time or move
+    assert price.dedupe_key == "price_only|NVDA|ladder:4|up|arm:0|2026-12-17"
+    # same step, direction, arm and day = same key, even with a different id, time or move
     again = Alert(**alert_kwargs(id="a2", move_pct=4.6, created_at=T + timedelta(hours=1)))
     assert again.dedupe_key == price.dedupe_key
     assert Alert(**alert_kwargs(ladder_level=7)).dedupe_key != price.dedupe_key
     assert Alert(**alert_kwargs(session_day=date(2026, 12, 18))).dedupe_key != price.dedupe_key
+    # O-51: a re-armed step (arm 1) or the other direction is a new alert
+    assert Alert(**alert_kwargs(arm=1)).dedupe_key != price.dedupe_key
+    assert Alert(**alert_kwargs(direction=Direction.DOWN)).dedupe_key != price.dedupe_key
+    with pytest.raises(ValidationError, match="O-51"):
+        Alert(**alert_kwargs(direction=None))
 
     story = Alert(**alert_kwargs(kind=AlertKind.NEWS_AND_MOVE, story_id="s9", ladder_level=None))
-    assert story.dedupe_key == "news_and_move|NVDA|story:s9|interrupt|2026-12-17"
+    assert story.dedupe_key == "news_and_move|s9|interrupt"  # O-52
+    # O-52: the same story the next (pre-market) session day is still the same alert
+    next_day = Alert(
+        **alert_kwargs(
+            kind=AlertKind.NEWS_AND_MOVE,
+            story_id="s9",
+            ladder_level=None,
+            session_day=date(2026, 12, 18),
+            created_at=T + timedelta(hours=14),
+        )
+    )
+    assert next_day.dedupe_key == story.dedupe_key
     digest_row = Alert(
         **alert_kwargs(
             kind=AlertKind.NEWS_AND_MOVE, story_id="s9", ladder_level=None, tier=Tier.DIGEST
@@ -184,6 +203,41 @@ def test_article_id_is_url_key_and_title_key() -> None:
     assert a.url == a.canonical_url and a.headline == a.title
     with pytest.raises(ValidationError):
         a.published_at = datetime(2026, 12, 17)  # noqa: DTZ001
+
+
+def test_title_key_uses_new_york_date() -> None:
+    # 19:30 ET on 17 Dec is 00:30 UTC on 18 Dec: the key must use 17 Dec
+    evening = datetime(2026, 12, 18, 0, 30, tzinfo=UTC)
+    a = Article(
+        canonical_url="https://cnbc.com/x",
+        outlet_id="cnbc",
+        title="t",
+        title_norm="t",
+        one_line="t",
+        published_at=evening,
+        seen_at=evening,
+    )
+    assert ny_date(evening) == DAY
+    assert a.title_key == title_key_for("cnbc", "t", DAY)
+
+
+def test_provider_ids_are_namespaced() -> None:
+    assert provider_key("finnhub", "123") == "finnhub:123"
+    with pytest.raises(ValueError):
+        provider_key("a:b", "1")
+    base: dict[str, Any] = dict(
+        canonical_url="https://x.com/y",
+        outlet_id="x",
+        title="t",
+        title_norm="t",
+        one_line="t",
+        published_at=T,
+        seen_at=T,
+    )
+    assert Article(**base, provider_ids=["finnhub:123"]).provider_ids == ["finnhub:123"]
+    for bad in ("123", ":123", "finnhub:"):
+        with pytest.raises(ValidationError, match="namespaced"):
+            Article(**base, provider_ids=[bad])
 
 
 def test_story_defaults_single_source() -> None:

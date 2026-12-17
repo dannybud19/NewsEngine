@@ -14,6 +14,7 @@ from newsengine.models import (
     BarRes,
     Digest,
     DigestReason,
+    Direction,
     IngestState,
     LatestPrice,
     PriceBar,
@@ -152,10 +153,14 @@ async def test_find_exact_by_each_key(store: Store) -> None:
     await store.upsert_article(a)
     by_pid = await store.find_exact("finnhub:1", "x", "y")
     by_url = await store.find_exact(None, a.url_key, "y")
-    by_title = await store.find_exact("other", "x", title_key_for("reuters", "headline 1", DAY))
+    by_title = await store.find_exact("other:9", "x", title_key_for("reuters", "headline 1", DAY))
     assert by_pid is not None and by_url is not None and by_title is not None
     assert by_pid.id == by_url.id == by_title.id == a.id
     assert await store.find_exact("finnhub:2", "x", "y") is None
+    # ids are namespaced per provider: massive's "1" is not finnhub's "1"
+    assert await store.find_exact("massive:1", "x", "y") is None
+    with pytest.raises(ValueError, match="namespaced"):
+        await store.find_exact("1", "x", "y")
 
 
 async def test_returned_models_are_copies(store: Store) -> None:
@@ -195,7 +200,9 @@ async def test_similar_filters_ticker_and_time(store: Store) -> None:
     assert scores[0] == pytest.approx(1.0) and scores[1] == pytest.approx(0.8)
     top2 = await store.similar("NVDA", [1.0, 0.0, 0.0], since, k=2)
     assert [a.title for a, _ in top2] == ["Headline 1", "Headline 2"]
-    assert await store.similar("NVDA", [0.0, 0.0, 0.0], since) == []
+    for bad in ([0.0, 0.0, 0.0], [float("nan"), 1.0, 0.0], [float("inf"), 0.0, 0.0]):
+        with pytest.raises(ValueError):
+            await store.similar("NVDA", bad, since)
     assert await store.similar("MSFT", [1.0, 0.0, 0.0], since) == []
 
 
@@ -226,6 +233,42 @@ async def test_add_alert_dedupe(store: Store) -> None:
     assert [x.id for x in await store.alerts()] == ["al1"]
 
 
+async def test_ladder_rearm_same_day_is_a_new_alert(store: Store) -> None:
+    """O-51: 4% alert, move falls under 3% (re-arm), 4% again the same day: accepted."""
+    first = alert(
+        1, kind=AlertKind.PRICE_ONLY, story_id=None, ladder_level=4, direction=Direction.UP
+    )
+    assert await store.add_alert(first) is True
+    repeat = alert(
+        2, kind=AlertKind.PRICE_ONLY, story_id=None, ladder_level=4, direction=Direction.UP
+    )
+    assert await store.add_alert(repeat) is False  # same arm: duplicate
+    rearmed = alert(
+        3, kind=AlertKind.PRICE_ONLY, story_id=None, ladder_level=4, direction=Direction.UP, arm=1
+    )
+    assert await store.add_alert(rearmed) is True
+    other_way = alert(
+        4, kind=AlertKind.PRICE_ONLY, story_id=None, ladder_level=4, direction=Direction.DOWN, arm=1
+    )
+    assert await store.add_alert(other_way) is True
+
+
+async def test_story_alert_spanning_sessions_dedupes(store: Store) -> None:
+    """O-52: earnings story alerted after-hours is not re-pushed in the next pre-market."""
+    after_hours = alert(1, story_id="earn-msft", session_day=DAY, session=Session.POST)
+    pre_market = alert(
+        2,
+        story_id="earn-msft",
+        session_day=date(2026, 12, 18),
+        session=Session.PRE,
+        created_at=NOW + timedelta(hours=14),
+        updated_at=NOW + timedelta(hours=14),
+    )
+    assert after_hours.dedupe_key == pre_market.dedupe_key
+    assert await store.add_alert(after_hours) is True
+    assert await store.add_alert(pre_market) is False
+
+
 async def test_update_alert_patches_reason(store: Store) -> None:
     a = alert(1)
     await store.add_alert(a)
@@ -253,6 +296,7 @@ async def test_alerts_filters_symbol_since_and_tiers(store: Store) -> None:
     await store.add_alert(alert(3, tier=Tier.DIGEST))
     await store.add_alert(alert(4, tier=Tier.DIGEST_PRIORITY, is_backfill=True))
     assert [a.id for a in await store.alerts(symbol="AAPL")] == ["al2"]
+    assert [a.id for a in await store.alerts(symbol="aapl")] == ["al2"]
     assert [a.id for a in await store.alerts(since=NOW + timedelta(minutes=3))] == ["al3", "al4"]
     digest_tiers = await store.alerts(tiers=[Tier.DIGEST, Tier.DIGEST_PRIORITY])
     assert [a.id for a in digest_tiers] == ["al3", "al4"]
@@ -263,7 +307,12 @@ async def test_alerts_on_session_day_rebuilds_gate_state(store: Store) -> None:
     await store.add_alert(alert(1))
     await store.add_alert(alert(2, session_day=date(2026, 12, 16)))
     price_only = alert(
-        3, kind=AlertKind.PRICE_ONLY, story_id=None, ladder_level=4, tier=Tier.INTERRUPT
+        3,
+        kind=AlertKind.PRICE_ONLY,
+        story_id=None,
+        ladder_level=4,
+        direction=Direction.UP,
+        tier=Tier.INTERRUPT,
     )
     await store.add_alert(price_only)
     today = await store.alerts_on(DAY)
@@ -327,6 +376,41 @@ async def test_compact_stories_and_alerts(store: Store) -> None:
     assert await store.compact("alerts", 0, 1, cutoff, ["gate_trace"]) == 1
     [a] = await store.alerts()
     assert a.gate_trace == [] and a.tier_retention == 1 and a.url and a.reason
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "story_id",
+        "ladder_level",
+        "arm",
+        "direction",
+        "window_start",
+        "session_day",
+        "news_ref_price",
+        "news_ref_time",
+        "kind",
+        "tier",
+    ],
+)
+async def test_compact_never_unsets_alert_key_fields(store: Store, field: str) -> None:
+    await store.add_alert(alert(1, created_at=NOW - timedelta(days=40)))
+    with pytest.raises(ValueError):
+        await store.compact("alerts", 0, 1, NOW - timedelta(days=31), [field])
+    [a] = await store.alerts()
+    assert a.story_id == "s1" and a.tier_retention == 0
+
+
+async def test_alert_still_updatable_and_deduped_after_compact(store: Store) -> None:
+    a = alert(1, created_at=NOW - timedelta(days=40))
+    await store.add_alert(a)
+    assert await store.compact("alerts", 0, 1, NOW - timedelta(days=31), ["gate_trace"]) == 1
+    [got] = await store.alerts()
+    got.reason = "patched later"
+    await store.update_alert(got)
+    assert await store.add_alert(alert(1, id="dup")) is False
+    [again] = await store.alerts()
+    assert again.reason == "patched later" and again.tier_retention == 1
 
 
 @pytest.mark.parametrize("kind", sorted(FOREVER_FIELDS))

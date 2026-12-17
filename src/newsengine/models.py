@@ -15,6 +15,7 @@ import hashlib
 from datetime import UTC, date, datetime
 from enum import StrEnum
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
@@ -38,6 +39,31 @@ def sha1_hex(text: str) -> str:
 def url_key_for(canonical_url: str) -> str:
     """``url_key = sha1(canonical_url)`` (ARCH 9.1). Also the Article ``id``."""
     return sha1_hex(canonical_url)
+
+
+NEW_YORK = ZoneInfo("America/New_York")
+
+
+def ny_date(t: datetime) -> date:
+    """Calendar date in New York (the market's day), not the UTC date."""
+    return t.astimezone(NEW_YORK).date()
+
+
+def provider_key(provider: str, provider_id: str) -> str:
+    """Namespaced provider id, e.g. ``finnhub:123``, so two providers' ids never collide."""
+    if not provider or ":" in provider:
+        raise ValueError(f"bad provider name {provider!r}")
+    return f"{provider}:{provider_id}"
+
+
+def check_provider_key(v: str) -> str:
+    provider, sep, rest = v.partition(":")
+    if not sep or not provider or not rest:
+        raise ValueError(f"provider id {v!r} must be namespaced as 'provider:id'")
+    return v
+
+
+ProviderKey = Annotated[str, AfterValidator(check_provider_key)]
 
 
 def title_key_for(outlet_id: str, title_norm: str, day: date) -> str:
@@ -255,7 +281,7 @@ class Article(_Mutable):
 
     id: str
     canonical_url: str
-    provider_ids: list[str] = Field(default_factory=list)
+    provider_ids: list[ProviderKey] = Field(default_factory=list)  # "finnhub:123"
     outlet_id: str
     source_kind: SourceKind = SourceKind.NEWS
     title: str
@@ -291,7 +317,8 @@ class Article(_Mutable):
 
     @property
     def title_key(self) -> str:
-        return title_key_for(self.outlet_id, self.title_norm, self.published_at.date())
+        """Uses the New York calendar date, so a 19:30 ET headline keeps its own day."""
+        return title_key_for(self.outlet_id, self.title_norm, ny_date(self.published_at))
 
     @property
     def url(self) -> str:
@@ -377,6 +404,7 @@ class Alert(_Mutable):
     sources: list[SourceRef] = Field(default_factory=list)
     score: float | None = None
     ladder_level: int | None = None
+    arm: int = Field(default=0, ge=0)  # bumps each time the ladder re-arms below 3% [O-51]
     deferred: bool = False
     gate_trace: list[str] = Field(default_factory=list)
     delivered: dict[str, UtcDatetime] = Field(default_factory=dict)
@@ -393,12 +421,11 @@ class Alert(_Mutable):
             self.direction is None or self.window_start is None
         ):
             raise ValueError("market_wide alerts need direction and window_start [O-24]")
-        if (
-            self.kind is not AlertKind.MARKET_WIDE
-            and self.story_id is None
-            and (self.ladder_level is None)
-        ):
-            raise ValueError("an alert needs a story_id or a ladder_level for its dedupe key")
+        if self.kind is not AlertKind.MARKET_WIDE and self.story_id is None:
+            if self.ladder_level is None:
+                raise ValueError("an alert needs a story_id or a ladder_level for its dedupe key")
+            if self.direction is None:
+                raise ValueError("ladder alerts need a direction for their dedupe key [O-51]")
         return self
 
     @property
@@ -409,10 +436,12 @@ class Alert(_Mutable):
     def dedupe_key(self) -> str:
         """Same key = same alert; ``Store.add_alert`` refuses a second one [consultant P1-B].
 
-        - story alerts:  ``{kind}|{tickers}|story:{story_id}|{tier}|{session_day}``
-          (a story alerts once per kind per delivery tier per day; a DIGEST row can later be
-          upgraded to an INTERRUPT row, the gates in P6 decide whether that is allowed)
-        - price ladder:  ``{kind}|{tickers}|ladder:{level}|{session_day}``
+        - story alerts [O-52]: ``{kind}|{story_id}|{tier}``. No day: a story that runs from
+          after-hours into the next pre-market is still one story. A DIGEST row can later be
+          upgraded to an INTERRUPT row; the P6 gates decide whether that is allowed.
+        - price ladder [O-51]: ``{kind}|{tickers}|ladder:{level}|{direction}|arm:{n}|{day}``,
+          where ``arm`` counts re-arms (move fell back under 3%), so a second 4% move the same
+          day after a re-arm is a new alert.
         - market-wide:   ``market_wide|mw|{direction}|{window_start}|{session_day}``
 
         Gate state (one-per-story, ladder steps, budgets) is rebuilt at start-up from
@@ -424,10 +453,14 @@ class Alert(_Mutable):
             assert self.direction is not None and self.window_start is not None
             start = self.window_start.strftime("%Y-%m-%dT%H:%MZ")
             return f"market_wide|mw|{self.direction.value}|{start}|{day}"
-        tickers = "+".join(sorted(t.upper() for t in self.tickers))
         if self.story_id is not None:
-            return f"{self.kind.value}|{tickers}|story:{self.story_id}|{self.tier.value}|{day}"
-        return f"{self.kind.value}|{tickers}|ladder:{self.ladder_level}|{day}"
+            return f"{self.kind.value}|{self.story_id}|{self.tier.value}"
+        assert self.direction is not None
+        tickers = "+".join(sorted(t.upper() for t in self.tickers))
+        return (
+            f"{self.kind.value}|{tickers}|ladder:{self.ladder_level}|{self.direction.value}"
+            f"|arm:{self.arm}|{day}"
+        )
 
 
 class DigestItem(_Frozen):
