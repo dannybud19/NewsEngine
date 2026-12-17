@@ -141,14 +141,17 @@ estimate_input_tokens = 2000
 retry_attempts = 3
 retry_backoff_s = 0.5
 
-[storage]              # D-11, O-12
-backend = "memory"
+[storage]              # D-11, O-12, O-25
+backend = "auto"       # auto: Mongo when MONGODB_URI is set, else memory; or "memory" / "mongo"
 db = "newsengine"
 snapshot_interval_s = 30
+hot_window_h = 72      # recent rows served from memory; Mongo only for older history
+remote_timeout_s = 5
 
 [api]                  # O-05, O-29
 host = "127.0.0.1"
 port = 8787
 
 [retention]            # D-12
+enabled = true
 interval_min = 15

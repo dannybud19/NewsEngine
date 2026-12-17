@@ -38,7 +38,7 @@ def _assert_decision_defaults(s: Settings) -> None:
     assert s.quiet_hours.tz == "Europe/London"  # D-17
     assert (s.quiet_hours.start, s.quiet_hours.end) == ("09:00", "18:00")
     assert s.api.host == "127.0.0.1"  # O-05
-    assert s.storage.backend == "memory"  # O-12, D-23
+    assert s.storage.backend == "auto"  # O-12, D-23: memory unless MONGODB_URI is set (P9b)
     assert s.providers.price.sticky_s == 300  # O-26
     assert s.providers.news.fan_in == 2  # O-26
 

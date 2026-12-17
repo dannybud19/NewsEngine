@@ -271,9 +271,12 @@ class SummariserSettings(_Section):
 
 
 class StorageSettings(_Section):
-    backend: Literal["memory", "mongo"] = "memory"
+    # auto: MongoDB (behind the SQLite outbox) when MONGODB_URI is set, else in-memory [P9b]
+    backend: Literal["auto", "memory", "mongo"] = "auto"
     db: str = "newsengine"
     snapshot_interval_s: int = 30
+    hot_window_h: float = 72.0  # DurableStore keeps this much in memory [O-25]
+    remote_timeout_s: float = 5.0  # one Mongo call, at most; the engine never waits on it
 
 
 class ApiSettings(_Section):
@@ -282,6 +285,7 @@ class ApiSettings(_Section):
 
 
 class RetentionSettings(_Section):
+    enabled: bool = True
     interval_min: int = 15
 
 

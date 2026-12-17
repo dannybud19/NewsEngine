@@ -13,6 +13,8 @@ last-known state and launches the supervised children:
 | summaries   | re-summarise unsummarised alerts once the summariser is back            |
 | digest      | work-start digest (also checked before every price evaluation)          |
 | snapshot    | ``state/last_known.json`` every 30 s and on stop                        |
+| retention   | rollups, tier compaction, TTL; at start and every 15 min (P9b)          |
+| outbox      | drains the SQLite outbox to Mongo (only with ``DurableStore``, P9b)     |
 | sweeper     | closes stories past their window                                        |
 | catch-up    | wake and restart: network wait, backfill, digest                        |
 
@@ -59,6 +61,8 @@ from newsengine.engine.factory import (
     build_providers,
     make_quotas,
 )
+from newsengine.engine.retention import RetentionJob
+from newsengine.engine.storage import build_store
 from newsengine.engine.supervisor import Supervisor
 from newsengine.engine.wake import Heartbeat, WakeEvent
 from newsengine.localdb import LocalDB
@@ -96,6 +100,7 @@ from newsengine.scoring.gates import AlertGates, GateResult
 from newsengine.scoring.score import judge
 from newsengine.scoring.split_guard import SplitGuard
 from newsengine.store.base import Store
+from newsengine.store.durable import DurableStore
 from newsengine.store.snapshot import SNAPSHOT_FILE, Snapshot
 from newsengine.summarise.base import Summariser
 from newsengine.summarise.service import SummaryService, build_summary_service
@@ -177,6 +182,10 @@ class Engine:
         self.quiet = QuietHours(settings.quiet_hours)
         self.bus = EventBus(event_log, clock)
         self._bg: set[asyncio.Future[Any]] = set()
+        if isinstance(store, DurableStore):
+            # mongo -> mongo_degraded -> mongo flips become bus status events [O-25]
+            store.on_status = self._on_store_status
+        self.retention = RetentionJob(store, clock, calendar, self.symbols)
 
         # ---- network gate and chains [O-43, O-54]
         probe = self._probe if providers.price else None
@@ -303,7 +312,7 @@ class Engine:
         cls,
         settings: Settings,
         clock: Clock,
-        store: Store,
+        store: Store | None = None,
         *,
         providers: ProviderSet | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -319,7 +328,9 @@ class Engine:
         """Wire the engine. ``state_dir`` enables the snapshot and the durable SQLite event
         log (serve mode); without it everything stays in memory (tests, replay).
         ``providers`` overrides the adapters; else they are built from settings with
-        ``transport`` (respx, ``ReplayTransport`` or a fake market) in place of the network."""
+        ``transport`` (respx, ``ReplayTransport`` or a fake market) in place of the network.
+        ``store=None`` picks the store from settings: Mongo behind the SQLite outbox when
+        ``MONGODB_URI`` is set, else in-memory (``engine.storage``, P9b)."""
         cal = calendar or StaticCalendar(
             pre=settings.market.pre,
             post_end=settings.market.post_end,
@@ -328,6 +339,7 @@ class Engine:
         state = Path(state_dir) if state_dir is not None else None
         db = localdb or LocalDB(state / "local.sqlite3" if state is not None else ":memory:")
         log_ = event_log or (SqliteEventLog(db) if state is not None else MemoryEventLog())
+        store = store if store is not None else build_store(settings, clock, db)
         provs = providers or build_providers(
             settings, clock, cal, transport=transport, record=record
         )
@@ -364,6 +376,9 @@ class Engine:
             self._request_catch_up(
                 CatchUp(DigestReason.RECONNECT, self.clock.now(), float(payload["down_s"]))
             )
+
+    def _on_store_status(self, kind: str, payload: dict[str, Any]) -> None:
+        self._spawn(self.bus.publish("status", {"kind": kind, **payload}))
 
     def _on_price_event(self, kind: str, payload: dict[str, Any]) -> None:
         if kind in ("price_provider_changed", "price_disagreement", "prev_close_mismatch"):
@@ -421,6 +436,10 @@ class Engine:
         sup.add("catch_up", self._catch_up_loop)
         if self.snapshot is not None:
             sup.add("snapshot", self._snapshot_loop)
+        if self.settings.retention.enabled:
+            sup.add("retention", self._retention_loop)
+        if isinstance(self.store, DurableStore):
+            sup.add("outbox", self.store.run)
 
     async def stop(self) -> None:
         await self.supervisor.stop()
@@ -433,6 +452,10 @@ class Engine:
             except Exception as exc:  # shutdown must finish
                 log.warning("snapshot.save_failed", error=type(exc).__name__)
         self.running = False
+        try:
+            await self.store.close()  # DurableStore: one last bounded drain, then Mongo closes
+        except Exception as exc:  # shutdown must finish
+            log.warning("store.close_failed", error=type(exc).__name__)
         await self.summary_service.aclose()
         await self.providers.aclose()
         self.localdb.close()
@@ -1034,6 +1057,17 @@ class Engine:
             await self._nap_until(self.clock.now() + every)
             await self.save_snapshot()
 
+    async def _retention_loop(self) -> None:
+        """Retention at start and every ``retention.interval_min`` (ARCH 15, D-12). A failed
+        run is logged and retried next time; rollups and compaction catch up by design."""
+        every = timedelta(minutes=self.settings.retention.interval_min)
+        while True:
+            try:
+                await self.retention.run(self.clock.now())
+            except Exception as exc:
+                log.warning("retention.failed", error=type(exc).__name__, detail=str(exc)[:200])
+            await self._nap_until(self.clock.now() + every)
+
     # ================================================================ health
     async def health(self) -> dict[str, Any]:
         now = self.clock.now()
@@ -1094,7 +1128,7 @@ class Engine:
             },
             "providers": providers,
             "tickers": tickers,
-            "store": {"mode": "memory", "ok": store_ok, "outbox_depth": 0},
+            "store": self._store_status(store_ok),
             "summariser": {
                 "enabled": svc.primary is not None and svc.disabled_reason is None,
                 "disabled_reason": svc.disabled_reason,
@@ -1113,6 +1147,11 @@ class Engine:
             "last_digest_at": self.last_digest_at,
             "last_backfill": None if self.last_backfill is None else self.last_backfill.as_dict(),
         }
+
+    def _store_status(self, ok: bool) -> dict[str, Any]:
+        if isinstance(self.store, DurableStore):
+            return self.store.status()
+        return {"mode": "memory", "ok": ok, "outbox_depth": 0}
 
     def alive(self) -> bool:
         """``/healthz``: heartbeat within 3 ticks and the supervisor alive."""

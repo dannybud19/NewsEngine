@@ -10,8 +10,12 @@ at the fixture's first recording and runs ``--speed`` times faster than real tim
 ``/state``, ``/alerts`` and ``/tickers/NVDA`` fill in.
 
 ``check-config`` prints the effective config with secrets masked and says which providers
-are enabled. ``feed`` follows ``GET /stream`` in the terminal (P8b); P9a adds ``replay``,
-P9b ``init-db``.
+are enabled. ``feed`` follows ``GET /stream`` in the terminal (P8b); P9a adds ``replay``.
+
+``db init`` (alias ``init-db``, P9b) creates the MongoDB collections, validators, indexes and
+the raw-ticks time series, idempotently, and prints the Atlas vector index definition;
+``--vector-index`` also creates that index. ``serve`` uses Mongo behind the SQLite outbox
+whenever ``MONGODB_URI`` is set (``storage.backend = "auto"``), else the in-memory store.
 """
 
 from __future__ import annotations
@@ -69,6 +73,18 @@ def _parser() -> argparse.ArgumentParser:
         help="stream URL (default http://<api.host>:<api.port>/stream from the config)",
     )
     f.add_argument("--config", type=Path, default=None)
+    d = sub.add_parser("db", help="MongoDB admin (P9b)")
+    dsub = d.add_subparsers(dest="db_cmd", required=True)
+    for parent, name in ((dsub, "init"), (sub, "init-db")):
+        i = parent.add_parser(
+            name, help="create collections, validators, indexes (idempotent); needs MONGODB_URI"
+        )
+        i.add_argument("--config", type=Path, default=None)
+        i.add_argument(
+            "--vector-index",
+            action="store_true",
+            help="also create the Atlas Vector Search index articles_embedding",
+        )
     return p
 
 
@@ -109,8 +125,18 @@ def _yfinance_installed() -> bool:
 
 
 def check_config(config: Path | None) -> int:
+    from newsengine.engine.storage import StorageConfigError, store_backend
+
     settings = load_settings(config)
-    out = {"config": settings.masked_dump(), "enabled": enabled_providers(settings)}
+    try:
+        backend: str = store_backend(settings)
+    except StorageConfigError as exc:
+        backend = f"error: {exc}"
+    out = {
+        "config": settings.masked_dump(),
+        "enabled": enabled_providers(settings),
+        "store": backend,
+    }
     print(json.dumps(out, indent=2, default=str))
     return 0
 
@@ -146,6 +172,7 @@ def demo_settings(settings: Settings, state_dir: str) -> Settings:
     data["providers"]["price"]["chain"] = ["finnhub", "alpaca"]
     data["providers"]["news"].update(primaries=[], media_chain=["finnhub_news"], enrichers=[])
     data["clustering"] = {**data["clustering"], "embedder": "hashing"}
+    data["storage"] = {**data["storage"], "backend": "memory"}  # the demo never touches Mongo
     data["summariser"] = {**data["summariser"], "enabled": False}
     data.update(DEMO_KEYS)
     return Settings(_env_file=None, **data)
@@ -162,9 +189,9 @@ async def serve(args: argparse.Namespace) -> int:
 
     from newsengine.api.app import create_app
     from newsengine.engine.pipeline import Engine
+    from newsengine.engine.storage import StorageConfigError, store_backend
     from newsengine.market.calendar import StaticCalendar, make_calendar
     from newsengine.recording.replay import ReplayTransport, load_lines
-    from newsengine.store.memory import InMemoryStore
 
     settings = load_settings(args.config)
     check_bind(args.host or settings.api.host, unsafe=args.unsafe_bind)  # before anything else
@@ -201,10 +228,14 @@ async def serve(args: argparse.Namespace) -> int:
             post_end=settings.market.post_end,
             early_close_post_end=settings.market.early_close_post_end,
         )
+    try:
+        log.info("store.backend", backend=store_backend(settings))
+    except StorageConfigError as exc:
+        raise SystemExit(str(exc)) from None
     engine = Engine.build(
         settings,
         clock,
-        InMemoryStore(),
+        None,  # from settings: Mongo behind the outbox when MONGODB_URI is set (P9b)
         calendar=calendar,
         state_dir=state_dir,
         transport=transport,
@@ -241,6 +272,40 @@ def feed(args: argparse.Namespace) -> int:
     return feed_main(url)
 
 
+# ---------------------------------------------------------------- db init
+async def db_init(
+    settings: Settings, *, vector_index: bool = False, client_factory: Any = None
+) -> int:
+    """Create everything ``MongoStore`` needs, idempotently, and print what was done plus
+    the vector index JSON for the Atlas UI. Never prints the URI."""
+    from newsengine.engine.storage import StorageConfigError, make_mongo
+    from newsengine.store.mongo import VECTOR_INDEX, vector_index_definition
+
+    try:
+        store = make_mongo(settings, client_factory)
+    except StorageConfigError:
+        print("db init: MONGODB_URI is not set (put it in .env)", file=sys.stderr)
+        return 2
+    try:
+        if not await store.ping():
+            print("db init: cannot reach MongoDB (check the URI and network)", file=sys.stderr)
+            return 1
+        await store.init()
+        for action in store.init_actions:
+            print(action)
+        if vector_index:
+            print(f"vector index {await store.create_vector_index()} requested")
+        ready = await store.vector_index_ready(refresh=True)
+        print(f"vector index {VECTOR_INDEX}: {'ready' if ready else 'missing or building'}")
+        if not ready:
+            print("Atlas UI > Search > Create index > Vector Search JSON editor, collection")
+            print(f"'{settings.storage.db}.articles', name '{VECTOR_INDEX}':")
+            print(json.dumps(vector_index_definition(store.vector_dims), indent=2))
+    finally:
+        await store.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.cmd == "check-config":
@@ -249,6 +314,9 @@ def main(argv: list[str] | None = None) -> int:
         return feed(args)
     if args.cmd == "serve":
         return asyncio.run(serve(args))
+    if args.cmd in ("db", "init-db"):
+        settings = load_settings(args.config)
+        return asyncio.run(db_init(settings, vector_index=args.vector_index))
     return 2  # pragma: no cover (argparse enforces the choices)
 
 
