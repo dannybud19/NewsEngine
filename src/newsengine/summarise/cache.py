@@ -6,6 +6,7 @@ Re-summarise rules (re-summarising on move buckets was cut by O-46):
 - same story, same version, a model result exists -> reuse it, zero API calls
 - new articles joined but less than 10 min since the last model result -> reuse the last one
 - the previous result was ``unsummarised`` (fallback) -> call again (the API may be back)
+- entries older than 35 days are pruned (memory and kv) once per day, on ``put``
 - the per-story daily cap (3) lives in :class:`BudgetGuard`; when it refuses, the service
   reuses the last model result for the story instead of the fallback
 
@@ -20,13 +21,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from newsengine.localdb import LocalDB
 from newsengine.summarise.base import SummaryRequest, SummaryResult
 from newsengine.summarise.fallback import HeadlineFallbackSummariser
 
 _PREFIX = "summariser:cache"
+KEEP_DAYS = 35
 
 
 @dataclass(frozen=True)
@@ -39,12 +41,18 @@ class CacheEntry:
 
 class SummaryCache:
     def __init__(
-        self, db: LocalDB | None = None, *, resummarise_after: timedelta = timedelta(minutes=10)
+        self,
+        db: LocalDB | None = None,
+        *,
+        resummarise_after: timedelta = timedelta(minutes=10),
+        keep: timedelta = timedelta(days=KEEP_DAYS),
     ) -> None:
         self._db = db
         self.resummarise_after = resummarise_after
+        self.keep = keep
         self._exact: dict[tuple[str, str], CacheEntry] = {}
         self._latest: dict[str, CacheEntry] = {}
+        self._pruned_on: date | None = None
 
     # ------------------------------------------------------------ persistence
     @staticmethod
@@ -88,6 +96,9 @@ class SummaryCache:
         return hit
 
     def put(self, story_id: str, version: str, result: SummaryResult, at: datetime) -> None:
+        if self._pruned_on != at.date():
+            self._pruned_on = at.date()
+            self.prune(at)
         entry = CacheEntry(story_id, version, result, at)
         self._exact[(story_id, version)] = entry
         self._latest[story_id] = entry
@@ -95,6 +106,25 @@ class SummaryCache:
             raw = self._encode(entry)
             self._db.kv_set(f"{_PREFIX}:exact:{story_id}:{version}", raw)
             self._db.kv_set(f"{_PREFIX}:latest:{story_id}", raw)
+
+    def prune(self, now: datetime) -> int:
+        """Drop entries (memory and kv) older than ``keep``. Returns entries removed."""
+        cutoff = now - self.keep
+        self._exact = {k: e for k, e in self._exact.items() if e.at >= cutoff}
+        self._latest = {k: e for k, e in self._latest.items() if e.at >= cutoff}
+        if self._db is None:
+            return 0
+        removed = 0
+        for key, raw in self._db.fetch_sync(
+            "SELECT k, v FROM kv WHERE k LIKE ?", (f"{_PREFIX}:%",)
+        ):
+            try:
+                old = self._decode(str(raw)).at < cutoff
+            except (ValueError, KeyError):
+                old = True  # unreadable entry: drop it
+            if old:
+                removed += self._db.execute_sync("DELETE FROM kv WHERE k = ?", (key,))
+        return removed
 
     def lookup(self, req: SummaryRequest, now: datetime) -> SummaryResult | None:
         """A result to reuse instead of calling the API, or ``None`` to call."""

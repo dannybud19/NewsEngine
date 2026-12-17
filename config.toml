@@ -125,6 +125,9 @@ hard_timeout_s = 45.0
 breaker_failures = 3
 breaker_cooldown_s = 300.0
 resummarise_after_min = 10.0
+estimate_input_tokens = 2000
+retry_attempts = 3
+retry_backoff_s = 0.5
 
 [storage]              # D-11, O-12
 backend = "memory"

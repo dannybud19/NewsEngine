@@ -231,6 +231,9 @@ class SummariserSettings(_Section):
     breaker_failures: int = 3  # research 07 section 7 step 3
     breaker_cooldown_s: float = 300.0
     resummarise_after_min: float = 10.0  # ARCH 11: new articles + 10 min -> summarise again
+    estimate_input_tokens: int = 2000  # dollars held per in-flight call (with max_tokens out)
+    retry_attempts: int = 3  # our own retry on transient errors; the SDK retries nothing
+    retry_backoff_s: float = 0.5  # doubles per attempt, max 8 s
 
 
 class StorageSettings(_Section):

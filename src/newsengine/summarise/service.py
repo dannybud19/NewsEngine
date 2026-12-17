@@ -7,8 +7,10 @@ latency). The order of checks follows research 07 section 7:
 ```
  cache hit (story_id, story_version)?            -> reuse, no call
  no primary (no key / disabled / auth failed)?   -> fallback
- BudgetGuard.allow(story_id) refuses?            -> last good result for the story, else fallback
  breaker open (3 failures: 5 min; spend cap: until the 1st, 00:00 UTC)? -> fallback
+ BudgetGuard.reserve(story_id) refuses?          -> last good result for the story, else fallback
+                                                    (the slot is taken before the call starts,
+                                                    settled with the real usage afterwards)
  clock.wait_for(call, deadline_s)
    ok           -> result (cached)
    late         -> fallback now; the call keeps running; late_result(req) returns it for patching
@@ -44,7 +46,7 @@ from newsengine.summarise.base import (
     SummaryResult,
     Usage,
 )
-from newsengine.summarise.budget import BudgetGuard
+from newsengine.summarise.budget import BudgetGuard, Reservation
 from newsengine.summarise.cache import SummaryCache
 from newsengine.summarise.claude import ClaudeSummariser
 from newsengine.summarise.fallback import HeadlineFallbackSummariser
@@ -132,12 +134,16 @@ class SummaryService:
         key = (req.story_id, req.story_version)
         task = self._pending.get(key)
         if task is None:
-            if self.budget is not None and (why := self.budget.allow(req.story_id)) is not True:
-                last = self.cache.last_good(req.story_id)
-                return last if last is not None else self._fallback(req, f"budget:{why}")
             if not self.breaker.allow():
                 return self._fallback(req, "breaker_open")
-            task = asyncio.ensure_future(self._call(req))
+            reservation = self._reserve(req)
+            if isinstance(reservation, str):
+                self.breaker.release_probe()
+                last = self.cache.last_good(req.story_id)
+                return last if last is not None else self._fallback(req, f"budget:{reservation}")
+            # reserve() and ensure_future() run with no await between them, so concurrent
+            # requests cannot all pass the caps (PR #14 review, blocking item 1)
+            task = asyncio.ensure_future(self._call(req, reservation))
             self._pending[key] = task
             task.add_done_callback(functools.partial(self._forget, key))
 
@@ -156,10 +162,22 @@ class SummaryService:
     def _fallback(self, req: SummaryRequest, error: str) -> SummaryResult:
         return self.fallback.build(req, errors=(error,), now=self.clock.now())
 
-    async def _call(self, req: SummaryRequest) -> tuple[SummaryResult | None, tuple[str, ...]]:
+    def _reserve(self, req: SummaryRequest) -> Reservation | str | None:
+        """A budget slot for one call (``None`` when there is no budget guard)."""
+        return None if self.budget is None else self.budget.reserve(req.story_id)
+
+    async def _call(
+        self, req: SummaryRequest, reservation: Reservation | None
+    ) -> tuple[SummaryResult | None, tuple[str, ...]]:
         assert self.primary is not None
         errors: list[str] = []
         for attempt in (1, 2):
+            if attempt == 2:
+                retry_slot = self._reserve(req)
+                if isinstance(retry_slot, str):
+                    errors.append(f"budget:{retry_slot}")
+                    return None, tuple(errors)
+                reservation = retry_slot
             self.api_calls += 1
             try:
                 res = await self.clock.wait_for(self.primary.summarise(req), self.hard_timeout_s)
@@ -168,17 +186,18 @@ class SummaryService:
             except SummariserError as exc:
                 err = exc
             except asyncio.CancelledError:
+                self._settle(reservation, None)
                 raise
             except Exception as exc:
                 err = SummariserTransient(f"{type(exc).__name__}: {exc}")
             else:
-                self._record(
+                self._settle(
+                    reservation,
                     Usage(
                         input_tokens=res.input_tokens,
                         output_tokens=res.output_tokens,
                         cost_usd=res.cost_usd,
                     ),
-                    req,
                 )
                 self.breaker.record_success()
                 res = res.model_copy(
@@ -186,22 +205,17 @@ class SummaryService:
                 )
                 self.cache.put(req.story_id, req.story_version, res, self.clock.now())
                 return res, ()
-            self._record(err.usage, req)
+            self._settle(reservation, err.usage)
             errors.append(f"{err.code}:{err.detail}")
-            retry = (
-                isinstance(err, GuardFailure)
-                and err.reason == "malformed"
-                and attempt == 1
-                and (self.budget is None or self.budget.allow(req.story_id) is True)
-            )
+            retry = isinstance(err, GuardFailure) and err.reason == "malformed" and attempt == 1
             if not retry:
                 self._on_failure(err, req)
                 return None, tuple(errors)
         return None, tuple(errors)  # pragma: no cover (loop always returns)
 
-    def _record(self, usage: Usage | None, req: SummaryRequest) -> None:
-        if self.budget is not None:
-            self.budget.record(usage, story_id=req.story_id)
+    def _settle(self, reservation: Reservation | None, usage: Usage | None) -> None:
+        if self.budget is not None and reservation is not None:
+            self.budget.settle(reservation, usage)
 
     def _on_failure(self, err: SummariserError, req: SummaryRequest) -> None:
         log = _log.bind(story_id=req.story_id, error=err.code, detail=err.detail)
@@ -248,7 +262,7 @@ def build_summary_service(
             disabled = "no_api_key"
             _log.warning("summariser_disabled", reason="ANTHROPIC_API_KEY not set")
         else:
-            primary = ClaudeSummariser(cfg, client, api_key=key)
+            primary = ClaudeSummariser(cfg, client, api_key=key, clock=clock)
     return SummaryService(
         primary=primary,
         fallback=HeadlineFallbackSummariser(max_words=cfg.max_words, clock=clock),
