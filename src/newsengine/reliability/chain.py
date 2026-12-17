@@ -16,8 +16,8 @@ under the retry policy and a Clock-driven timeout. Outcomes:
 
 Sticky fallback: after failing over to a lower provider, stay on it for ``sticky_s`` (5 min)
 before trying the higher ones first again. Stickiness is kept per capability (``need``), so
-a bars failover never moves quote calls off a healthy primary. That is the only hysteresis kept (no weighted
-health scores, O-26).
+a bars failover never moves quote calls off a healthy primary. That is the only hysteresis
+kept (no weighted health scores, O-26).
 
 Providers only need ``name`` and ``capabilities``; ``need`` is any hashable capability value
 (P3 adds the ``Capability`` enum in ``providers/base.py``).
