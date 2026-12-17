@@ -4,10 +4,16 @@ One or more feeds per ticker from config (``tickers[].ir_feeds``). Each feed bel
 company, so items are tagged with that ticker and marked ``source_kind="company"``: they
 confirm the event but add no outlet weight (O-23). A feed that fails is skipped for this
 poll; the poll fails only when every feed failed.
+
+Per-feed watermarks [review #15]: the poller's watermark is shared by all feeds, so a feed
+that fails keeps the ``since`` it still owes (``_pending``) and asks from there until it
+succeeds. ``cursor()`` / ``restore_cursor()`` let the poller persist that in
+``ingest_state.cursor`` across restarts.
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 
@@ -39,6 +45,7 @@ class IrRss:
         self._client = client
         self._clock = clock
         self.feeds = {t.upper(): list(urls) for t, urls in feeds.items() if urls}
+        self._pending: dict[str, datetime] = {}  # feed url -> since it still owes
         self.capabilities: frozenset[Capability] = (
             frozenset({Capability.NEWS}) if self.feeds else frozenset()
         )
@@ -80,13 +87,29 @@ class IrRss:
         for ticker in (t.upper() for t in tickers):
             for url in self.feeds.get(ticker, []):
                 attempted += 1
+                feed_since = min(since, self._pending.get(url, since))
                 try:
-                    items = await self._feed(ticker, url, since)
+                    items = await self._feed(ticker, url, feed_since)
                 except ProviderError as exc:
                     log.info("ir_rss.feed_failed", ticker=ticker, error=type(exc).__name__)
                     errors.append(exc)
+                    self._pending[url] = feed_since
                     continue
+                self._pending.pop(url, None)
                 out.extend(i for i in items if until is None or i.published_at <= until)
         if attempted and len(errors) == attempted:
             raise errors[-1]
         return out
+
+    # ------------------------------------------------------------ per-feed cursor
+    def cursor(self) -> str | None:
+        if not self._pending:
+            return None
+        return json.dumps({u: t.isoformat() for u, t in sorted(self._pending.items())})
+
+    def restore_cursor(self, cursor: str) -> None:
+        try:
+            data = json.loads(cursor)
+            self._pending = {str(u): datetime.fromisoformat(t) for u, t in data.items()}
+        except (ValueError, AttributeError, TypeError):
+            log.warning("ir_rss.bad_cursor")

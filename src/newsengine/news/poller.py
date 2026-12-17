@@ -14,7 +14,10 @@ Each ``tick(now)``:
    provider id and tickers to the stored article. Roundups are stored flagged ``roundup``
    (they never seed a story or count as an outlet) and are not returned.
 4. Watermarks live in ``ingest_state`` under ``news:<provider>``; they advance only when that
-   provider's poll succeeded.
+   provider's poll succeeded, and hold our clock at that poll. The next poll asks from
+   ``watermark - overlap`` (30 min, Massive 75 min) so late-indexed items are still caught.
+   Polls are open-ended (``until=None``): future-dated items reach ``to_article``, which
+   keeps them within 5 min and rejects them with a warning beyond that [O-32].
 
 Returns the new relevant articles, oldest first.
 """
@@ -42,7 +45,12 @@ from newsengine.store.base import Store
 log = get_logger(__name__)
 
 DEFAULT_LOOKBACK = timedelta(hours=2)  # first poll ever, per provider
-WATERMARK_OVERLAP = timedelta(minutes=5)  # late items; exact dedupe absorbs the repeats
+# How far behind the last successful poll the next one looks. The watermark is OUR clock at
+# that poll (when we first saw its items), not the publisher's time, and providers index
+# late: Massive updates hourly (research 02), the others lag minutes. Exact dedupe absorbs
+# the repeats [review #15].
+DEFAULT_OVERLAP = timedelta(minutes=30)
+DEFAULT_OVERLAPS: Mapping[str, timedelta] = {"massive_news": timedelta(minutes=75)}
 
 _ACTIVE = (time(4, 0), time(20, 0))  # research 02 s5: 04:00 to 20:00 ET
 _FILING = (time(6, 0), time(22, 0))  # EDGAR accepts filings 06:00 to 22:00 ET
@@ -75,6 +83,7 @@ class NewsPoller:
         limiters: Mapping[str, ProviderLimiter] | None = None,
         seed: int = 17,
         lookback: timedelta = DEFAULT_LOOKBACK,
+        overlaps: Mapping[str, timedelta] | None = None,
     ) -> None:
         self.primaries = list(primaries)
         self.media_chain = media_chain
@@ -85,6 +94,8 @@ class NewsPoller:
         self.fan_in = fan_in
         self.limiters = dict(limiters or {})
         self.lookback = lookback
+        self.overlaps = dict(DEFAULT_OVERLAPS if overlaps is None else overlaps)
+        self._restored: set[str] = set()
         self._rng = random.Random(seed)
         self._due: dict[str, datetime] = {}
 
@@ -107,7 +118,26 @@ class NewsPoller:
         st = await self.store.get_ingest_state(state_key(name))
         if st is None or st.watermark is None:
             return now - self.lookback
-        return st.watermark - WATERMARK_OVERLAP
+        return st.watermark - self.overlap(name)
+
+    def overlap(self, name: str) -> timedelta:
+        return self.overlaps.get(name, DEFAULT_OVERLAP)
+
+    async def _restore_cursor(self, p: NewsProvider) -> None:
+        """Providers with their own sub-cursors (IR RSS per-feed watermarks) get them back
+        from ``ingest_state.cursor`` once, so a restart does not forget a feed's outage."""
+        restore = getattr(p, "restore_cursor", None)
+        if restore is None or p.name in self._restored:
+            return
+        self._restored.add(p.name)
+        st = await self.store.get_ingest_state(state_key(p.name))
+        if st is not None and st.cursor:
+            restore(st.cursor)
+
+    def _cursor_of(self, name: str, fallback: str | None) -> str | None:
+        p = next((x for x in self.primaries if x.name == name), None)
+        get = getattr(p, "cursor", None) if p is not None else None
+        return get() if callable(get) else fallback
 
     async def _ok(self, name: str, now: datetime) -> None:
         st = await self.store.get_ingest_state(state_key(name))
@@ -116,7 +146,7 @@ class NewsPoller:
                 key=state_key(name),
                 last_success=now,
                 watermark=now,
-                cursor=st.cursor if st else None,
+                cursor=self._cursor_of(name, st.cursor if st else None),
                 consecutive_failures=0,
                 last_error=None,
             )
@@ -129,7 +159,7 @@ class NewsPoller:
                 key=state_key(name),
                 last_success=st.last_success if st else None,
                 watermark=st.watermark if st else None,
-                cursor=st.cursor if st else None,
+                cursor=self._cursor_of(name, st.cursor if st else None),
                 consecutive_failures=(st.consecutive_failures if st else 0) + 1,
                 last_error=f"{type(exc).__name__}: {exc}"[:200],
             )
@@ -141,14 +171,15 @@ class NewsPoller:
     ) -> list[NewsItem]:
         if not p.capabilities:  # disabled (e.g. EDGAR without SEC_USER_AGENT)
             return []
+        await self._restore_cursor(p)
         since = await self._since(p.name, now)
         limiter = self.limiters.get(p.name)
         try:
             if limiter is not None:
                 async with limiter:
-                    items = await p.get_news(tickers, since, now)
+                    items = await p.get_news(tickers, since, None)
             else:
-                items = await p.get_news(tickers, since, now)
+                items = await p.get_news(tickers, since, None)
         except Exception as exc:
             err = classify_http(exc, now=now)
             log.warning("news.primary_failed", provider=p.name, error=type(err).__name__)
@@ -164,7 +195,7 @@ class NewsPoller:
             if not self._is_due(p.name, now):
                 return []  # healthy, but not due on its own cadence: keeps its slot
             polled.add(p.name)
-            return await p.get_news(tickers, await self._since(p.name, now), now)
+            return await p.get_news(tickers, await self._since(p.name, now), None)
 
         try:
             results = await self.media_chain.fan_in(op, Capability.NEWS, n=self.fan_in)

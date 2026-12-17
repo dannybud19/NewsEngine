@@ -7,6 +7,7 @@ from datetime import timedelta
 import httpx
 import pytest
 import respx
+from structlog.testing import capture_logs
 
 from newsengine.clock import FakeClock
 from newsengine.config import DEFAULT_TICKERS
@@ -239,3 +240,113 @@ async def test_ingest_routes_roundups_and_drops_irrelevant(
 
 async def test_next_due(poller: NewsPoller, clock: FakeClock) -> None:
     assert poller.next_due(clock.now()) == clock.now()
+
+
+def _massive_rows(*rows: tuple[str, str, int]) -> httpx.Response:
+    """(id, title, minutes relative to NOW) -> a Massive response."""
+    return httpx.Response(
+        200,
+        json={
+            "results": [
+                {
+                    "id": rid,
+                    "publisher": {"name": "Investing.com", "homepage_url": "https://investing.com"},
+                    "title": title,
+                    "published_utc": (NOW + timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "article_url": f"https://www.investing.com/news/{rid}",
+                    "tickers": ["NVDA"],
+                }
+                for rid, title, m in rows
+            ],
+            "status": "OK",
+        },
+    )
+
+
+@respx.mock
+async def test_late_indexed_items_are_kept_and_deduped(
+    clock: FakeClock, store: InMemoryStore
+) -> None:
+    """Massive indexes hourly: an item published at T-20m that first shows up at T+19m is
+    still asked for (overlap >= 70 min from our last poll), and repeats are deduped."""
+    client = httpx.AsyncClient()
+    media = FailoverChain(
+        [MassiveNews(client, KEY, clock=clock)], clock=clock, retry=RetryConfig(attempts=1)
+    )
+    p = NewsPoller([], media, store, RelevanceGate(DEFAULT_TICKERS), clock)
+    assert p.overlap("massive_news") >= timedelta(minutes=70)
+    route = respx.get(MASSIVE).mock(return_value=_massive_rows(("a", "Nvidia wins deal", -30)))
+    first = await p.tick()
+    assert [a.title for a in first] == ["Nvidia wins deal"]
+    clock.advance(19 * 60)  # next Massive poll (15 min + jitter); the late item appears
+    route.mock(
+        return_value=_massive_rows(
+            ("a", "Nvidia wins deal", -30), ("b", "Nvidia late story indexed late", -20)
+        )
+    )
+    second = await p.tick()
+    assert route.call_count == 10  # 5 tickers x 2 polls
+    gte = route.calls[-1].request.url.params["published_utc.gte"]
+    assert gte <= (NOW - timedelta(minutes=70)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert [a.title for a in second] == ["Nvidia late story indexed late"]  # "a" deduped
+    assert len(await store.recent_articles("NVDA", NOW - timedelta(hours=2))) == 2
+
+
+@respx.mock
+async def test_future_items_logged_and_kept_within_tolerance(
+    clock: FakeClock, store: InMemoryStore
+) -> None:
+    client = httpx.AsyncClient()
+    media = FailoverChain(
+        [MassiveNews(client, KEY, clock=clock)], clock=clock, retry=RetryConfig(attempts=1)
+    )
+    p = NewsPoller([], media, store, RelevanceGate(DEFAULT_TICKERS), clock)
+    respx.get(MASSIVE).mock(
+        return_value=_massive_rows(
+            ("soon", "Nvidia item four minutes ahead", 4),
+            ("tz", "Nvidia item with a timezone bug", 5 * 60),
+        )
+    )
+    with capture_logs() as logs:
+        new = await p.tick()
+    assert [a.title for a in new] == ["Nvidia item four minutes ahead"]
+    warnings = [e for e in logs if e["event"] == "news.future_timestamp"]
+    assert len(warnings) == 1 and warnings[0]["log_level"] == "warning"
+    assert "published_utc.lte" not in respx.calls.last.request.url.params
+
+
+@respx.mock
+async def test_ir_feed_outage_keeps_its_own_watermark(
+    poller: NewsPoller, clock: FakeClock, store: InMemoryStore
+) -> None:
+    routes = Routes()
+    routes.ir_nvda.mock(return_value=httpx.Response(503))
+    await poller.tick()  # NVDA feed down, AMZN feed fine: the shared watermark advances
+    clock.advance(3 * 3600)  # the outage lasts 3 h, far past the 30 min overlap
+    routes.ir_nvda.mock(return_value=_ok("ir_rss", "nvda.xml"))
+    new = await poller.tick()
+    titles = [a.title for a in new]
+    # the 21:20 NVDA release (before the shared watermark minus overlap) is not lost
+    assert "NVIDIA Announces Financial Results for Fourth Quarter and Fiscal 2027" in titles
+    st = await store.get_ingest_state(state_key("ir_rss"))
+    assert st is not None and st.cursor is None  # nothing owed any more
+
+
+@respx.mock
+async def test_ir_cursor_survives_restart(clock: FakeClock, store: InMemoryStore) -> None:
+    routes = Routes()
+    routes.ir_nvda.mock(return_value=httpx.Response(503))
+
+    def make() -> NewsPoller:
+        client = httpx.AsyncClient()
+        ir = IrRss(client, {"NVDA": [NVDA_FEED], "AMZN": [AMZN_FEED]}, clock=clock)
+        media = FailoverChain([YahooRss(client, clock=clock)], clock=clock, retry=RetryConfig(1))
+        return NewsPoller([ir], media, store, RelevanceGate(DEFAULT_TICKERS), clock)
+
+    await make().tick()
+    st = await store.get_ingest_state(state_key("ir_rss"))
+    assert st is not None and st.cursor is not None and NVDA_FEED in st.cursor
+    clock.advance(3 * 3600)
+    routes.ir_nvda.mock(return_value=_ok("ir_rss", "nvda.xml"))
+    new = await make().tick()  # a fresh process restores the per-feed cursor
+    assert any(a.title.startswith("NVIDIA Announces Financial Results") for a in new)
