@@ -105,6 +105,7 @@ log = get_logger(__name__)
 PRICE_WATERMARK_KEY = "price:poll"
 NAP_CHUNK_S = 5.0  # O-30: sleeps never longer than 5 s
 NEWS_MAX_NAP = timedelta(seconds=60)
+MIN_NAP = timedelta(seconds=1)  # a loop always sleeps a little, so it can never spin
 SWEEP_EVERY = timedelta(minutes=10)
 SUMMARY_SWEEP_EVERY = timedelta(seconds=60)
 SUMMARY_SWEEP_LOOKBACK = timedelta(hours=2)
@@ -277,6 +278,7 @@ class Engine:
         self._fingerprints: dict[str, tuple[Any, ...]] = {}
         self._fsp_at: dict[str, datetime] = {}  # story id -> first_seen its price belongs to
         self._stale: dict[str, bool] = {}
+        self._summary_tried: dict[str, datetime] = {}  # alert id -> last sweeper attempt
         self.started_at: datetime | None = None
         self.last_price_poll: datetime | None = None
         self.last_digest_at: datetime | None = None
@@ -587,7 +589,8 @@ class Engine:
                 now = self.clock.now()
                 if self.price_poller.due_now(now):
                     await self.poll_prices(now)
-            await self._nap_until(self.price_poller.next_due(self.clock.now()))
+            now = self.clock.now()
+            await self._nap_until(max(self.price_poller.next_due(now), now + MIN_NAP))
 
     async def poll_prices(self, now: datetime | None = None) -> list[Any]:
         """One price poll (one network-gate cycle), then evaluation of every ticker."""
@@ -645,7 +648,12 @@ class Engine:
                     await self.on_news(articles, now)
                 if self.enrichment is not None:
                     self.enrichment.schedule_rechecks(now)
-            nxt = min(self.news_poller.next_due(self.clock.now()), self.clock.now() + NEWS_MAX_NAP)
+            now = self.clock.now()
+            if self.netgate.offline:
+                nxt = now + timedelta(seconds=NAP_CHUNK_S)  # the price loop probes
+            else:
+                nxt = min(self.news_poller.next_due(now), now + NEWS_MAX_NAP)
+                nxt = max(nxt, now + MIN_NAP)  # never spin
             await self._nap_until(nxt)
 
     async def on_news(
@@ -834,9 +842,10 @@ class Engine:
         svc = self.summary_service
         if svc.primary is None or svc.disabled_reason is not None:
             return 0
-        if svc.breaker.state is BreakerState.OPEN:
+        if self._summariser_open():
             return 0
         patched = 0
+        retry_after = timedelta(minutes=self.settings.summariser.resummarise_after_min)
         rows = await self.store.alerts(
             since=now - SUMMARY_SWEEP_LOOKBACK, tiers=PUBLISHED_TIERS, limit=1000
         )
@@ -845,6 +854,14 @@ class Engine:
                 continue
             if a.is_backfill:
                 continue
+            # one retry per alert every ``resummarise_after_min`` (10 min): a summariser
+            # that is still down must not burn the per-story budget (3/day) in a minute
+            tried = self._summary_tried.get(a.id, a.created_at)
+            if now - tried < retry_after:
+                continue
+            if self._summariser_open():
+                break  # it failed again during this sweep: try later
+            self._summary_tried[a.id] = now
             story = await self.store.get_story(a.story_id)
             if story is None:
                 continue
@@ -863,6 +880,9 @@ class Engine:
             await self._updated(a)
             patched += 1
         return patched
+
+    def _summariser_open(self) -> bool:
+        return self.summary_service.breaker.state is BreakerState.OPEN
 
     async def _summary_loop(self) -> None:
         while True:

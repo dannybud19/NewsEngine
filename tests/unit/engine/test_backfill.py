@@ -33,7 +33,7 @@ async def _run_with_sleep(
 
 async def test_three_hour_sleep_backfills_to_digest_no_live_alerts() -> None:
     # NVDA spikes +5% at 11:00 and is back to +0.5% by 11:30, all while the lid is closed
-    clock, market, eng = await _run_with_sleep(
+    _clock, market, eng = await _run_with_sleep(
         [(9, 0, 0.2), (11, 0, 5.0), (11, 30, 0.5)], awake_until=(9, 40), sleep_h=3
     )
     assert len(eng.heartbeat.wakes) == 1  # type: ignore[attr-defined]
@@ -57,7 +57,7 @@ async def test_three_hour_sleep_backfills_to_digest_no_live_alerts() -> None:
 async def test_ongoing_move_at_wake_interrupts_only_if_not_alerted() -> None:
     # (a) the move first reaches 4.6% during the sleep and is still there at wake: one live
     # interrupt after the wake, nothing filed in the digest for it
-    clock, _, eng = await _run_with_sleep(
+    _clock, _, eng = await _run_with_sleep(
         [(9, 0, 0.2), (11, 0, 4.6)], awake_until=(9, 40), sleep_h=3
     )
     wake_at = eng.heartbeat.wakes[0].at  # type: ignore[attr-defined]
@@ -73,7 +73,7 @@ async def test_ongoing_move_at_wake_interrupts_only_if_not_alerted() -> None:
     await eng.stop()  # type: ignore[attr-defined]
 
     # (b) a move already alerted at 4% before the sleep, still on at wake: no new interrupt
-    clock, _, eng = await _run_with_sleep(
+    _clock, _, eng = await _run_with_sleep(
         [(9, 0, 0.2), (9, 33, 4.4), (10, 30, 4.6)], awake_until=(9, 45), sleep_h=1
     )
     alerts = await bus_events(eng, "alert")
@@ -112,7 +112,7 @@ async def test_backfill_capped_at_72h_and_uses_reserve() -> None:
 
 
 async def test_short_gap_wakes_but_is_not_backfilled() -> None:
-    clock, market, eng = await _run_with_sleep(
+    _clock, market, eng = await _run_with_sleep(
         [(9, 0, 0.2)], awake_until=(9, 40), sleep_h=0.02, after_wake_min=2
     )
     assert len(eng.heartbeat.wakes) == 1  # type: ignore[attr-defined]

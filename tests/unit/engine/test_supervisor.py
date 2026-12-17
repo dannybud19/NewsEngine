@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 from datetime import UTC, datetime, timedelta
 
 from newsengine.clock import FakeClock
@@ -37,7 +38,7 @@ async def test_crashed_child_restarts_alone() -> None:
     assert starts == [T0, T0 + timedelta(seconds=1), T0 + timedelta(seconds=3)]
     # the sibling never stopped: one tick per second, no gap
     assert len(ticks) == 11
-    assert all(b - a == timedelta(seconds=1) for a, b in zip(ticks, ticks[1:], strict=False))
+    assert all(b - a == timedelta(seconds=1) for a, b in itertools.pairwise(ticks))
     st = sup.status()
     assert st["flaky"]["restarts"] == 2 and st["flaky"]["running"]
     assert st["flaky"]["last_error"] == "RuntimeError: boom 2"
