@@ -20,6 +20,9 @@ def _assert_decision_defaults(s: Settings) -> None:
     assert s.price.market_wide_min_tickers == 3  # O-24
     assert s.price.market_wide_window_min == 10  # O-24
     assert s.price.split_guard_pct == 40.0  # O-32
+    assert s.price.market_wide_peer_frac == 0.75  # O-50
+    assert s.price.price_only_hold_polls == 1  # O-40
+    assert s.alerts.hourly_cap_exempt_ladder_pct == 7.0  # O-40, O-49
     assert s.price.disagreement_pp == 0.5  # O-26
     assert s.scoring.heavy_news == 55.0  # O-13
     assert s.scoring.roundup_min_tickers == 3  # O-23
