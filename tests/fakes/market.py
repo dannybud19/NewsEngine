@@ -250,3 +250,40 @@ class FakeMarket:
             if n.ticker == sym and n.published_at <= now and lo <= day <= hi:
                 out.append(n.raw())
         return sorted(out, key=lambda r: -r["datetime"])
+
+
+# ---------------------------------------------------------------- engine helpers
+def make_engine(
+    clock: Clock,
+    market: FakeMarket,
+    *,
+    store: Any = None,
+    cfg: Settings | None = None,
+    state_dir: Any = None,
+    summariser: Any = None,
+    event_log: Any = None,
+) -> Any:
+    """A full Engine on the fake market: in-memory store, memory event log, the lexical
+    embedder and the scripted FakeSummariser."""
+    from newsengine.bus.log import MemoryEventLog
+    from newsengine.cluster.embedder import HashingEmbedder
+    from newsengine.engine.pipeline import Engine
+    from newsengine.store.memory import InMemoryStore
+    from newsengine.summarise import FakeSummariser
+
+    return Engine.build(
+        cfg or engine_settings(),
+        clock,
+        store if store is not None else InMemoryStore(),
+        transport=market.transport,
+        summariser=summariser or FakeSummariser(clock=clock),
+        embedder=HashingEmbedder(),
+        event_log=event_log or MemoryEventLog(),
+        state_dir=state_dir,
+    )
+
+
+async def bus_events(engine: Any, *types: str) -> list[Any]:
+    """Every event the engine published (from its event log), optionally by type."""
+    found = await engine.event_log.since(0) or []
+    return [e for e in found if not types or e.type in types]

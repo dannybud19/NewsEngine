@@ -273,6 +273,7 @@ class Engine:
         )
         self._lock = asyncio.Lock()
         self._catchup: CatchUp | None = None
+        self._catchup_event = asyncio.Event()
         self._fingerprints: dict[str, tuple[Any, ...]] = {}
         self._fsp_at: dict[str, datetime] = {}  # story id -> first_seen its price belongs to
         self._stale: dict[str, bool] = {}
@@ -377,7 +378,7 @@ class Engine:
         if self.last_digest_at is None:
             latest = await self.store.latest_digest()
             self.last_digest_at = latest.created_at if latest is not None else now
-        self._catchup = CatchUp(DigestReason.RESTART, now)
+        self._request_catch_up(CatchUp(DigestReason.RESTART, now))
         self.running = True
         log.info("engine.started", tickers=self.symbols, snapshot=data is not None)
         if run_children:
@@ -500,8 +501,12 @@ class Engine:
                         continue
 
     # ================================================================ wake and catch-up
+    def _request_catch_up(self, req: CatchUp) -> None:
+        self._catchup = req
+        self._catchup_event.set()
+
     async def _on_wake(self, ev: WakeEvent) -> None:
-        self._catchup = CatchUp(DigestReason.WAKE, ev.at, ev.gap_s)
+        self._request_catch_up(CatchUp(DigestReason.WAKE, ev.at, ev.gap_s))
 
     async def _await_network(self, max_s: float) -> bool:
         """After a wake: wait (at most ``max_s``) until a probe answers [O-43]."""
@@ -551,12 +556,14 @@ class Engine:
         return report
 
     async def _catch_up_loop(self) -> None:
-        """Runs catch-ups promptly even while the market is closed (pollers asleep)."""
+        """Runs catch-ups promptly even while the market is closed (pollers asleep). Woken
+        by the wake detector or by start-up, never by polling."""
         while True:
+            await self._catchup_event.wait()
+            self._catchup_event.clear()
             if self._catchup is not None:
                 async with self._lock:
                     await self.process_catch_up()
-            await self.clock.sleep(NAP_CHUNK_S)
 
     async def _nap_until(self, t: datetime) -> None:
         """Sleep until ``t`` in chunks of <= 5 s [O-30]; return early on a wake."""
