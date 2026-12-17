@@ -15,6 +15,7 @@ from newsengine.api.app import create_app
 from newsengine.bus.log import MemoryEventLog
 from newsengine.clock import FakeClock
 from newsengine.cluster.embedder import HashingEmbedder
+from newsengine.config import Settings
 from newsengine.engine.pipeline import Engine
 from newsengine.localdb import LocalDB
 from newsengine.models import (
@@ -479,4 +480,158 @@ async def test_alert_write_with_mongo_hanging_does_not_wait(tmp_path: Path) -> N
     await clock.run_until(NOW + timedelta(seconds=6))
     assert drain.done() and store.mode is StoreMode.DEGRADED  # the timeout counted as outage
     assert isinstance(ConnectionFailure("x"), Exception)
+    db.close()
+
+
+# ------------------------------------------------------------------ review fixes (PR #23)
+
+
+async def test_unauthorized_init_degrades_and_never_raises(tmp_path: Path) -> None:
+    """Review 1: a readWrite-only (or revoked) user must never crash start-up (O-25)."""
+    fake = FakeMongo()
+    fake.server.deny = {"index_information": (13, "not authorized on newsengine")}
+    db = LocalDB(tmp_path / "l.sqlite3")
+    store, events = durable(fake, db, FakeClock(NOW))
+    await store.init()  # no exception
+    assert store.mode is StoreMode.DEGRADED
+    assert [k for k, _ in events] == ["store_degraded"]
+    assert "not authorized" in str(events[0][1]["error"])
+    await store.add_alert(alert(1))  # the engine keeps working on the hot store
+    fake.server.deny = {}
+    assert await store.drain() == 1
+    assert store.mode is StoreMode.MONGO
+    db.close()
+
+
+@pytest.mark.parametrize(
+    ("code", "msg"),
+    [
+        (8000, "you are over your space quota, using 513 MB of 512 MB"),
+        (13, "not authorized on newsengine to execute command insert"),
+        (18, "Authentication failed."),
+    ],
+)
+async def test_systemic_refusal_pauses_and_keeps_rows(tmp_path: Path, code: int, msg: str) -> None:
+    """Review 2: auth revoked or quota exceeded pause draining; nothing goes dead."""
+    fake = FakeMongo()
+    db = LocalDB(tmp_path / "l.sqlite3")
+    store, events = durable(fake, db, FakeClock(NOW))
+    await store.init()
+    fake.server.deny = {"insert_one": (code, msg)}
+    for n in range(1, 4):
+        await store.add_alert(alert(n))
+    assert await store.drain() == 0
+    assert store.outbox_depth() == 3 and store.dead == 0
+    assert store.mode is StoreMode.DEGRADED and [k for k, _ in events] == ["store_degraded"]
+    fake.server.deny = {}
+    assert await store.drain() == 3
+    assert [k for k, _ in events] == ["store_degraded", "store_recovered"]
+    db.close()
+
+
+async def test_per_document_error_goes_dead_and_replay_dead_requeues(tmp_path: Path) -> None:
+    """Review 2: a validation error is about one row: dead-lettered, the queue moves on;
+    ``db replay-dead`` puts it back once fixed."""
+    from newsengine import cli
+    from newsengine.store.durable import requeue_dead
+
+    fake = FakeMongo()
+    path = tmp_path / "local.sqlite3"
+    db = LocalDB(path)
+    store, _ = durable(fake, db, FakeClock(NOW))
+    await store.init()
+    fake.server.deny = {"insert_one": (121, "Document failed validation")}
+    await store.add_alert(alert(1))
+    await store.upsert_article(art(1))
+    assert await store.drain() == 1  # the article went through
+    assert store.dead == 1 and store.mode is StoreMode.MONGO
+    fake.server.deny = {}
+    assert requeue_dead(db) == 1
+    assert store.dead_letters() == 0 and store.outbox_depth() == 1
+    assert await store.drain() == 1
+    assert [a.id for a in await remote_on(fake).alerts()] == ["al1"]
+    db.close()
+    s = Settings(_env_file=None)  # type: ignore[call-arg]
+    assert cli.replay_dead(s, str(tmp_path)) == 0
+    assert cli.replay_dead(s, str(tmp_path / "nope")) == 2
+
+
+async def test_dead_letters_in_a_row_pause(tmp_path: Path) -> None:
+    """Review 2: an unknown error on row after row looks systemic: pause after a few."""
+    fake = FakeMongo()
+    db = LocalDB(tmp_path / "l.sqlite3")
+    store, _ = durable(fake, db, FakeClock(NOW))
+    await store.init()
+    fake.server.deny = {"insert_one": (2, "BadValue: something odd")}
+    for n in range(1, 6):
+        await store.add_alert(alert(n))
+    await store.drain()
+    assert store.dead == 2 and store.outbox_depth() == 3
+    assert store.mode is StoreMode.DEGRADED
+    db.close()
+
+
+async def test_warm_up_retried_until_it_succeeds(tmp_path: Path) -> None:
+    """Review 3: a failed warm-up is not marked done; the next drain warms again, so alerts
+    Mongo already had are in the hot store (dedupe after a restart)."""
+    fake = FakeMongo()
+    seed = remote_on(fake)
+    await seed.add_alert(alert(1))
+    db = LocalDB(tmp_path / "l.sqlite3")
+    store, _ = durable(fake, db, FakeClock(NOW))
+    fake.server.deny = {"find": (2, "transient read refusal")}
+    await store.init()
+    assert store.mode is StoreMode.DEGRADED and await store.hot.alerts() == []
+    await store.drain()  # still refused: still not ready
+    assert await store.hot.alerts() == []
+    fake.server.deny = {}
+    await store.drain()
+    assert [a.id for a in await store.hot.alerts()] == ["al1"]
+    assert await store.add_alert(alert(1, id="dup")) is False
+    db.close()
+
+
+async def test_init_uses_its_own_longer_timeout(tmp_path: Path) -> None:
+    """Review 7: connect (index check + warm-up) may take longer than one hot-path call."""
+    fake = FakeMongo()
+    clock = FakeClock(NOW)
+    db = LocalDB(tmp_path / "l.sqlite3")
+    store, _ = durable(fake, db, clock, remote_timeout_s=5, init_timeout_s=60)
+    real_init = store.remote.init
+
+    async def slow_init() -> None:
+        await clock.sleep(20)  # a slow Atlas link: 20 s for the index check
+        await real_init()
+
+    store.remote.init = slow_init  # type: ignore[method-assign]
+    task = asyncio.create_task(store.init())
+    await clock.run_until(NOW + timedelta(seconds=30))
+    await task
+    assert store.mode is StoreMode.MONGO and store._remote_ready
+    store2, _ = durable(fake, db, clock, remote_timeout_s=5, init_timeout_s=10)
+    store2.remote.init = slow_init  # type: ignore[method-assign]
+    task = asyncio.create_task(store2.init())
+    await clock.run_until(NOW + timedelta(seconds=60))
+    await task
+    assert store2.mode is StoreMode.DEGRADED  # past its own limit: degraded, no crash
+    db.close()
+
+
+async def test_evicted_alert_keys_still_dedupe(tmp_path: Path) -> None:
+    """Review 5: an open story older than the hot window must not alert twice."""
+    fake = FakeMongo()
+    clock = FakeClock(NOW)
+    db = LocalDB(tmp_path / "l.sqlite3")
+    store, _ = durable(fake, db, clock, hot_window_h=24)
+    await store.init()
+    await store.add_alert(alert(1))
+    await store.drain()
+    clock.advance(4 * 86400)
+    store._maybe_evict()
+    assert await store.hot.alerts() == []
+    again = alert(1, id="later", created_at=clock.now(), updated_at=clock.now())
+    assert again.dedupe_key == alert(1).dedupe_key
+    assert await store.add_alert(again) is False  # refused before any push
+    # the evicted row itself can come back (read from Mongo for an update)
+    assert await store.hot.add_alert(alert(1)) is True
     db.close()

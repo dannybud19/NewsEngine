@@ -45,6 +45,9 @@ class InMemoryStore:
         self._stories: dict[str, Story] = {}
         self._alerts: dict[str, Alert] = {}
         self._alert_keys: dict[str, str] = {}  # dedupe_key -> alert id
+        # dedupe keys of alerts evicted from a hot window: still refused (a story key has no
+        # day, so an open story older than the window must not alert again)
+        self._retired_keys: dict[str, str] = {}
         self._digests: dict[str, Digest] = {}
         self._ingest: dict[str, IngestState] = {}
         self._open = False
@@ -184,6 +187,11 @@ class InMemoryStore:
         key = a.dedupe_key
         if key in self._alert_keys or a.id in self._alerts:
             return False
+        retired = self._retired_keys.get(key)
+        if retired is not None and retired != a.id:
+            return False
+        # an evicted row coming back (read back from Mongo) takes its key over again
+        self._retired_keys.pop(key, None)
         self._alerts[a.id] = _copy(a)
         self._alert_keys[key] = a.id
         return True
@@ -350,6 +358,7 @@ class InMemoryStore:
             if al.created_at < cutoff:
                 if self._alert_keys.get(al.dedupe_key) == alert_id:
                     del self._alert_keys[al.dedupe_key]
+                    self._retired_keys[al.dedupe_key] = alert_id
                 del self._alerts[alert_id]
                 removed += 1
         return removed

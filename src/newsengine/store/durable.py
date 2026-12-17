@@ -33,7 +33,7 @@ from datetime import date, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Final, TypeVar
 
-from pymongo.errors import ConnectionFailure
+from pymongo.errors import ConnectionFailure, DuplicateKeyError, PyMongoError
 
 from newsengine.clock import Clock
 from newsengine.localdb import LocalDB
@@ -57,10 +57,58 @@ log = get_logger(__name__)
 T = TypeVar("T")
 StatusCallback = Callable[[str, dict[str, Any]], None]
 OUTAGE_ERRORS: Final = (ConnectionFailure, OSError, TimeoutError)
+# server answers that are about the whole cluster or user, not one document: pause and keep
+# the rows (auth failed or revoked, Atlas space quota, shutting down, not primary)
+SYSTEMIC_CODES: Final[frozenset[int]] = frozenset(
+    {6, 7, 11, 13, 18, 89, 91, 189, 8000, 10107, 11600, 11602, 13435, 13436}
+)
+SYSTEMIC_TEXT: Final[tuple[str, ...]] = (
+    "not authorized",
+    "authentication failed",
+    "space quota",
+    "quota exceeded",
+)
+DEAD_RUN_PAUSE: Final[int] = 3  # this many dead letters in a row look systemic: pause
 WINDOW_SLACK: Final = timedelta(hours=1)  # reads this far past the window still use hot
 EVICT_SLACK: Final = timedelta(hours=2)  # hot keeps this much more than the window
 EVICT_EVERY: Final = timedelta(minutes=15)
 WARM_LIMIT: Final[int] = 100_000
+
+
+def is_systemic(exc: BaseException) -> bool:
+    """An outage, or a server error that would refuse every row (so rows must stay queued)."""
+    if isinstance(exc, OUTAGE_ERRORS):
+        return True
+    if isinstance(exc, DuplicateKeyError) or not isinstance(exc, PyMongoError):
+        return False
+    code = getattr(exc, "code", None)
+    if code in SYSTEMIC_CODES:
+        return True
+    text = str(exc).lower()
+    return any(t in text for t in SYSTEMIC_TEXT)
+
+
+class _Pause(Exception):
+    """Stop draining and keep the current row (a systemic refusal)."""
+
+    def __init__(self, cause: BaseException) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
+def requeue_dead(localdb: LocalDB) -> int:
+    """``db replay-dead``: move every dead-lettered row back to the end of the outbox, in
+    its original order, so the drainer tries it again (after Danny fixed the cause)."""
+    rows = localdb.fetch_sync(
+        "SELECT id, collection, op, doc, created FROM outbox_dead ORDER BY id"
+    )
+    for row_id, collection, op, doc, created in rows:
+        localdb.execute_sync(
+            "INSERT INTO outbox (collection, op, doc, created) VALUES (?, ?, ?, ?)",
+            (collection, op, doc, created),
+        )
+        localdb.execute_sync("DELETE FROM outbox_dead WHERE id = ?", (row_id,))
+    return len(rows)
 
 
 class StoreMode(StrEnum):
@@ -120,6 +168,7 @@ class DurableStore:
         tickers: Sequence[str] = (),
         on_status: StatusCallback | None = None,
         remote_timeout_s: float = 5.0,
+        init_timeout_s: float = 60.0,
         batch: int = 200,
         idle_s: float = 30.0,
         backoff_max_s: float = 60.0,
@@ -131,7 +180,8 @@ class DurableStore:
         self.hot_window = timedelta(hours=hot_window_h)
         self.tickers = list(tickers)
         self.on_status = on_status
-        self.remote_timeout_s = remote_timeout_s
+        self.remote_timeout_s = remote_timeout_s  # one hot-path call (drain row, read)
+        self.init_timeout_s = init_timeout_s  # connect: index check + window warm-up
         self.batch = batch
         self.idle_s = idle_s
         self.backoff_max_s = backoff_max_s
@@ -146,6 +196,7 @@ class DurableStore:
         self._backoff = 1.0
         self._last_evict: datetime | None = None
         self._wake: Any = None  # asyncio.Event, created inside the loop
+        self._drain_lock = asyncio.Lock()
 
     # ================================================================ status
     def outbox_depth(self) -> int:
@@ -208,52 +259,60 @@ class DurableStore:
 
     # ================================================================ lifecycle
     async def init(self) -> None:
-        """Hot store up at once; then (bounded by the timeout) Mongo init and the window
-        warm-up; then the previous run's pending outbox rows on top. Mongo being down here
-        only means starting degraded."""
+        """Hot store up at once; then (bounded by ``init_timeout_s``) Mongo's read-only index
+        check and the window warm-up; then the previous run's pending outbox rows on top.
+        Any Mongo trouble here (down, timeout, Unauthorized, a bad document) only means
+        starting degraded with a status event; the drainer retries the connect with backoff
+        until the warm-up succeeds (O-25). Engine.start never fails because of Mongo."""
         await self.hot.init()
         try:
             await self._connect()
-        except OUTAGE_ERRORS as exc:
+        except Exception as exc:
             self._degrade(exc)
         await self._replay_pending_into_hot()
 
     async def _connect(self) -> None:
+        """Index check + warm-up; ``_remote_ready`` only once BOTH succeeded, so a failed or
+        timed-out warm-up is retried by the next drain."""
         if self._remote_ready:
             return
-        await self._call(self.remote.init())
+
+        async def connect() -> None:
+            await self.remote.init()
+            await self._warm(self.clock.now())
+
+        await self.clock.wait_for(connect(), self.init_timeout_s)
         self._remote_ready = True
-        await self._warm(self.clock.now())
 
     async def _warm(self, now: datetime) -> None:
         """Copy the hot window from Mongo into the hot store (hot rows win; no outbox)."""
         cutoff = now - self.hot_window - EVICT_SLACK
         r = self.remote
-        for p in await self._call(r.all_latest()):
+        for p in await r.all_latest():
             if await self.hot.latest(p.symbol) is None:
                 await self.hot.set_latest(p)
         list_states = getattr(r, "all_ingest_states", None)
         if list_states is not None:
-            for st in await self._call(list_states()):
+            for st in await list_states():
                 if await self.hot.get_ingest_state(st.key) is None:
                     await self.hot.set_ingest_state(st)
-        d = await self._call(r.latest_digest())
+        d = await r.latest_digest()
         if d is not None and await self.hot.latest_digest() is None:
             await self.hot.add_digest(d)
-        alerts = await self._call(r.alerts(since=cutoff, limit=WARM_LIMIT))
+        alerts = await r.alerts(since=cutoff, limit=WARM_LIMIT)
         for a in alerts:
             await self.hot.add_alert(a)
-        stories = await self._call(r.stories(cutoff, limit=WARM_LIMIT))
+        stories = await r.stories(cutoff, limit=WARM_LIMIT)
         for s in stories:
             if await self.hot.get_story(s.id) is None:
                 await self.hot.upsert_story(s)
         tickers = set(self.tickers) | {s.ticker for s in stories}
         tickers |= {t for a in alerts for t in a.tickers}
         for t in sorted(tickers):
-            for art in await self._call(r.recent_articles(t, cutoff)):
+            for art in await r.recent_articles(t, cutoff):
                 if await self.hot.find_exact(None, art.id, "") is None:
                     await self.hot.upsert_article(art)
-            await self.hot.add_ticks(await self._call(r.ticks(t, cutoff, now)))
+            await self.hot.add_ticks(await r.ticks(t, cutoff, now))
         self._warmed = list_states is not None
         log.info("store.warmed", alerts=len(alerts), stories=len(stories), tickers=len(tickers))
 
@@ -343,10 +402,20 @@ class DurableStore:
 
     async def drain(self) -> int:
         """Replay pending rows in order until the outbox is empty or Mongo fails. Returns how
-        many rows reached Mongo. Never raises for an outage (it flips ``mode`` instead)."""
+        many rows reached Mongo. Never raises: an outage or a systemic refusal (auth, quota,
+        several dead rows in a row) pauses with ``mode`` degraded and keeps the rows; only an
+        error about one document sends that row to ``outbox_dead``."""
+        async with self._drain_lock:
+            return await self._drain()
+
+    async def _drain(self) -> int:
         moved = 0
+        dead_run = 0
         try:
-            await self._connect()
+            try:
+                await self._connect()
+            except Exception as exc:
+                raise _Pause(exc) from exc
             while True:
                 rows = self.localdb.fetch_sync(
                     "SELECT id, collection, op, doc, created FROM outbox ORDER BY id LIMIT ?",
@@ -357,22 +426,29 @@ class DurableStore:
                 for row in rows:
                     try:
                         await self._call(self._apply(self.remote, row[2], json.loads(row[3])))
-                    except OUTAGE_ERRORS:
-                        raise
                     except Exception as exc:
+                        if is_systemic(exc) or dead_run + 1 >= DEAD_RUN_PAUSE:
+                            raise _Pause(exc) from exc
                         self._dead_letter(row, exc)
+                        dead_run += 1
                         continue
+                    dead_run = 0
                     self.localdb.execute_sync("DELETE FROM outbox WHERE id = ?", (row[0],))
                     moved += 1
                     self.drained += 1
-        except OUTAGE_ERRORS as exc:
-            self._degrade(exc)
+        except _Pause as pause:
+            self._degrade(pause.cause)
             return moved
         if moved or self.mode is StoreMode.MONGO:
             self._recover()
         else:  # nothing was written: only a real answer from Mongo ends an outage
             await self._probe()
         return moved
+
+    async def flush(self) -> bool:
+        """Drain now; True only if every queued row (so far) is in Mongo."""
+        await self.drain()
+        return self.mode is StoreMode.MONGO and self.outbox_depth() == 0
 
     async def _probe(self) -> None:
         """Idle check so ``/health`` notices an outage even when nothing is queued."""
