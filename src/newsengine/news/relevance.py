@@ -5,10 +5,18 @@
 | primary source (EDGAR CIK match, own IR feed)                     | 100   |
 | provider tags the ticker (GOOG counts for GOOGL)                  | +40   |
 | headline names the ticker, company or an alias (word match)       | +50   |
-| snippet only                                                      | +20   |
+| snippet only                                                      | +15   |
 | roundup (>= 3 watched tickers, or a roundup phrase)               | -30   |
 
-Keep at ``>= relevance_min`` (60). Roundups are routed to the per-day roundup bucket: they
+Keep at ``>= relevance_min`` (60). Two tightenings over ARCH 9.2 [review #15]:
+
+- a snippet-only mention scores 15, not 20, so a provider tag plus a passing mention (55)
+  does not pass: the item must name the company in the headline, or be a primary source;
+- ambiguous names ("Apple", "Amazon") do not count when the text has a common-noun cue
+  (pie, orchard, rainforest, river ...) and no company cue (ticker, full company name,
+  another alias, or a market word such as shares, stock, earnings, CEO).
+
+Roundups never return primary tickers. Roundups are routed to the per-day roundup bucket: they
 never seed a story and never count as an outlet. Price triggers run on GOOGL only; news
 matching uses the full alias list (GOOG, Alphabet, Google, YouTube) [O-32].
 """
@@ -26,7 +34,7 @@ from newsengine.taxonomy import PRIMARY_SOURCE_KINDS, ROUNDUP_MIN_TICKERS, Sourc
 PRIMARY_SCORE = 100
 TAG_SCORE = 40
 HEADLINE_SCORE = 50
-SNIPPET_SCORE = 20
+SNIPPET_SCORE = 15
 ROUNDUP_PENALTY = 30
 DEFAULT_RELEVANCE_MIN = 60
 
@@ -48,6 +56,25 @@ ROUNDUP_PATTERNS: tuple[str, ...] = (
     r"\bdow,? s&p",
 )
 _ROUNDUP = re.compile("|".join(ROUNDUP_PATTERNS), re.IGNORECASE)
+
+# Watched names that are also common nouns, with the words that give the noun away.
+AMBIGUOUS_NAMES: dict[str, tuple[str, ...]] = {
+    "apple": (
+        "pie", "pies", "fruit", "fruits", "orchard", "orchards", "harvest", "cider",
+        "recipe", "recipes", "juice", "growers", "farm", "farms", "tree", "trees", "crop",
+        "crops", "apples", "caramel", "baking",
+    ),
+    "amazon": (
+        "rainforest", "rainforests", "river", "basin", "jungle", "deforestation", "forest",
+        "forests", "tribe", "tribes", "indigenous", "wildfire", "wildfires", "drought",
+        "biodiversity", "species",
+    ),
+}  # fmt: skip
+MARKET_CUES = re.compile(
+    r"\b(?:shares?|stocks?|earnings|revenue|profit|ceo|investors?|nasdaq|analysts?|"
+    r"market cap|valuation|quarter|guidance|antitrust|lawsuit|iphone|prime|aws)\b",
+    re.IGNORECASE,
+)
 _TICKER_LIKE = re.compile(r"^[A-Z][A-Z.]{0,5}$")
 
 
@@ -60,7 +87,8 @@ def _word(term: str) -> re.Pattern[str]:
 class _TickerRule:
     symbol: str
     tags: frozenset[str]  # provider tags that mean this ticker (symbol + ticker-like aliases)
-    patterns: tuple[re.Pattern[str], ...]
+    patterns: tuple[re.Pattern[str], ...]  # unambiguous names
+    ambiguous: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = ()  # (name, noun cues)
 
 
 class RelevanceGate:
@@ -80,8 +108,16 @@ class RelevanceGate:
                 r",?\s+(Inc\.?|Corporation|Corp\.?|Co\.?|Ltd\.?|plc)$", "", t.company
             ).strip()
             terms = {t.symbol, t.company, company, *t.aliases}
-            patterns = tuple(_word(term) for term in sorted(terms, key=len, reverse=True) if term)
-            rules.append(_TickerRule(t.symbol, frozenset(tags), patterns))
+            plain = [x for x in terms if x and x.lower() not in AMBIGUOUS_NAMES]
+            patterns = tuple(_word(term) for term in sorted(plain, key=len, reverse=True))
+            ambiguous = tuple(
+                (
+                    _word(x),
+                    re.compile(r"\b(?:" + "|".join(AMBIGUOUS_NAMES[x.lower()]) + r")\b", re.I),
+                )
+                for x in sorted(terms - set(plain))
+            )
+            rules.append(_TickerRule(t.symbol, frozenset(tags), patterns, ambiguous))
         self._rules = tuple(rules)
         self._tag_map = {tag: r.symbol for r in self._rules for tag in r.tags}
 
@@ -93,10 +129,25 @@ class RelevanceGate:
         """Watched symbols the provider tagged (aliases resolved: GOOG -> GOOGL)."""
         return {self._tag_map[t.upper()] for t in item.tickers if t.upper() in self._tag_map}
 
-    def _mentions(self, text: str | None) -> set[str]:
+    def _mentions(self, text: str | None, context: str = "") -> set[str]:
+        """Watched tickers named in ``text``; ``context`` (headline + snippet) decides
+        whether an ambiguous name means the company or the noun."""
         if not text:
             return set()
-        return {r.symbol for r in self._rules if any(p.search(text) for p in r.patterns)}
+        ctx = f"{text} {context}"
+        out = set()
+        for r in self._rules:
+            if any(p.search(text) for p in r.patterns):
+                out.add(r.symbol)
+                continue
+            for name, nouns in r.ambiguous:
+                if not name.search(text):
+                    continue
+                company_cue = any(p.search(ctx) for p in r.patterns) or MARKET_CUES.search(ctx)
+                if company_cue or not nouns.search(ctx):
+                    out.add(r.symbol)
+                    break
+        return out
 
     def is_roundup(self, item: NewsItem) -> bool:
         """Tags or names >= 3 watched tickers, or matches a roundup phrase [O-23]."""
@@ -104,15 +155,16 @@ class RelevanceGate:
             return False
         if len(self.watched_tags(item)) >= self.roundup_min_tickers:
             return True
-        if len(self._mentions(item.headline)) >= self.roundup_min_tickers:
+        if len(self._mentions(item.headline, item.snippet or "")) >= self.roundup_min_tickers:
             return True
         return bool(_ROUNDUP.search(item.headline))
 
     def score(self, item: NewsItem) -> dict[str, int]:
         """Relevance per watched ticker (only tickers with a non-zero signal are listed)."""
         tagged = self.watched_tags(item)
-        in_headline = self._mentions(item.headline)
-        in_snippet = self._mentions(item.snippet)
+        context = f"{item.headline} {item.snippet or ''}"
+        in_headline = self._mentions(item.headline, context)
+        in_snippet = self._mentions(item.snippet, context)
         primary = item.source_kind in (SourceKind.FILING, SourceKind.COMPANY)
         roundup = self.is_roundup(item)
         out: dict[str, int] = {}
@@ -135,7 +187,10 @@ class RelevanceGate:
         return out
 
     def primary_tickers(self, item: NewsItem) -> list[str]:
-        """Tickers at or above ``relevance_min``, best first (ties by symbol)."""
+        """Tickers at or above ``relevance_min``, best first (ties by symbol); none for a
+        roundup (it is routed to the roundup bucket instead)."""
+        if self.is_roundup(item):
+            return []
         scores = self.score(item)
         keep = [(s, sym) for sym, s in scores.items() if s >= self.relevance_min]
         return [sym for _, sym in sorted(keep, key=lambda x: (-x[0], x[1]))]
