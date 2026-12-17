@@ -100,10 +100,69 @@ def test_recall_precision_lead_time() -> None:
         "false_positive",
     ]
     assert [o.id for o in m.false_positives] == ["al4", "al5"]
-    assert m.false_positives[0].label is not None and m.false_positives[1].label is None
+    assert m.false_positives[0].labels and m.false_positives[1].labels == []
     assert len(m.missed) == 1 and m.missed[0].startswith("MSFT@")
     md = render_markdown(m)
     assert "must-alert recall | 0.67 (2/3)" in md and "Missed must-alert labels" in md
+
+
+def _market_wide(n: int, minutes: float, members: list[str]) -> Alert:
+    return alert(
+        n,
+        members[0],
+        minutes,
+        kind=AlertKind.MARKET_WIDE,
+        tickers=members,
+        members=members,
+        direction=Direction.DOWN,
+        window_start=T0,
+        story_id=None,
+        ladder_level=4,
+    )
+
+
+def test_one_alert_credits_every_label_it_matches() -> None:
+    """A market-wide alert naming AAPL and MSFT satisfies both per-symbol labels."""
+    labels = [label("AAPL", 0, 10), label("MSFT", 0, 10)]
+    m = compute([_market_wide(1, 3, ["AAPL", "MSFT"])], labels)
+    assert m.recall == 1.0 and m.must_hit == 2 and m.missed == []
+    assert m.precision == 1.0 and m.duplicates == 0
+    assert m.outcomes[0].labels == [lb.key for lb in labels]
+
+
+def test_credit_is_order_independent_and_precision_never_above_one() -> None:
+    """At 3% an AAPL price-only alert lands first; the market-wide alert in the same poll
+    must still credit MSFT (it is a hit, not a duplicate)."""
+    labels = [label("AAPL", 0, 10), label("MSFT", 0, 10)]
+    alerts = [alert(1, "AAPL", 3), _market_wide(2, 3, ["AAPL", "MSFT"])]
+    for order in (alerts, alerts[::-1]):
+        m = compute(order, labels)
+        assert m.recall == 1.0 and m.must_hit == 2
+        assert m.precision is not None and m.precision <= 1.0
+    # both alerts were first to a label (sorted by time, then id): two hits, no duplicate
+    assert m.precision == 1.0 and m.duplicates == 0
+    # a third alert on AAPL only is a duplicate, excluded from precision
+    m = compute([*alerts, alert(3, "AAPL", 8)], labels)
+    assert m.duplicates == 1 and m.precision == 1.0
+
+
+def test_no_labels_gives_na_not_zero() -> None:
+    m = compute([alert(1, "NVDA", 3)], None)
+    assert m.labelled is False
+    assert m.recall is None and m.precision is None and m.duplicate_rate is None
+    assert m.alerts == 1 and [o.outcome for o in m.outcomes] == ["unlabelled"]
+    md = render_markdown(m)
+    assert "| precision | n/a |" in md and "n/a (no labels)" in md
+
+
+def test_label_before_first_recording_is_reported_not_dropped() -> None:
+    window = (T0, T0 + timedelta(hours=8))
+    early = label("NVDA", -10, 5)  # starts 10 min before the first recording
+    m = compute([alert(1, "NVDA", 2)], [early], windows=[window])
+    assert m.must_labels == 0 and m.recall is None  # not scored ...
+    assert len(m.outside_window) == 1 and m.outside_window[0].startswith("NVDA@")  # ... listed
+    assert m.false_positives == []  # and its alert is not counted as noise
+    assert "outside the replay window" in render_markdown(m)
 
 
 def test_labels_outside_the_replayed_window_are_ignored() -> None:
