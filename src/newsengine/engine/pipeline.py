@@ -414,6 +414,7 @@ class Engine:
         self.running = False
         await self.summary_service.aclose()
         await self.providers.aclose()
+        self.localdb.close()
         log.info("engine.stopped")
 
     # ================================================================ snapshot [O-25]

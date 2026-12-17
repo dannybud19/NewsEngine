@@ -1,0 +1,300 @@
+"""REST API (P8a, ARCH 13) [D-02, D-04, O-32, O-38, O-39]."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import respx
+from asgi_lifespan import LifespanManager
+
+from newsengine.api.app import create_app
+from newsengine.clock import FakeClock
+from newsengine.cluster.embedder import HashingEmbedder
+from newsengine.config import Settings
+from newsengine.engine.pipeline import Engine
+from newsengine.models import (
+    Alert,
+    AlertKind,
+    Direction,
+    ReferenceType,
+    Session,
+    Tier,
+)
+from newsengine.store.memory import InMemoryStore
+from newsengine.summarise import FakeSummariser
+from tests.fakes.market import FakeMarket, FakeNews, engine_settings, et, make_engine
+
+D1 = (2026, 12, 16)
+START = et(*D1, 9, 40)
+
+
+def _client(eng: Engine) -> httpx.AsyncClient:
+    app = create_app(eng.settings, engine=eng)
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ne")
+
+
+async def _running(
+    *, down: bool = False, minutes: int = 10, news: bool = False
+) -> tuple[FakeClock, FakeMarket, Engine]:
+    clock = FakeClock(START)
+    market = FakeMarket(clock)
+    market.down = down
+    market.set_move("NVDA", et(*D1, 9, 0), 0.3)
+    if news:
+        market.set_move("NVDA", et(*D1, 9, 46), -2.5)
+        for src, host, title in (
+            ("Reuters", "reuters.com", "Nvidia preliminary quarterly revenue misses estimates"),
+            ("Bloomberg", "bloomberg.com", "Nvidia says quarterly revenue came in below estimates"),
+            ("CNBC", "cnbc.com", "Nvidia preliminary earnings miss analyst estimates"),
+        ):
+            market.add_news(FakeNews("NVDA", et(*D1, 9, 44), title, f"https://{host}/nv", src))
+        market.add_news(
+            FakeNews(
+                "AAPL",
+                et(*D1, 9, 43),
+                "Apple unveils new iPad lineup",
+                "https://www.theverge.com/apple-ipad",
+                "The Verge",
+            )
+        )
+    eng = make_engine(clock, market)
+    await eng.start()
+    await clock.run_until(START + timedelta(minutes=minutes))
+    return clock, market, eng
+
+
+@pytest.fixture
+async def news_engine() -> AsyncIterator[Engine]:
+    _, _, eng = await _running(news=True, minutes=15)
+    yield eng
+    await eng.stop()
+
+
+def _alert(i: int, tier: Tier, seq: int | None) -> Alert:
+    t = START + timedelta(minutes=i)
+    return Alert(
+        id=f"al_{i}",
+        seq=seq,
+        tier=tier,
+        kind=AlertKind.PRICE_ONLY,
+        tickers=["AMZN"],
+        session_day=t.date(),
+        move_pct=4.1,
+        ref_price=230.0,
+        reference_type=ReferenceType.PREV_REGULAR_CLOSE,
+        session=Session.REGULAR,
+        direction=Direction.DOWN,
+        ladder_level=4,
+        arm=i,
+        reason="No clear news yet.",
+        created_at=t,
+        updated_at=t,
+    )
+
+
+# ---------------------------------------------------------------- health
+async def test_healthz_ok_when_providers_down() -> None:
+    _, market, eng = await _running(down=True)
+    async with _client(eng) as c:
+        r = await c.get("/healthz")
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    assert market.calls  # the providers really were tried, and failed
+    await eng.stop()
+    async with _client(eng) as c:  # a stopped engine is not alive
+        assert (await c.get("/healthz")).status_code == 503
+
+
+async def test_health_reports_degraded_and_quota() -> None:
+    _, _, eng = await _running(minutes=5)
+    async with _client(eng) as c:
+        ok = (await c.get("/health")).json()
+    assert ok["degraded"] is False and ok["network"]["offline"] is False
+    by_name = {p["name"]: p for p in ok["providers"]}
+    assert by_name["finnhub"]["kind"] == "price" and by_name["finnhub"]["active"] is True
+    assert by_name["finnhub"]["quota_used"] > 0 and "quota_left" in by_name["finnhub"]
+    assert by_name["finnhub_news"]["kind"] == "news"
+    assert {t["symbol"] for t in ok["tickers"]} == set(eng.symbols)
+    assert ok["store"]["mode"] == "memory" and ok["summariser"]["calls_today"] == 0
+    assert ok["supervisor"]["alive"] is True and ok["version"]
+    await eng.stop()
+
+    _, _, eng = await _running(down=True, minutes=5)
+    async with _client(eng) as c:
+        bad = (await c.get("/health")).json()
+    assert bad["degraded"] is True
+    assert bad["network"]["offline"] is True and bad["network"]["offline_since"]
+    assert all(t["stale"] for t in bad["tickers"])
+    await eng.stop()
+
+
+# ---------------------------------------------------------------- state
+async def test_state_has_staleness_and_reference_fields() -> None:
+    _, _, eng = await _running(minutes=5)
+    async with _client(eng) as c:
+        rows = (await c.get("/state")).json()
+        same = (await c.get("/tickers")).json()
+    assert rows == same
+    assert [r["symbol"] for r in rows] == ["NVDA", "AAPL", "MSFT", "GOOGL", "AMZN"]
+    for r in rows:
+        for field in ("as_of", "stale", "age_s", "provider", "session", "ref_price", "ref_time"):
+            assert r[field] is not None, (r["symbol"], field)
+        assert r["stale"] is False and r["session"] == "regular"
+        assert r["ref_source"] == "alpaca" and r["ref_provisional"] is False
+    nvda = rows[0]
+    assert nvda["move_day_pct"] == pytest.approx(0.3)
+    await eng.stop()
+
+
+async def test_ticker_detail_404_unknown_symbol(news_engine: Engine) -> None:
+    async with _client(news_engine) as c:
+        missing = await c.get("/tickers/TSLA")
+        detail = await c.get("/tickers/nvda")
+    assert missing.status_code == 404
+    assert detail.status_code == 200
+    d = detail.json()
+    assert d["symbol"] == "NVDA" and d["price"] and d["session_label"] == "regular"
+    assert d["stale"] is False and d["as_of"]
+    assert d["last_alert"]["kind"] == "early_move"
+    assert d["why"] == d["last_alert"]["reason"] and d["why_source"] == "alert"
+    assert len(d["top_stories"]) == 1 and d["top_stories"][0]["heavy"] is True
+
+
+# ---------------------------------------------------------------- alerts
+async def test_alerts_pagination_by_after_seq() -> None:
+    _, _, eng = await _running(minutes=1)
+    for i in range(5):
+        await eng.store.add_alert(_alert(i, Tier.INTERRUPT, seq=10 + i))
+    seen: list[int] = []
+    after: int | None = None
+    async with _client(eng) as c:
+        for _ in range(5):
+            params: dict[str, Any] = {"limit": 2}
+            if after is not None:
+                params["after_seq"] = after
+            page = (await c.get("/alerts", params=params)).json()
+            seen += [a["seq"] for a in page["items"]]
+            after = page["next_after_seq"]
+            if after is None:
+                break
+    assert seen == [10, 11, 12, 13, 14]
+    await eng.stop()
+
+
+async def test_alerts_tier_filter() -> None:
+    _, _, eng = await _running(minutes=1)
+    tiers = [Tier.INTERRUPT, Tier.DIGEST, Tier.DIGEST_PRIORITY, Tier.DIGEST, Tier.INTERRUPT]
+    for i, t in enumerate(tiers):
+        await eng.store.add_alert(_alert(i, t, seq=None if t is not Tier.INTERRUPT else i))
+    async with _client(eng) as c:
+        upper = (await c.get("/alerts?tier=DIGEST&tier=DIGEST_PRIORITY")).json()
+        lower = (await c.get("/alerts", params={"tier": ["digest_priority"]})).json()
+        bad = await c.get("/alerts?tier=LOUD")
+        by_symbol = (await c.get("/alerts", params={"symbol": "amzn"})).json()
+    assert {a["tier"] for a in upper["items"]} == {"digest", "digest_priority"}
+    assert upper["count"] == 3
+    assert [a["tier"] for a in lower["items"]] == ["digest_priority"]
+    assert bad.status_code == 422
+    assert by_symbol["count"] == 5
+    await eng.stop()
+
+
+# ---------------------------------------------------------------- stories and digest
+async def test_stories_endpoint_uses_store_stories(news_engine: Engine) -> None:
+    async with _client(news_engine) as c:
+        page = (await c.get("/stories")).json()
+        aapl = (await c.get("/stories", params={"ticker": "aapl"})).json()
+    by_ticker = {s["ticker"]: s for s in page["items"]}
+    assert set(by_ticker) == {"NVDA", "AAPL"}
+    # the AAPL product story never alerted, but it is listed with its score [O-38]
+    ipad = by_ticker["AAPL"]
+    assert ipad["alerted_tier"] is None and ipad["heavy"] is False and ipad["score"] < 30
+    assert aapl["count"] == 1 and aapl["items"][0]["event_type"] == "product"
+    assert not [a for a in await news_engine.store.alerts(limit=100) if "AAPL" in a.tickers]
+    nvda = by_ticker["NVDA"]
+    assert nvda["heavy"] is True and nvda["article_count"] == 3
+    assert nvda["corroboration"] == "confirmed" and nvda["first_seen_price"]
+
+
+async def test_digest_since_never_calls_summariser(news_engine: Engine) -> None:
+    store = news_engine.store
+    rows_before = {a.id: a.delivered for a in await store.alerts(limit=100)}
+    assert any(a.tier is Tier.DIGEST for a in await store.alerts(limit=100))
+    summariser = news_engine.summary_service.primary
+    assert isinstance(summariser, FakeSummariser)
+    calls = summariser.calls
+    async with _client(news_engine) as c:
+        r = await c.get("/digest", params={"since": (START - timedelta(hours=1)).isoformat()})
+        latest = await c.get("/digests/latest")
+    assert r.status_code == 200
+    d = r.json()
+    assert d["reason"] == "on_demand"
+    assert summariser.calls == calls  # no Claude call to answer a read [D-04, O-28]
+    assert {a.id: a.delivered for a in await store.alerts(limit=100)} == rows_before
+    assert await store.latest_digest() is None and latest.status_code == 404
+
+
+async def test_reads_never_call_providers(clean_env: Path) -> None:
+    """Every GET answered with no provider call: respx has no routes, so any HTTP request
+    would fail the test [D-04]."""
+    clock = FakeClock(START)
+    cfg = engine_settings()
+    with respx.mock(assert_all_called=False) as router:
+        eng = Engine.build(
+            cfg,
+            clock,
+            InMemoryStore(),
+            summariser=FakeSummariser(clock=clock),
+            embedder=HashingEmbedder(),
+        )
+        assert eng.providers.price and eng.providers.media  # real adapters, real transports
+        await eng.start(run_children=False)
+        await eng.store.add_alert(_alert(1, Tier.INTERRUPT, seq=1))
+        async with _client(eng) as c:
+            for path in (
+                "/healthz",
+                "/health",
+                "/state",
+                "/tickers",
+                "/tickers/NVDA",
+                "/stories",
+                "/alerts",
+                "/alerts?tier=digest",
+                "/digest",
+                "/digests/latest",
+                "/events",
+            ):
+                r = await c.get(path)
+                assert r.status_code in (200, 404, 503), path
+        assert router.calls.call_count == 0
+        await eng.stop()
+
+
+async def test_events_endpoint_lists_bus_events(news_engine: Engine) -> None:
+    async with _client(news_engine) as c:
+        all_ = (await c.get("/events")).json()
+        tail = (await c.get("/events", params={"after_seq": all_[-1]["seq"] - 1})).json()
+        gap = await c.get("/events", params={"after_seq": 10_000})
+    assert [e["seq"] for e in all_] == list(range(1, len(all_) + 1))
+    assert "alert" in {e["type"] for e in all_}
+    assert len(tail) == 1
+    assert gap.status_code == 410
+
+
+async def test_lifespan_builds_and_stops_engine(clean_env: Path) -> None:
+    cfg = Settings(_env_file=None, app={"state_dir": str(clean_env / "state")})  # type: ignore[call-arg]
+    app = create_app(cfg, clock=FakeClock(START), store=InMemoryStore())
+    async with LifespanManager(app):
+        eng = app.state.engine
+        assert isinstance(eng, Engine) and eng.running
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://ne"
+        ) as c:
+            rows = (await c.get("/state")).json()
+        assert len(rows) == 5 and all(r["price"] is None and r["stale"] for r in rows)
+    assert not eng.running
+    assert (clean_env / "state" / "last_known.json").exists()  # saved on shutdown

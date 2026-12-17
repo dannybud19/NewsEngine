@@ -94,17 +94,21 @@ async def alerts(
     request: Request,
     since: datetime | None = None,
     symbol: str | None = None,
-    tier: Annotated[list[Tier] | None, Query()] = None,
+    tier: Annotated[list[str] | None, Query()] = None,
     after_seq: int | None = None,
     limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = 100,
 ) -> AlertPage:
     store = _views(request).store
+    try:  # ``?tier=digest`` or ``?tier=DIGEST``, may repeat [O-38]
+        tiers = [Tier(t.strip().lower()) for t in tier] if tier else None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"unknown tier: {exc}") from exc
     rows = await store.alerts(
         since=since,
         symbol=symbol,
         after_seq=after_seq,
         limit=limit,
-        tiers=tier or None,
+        tiers=tiers,
     )
     seqs = [a.seq for a in rows if a.seq is not None]
     nxt = max(seqs) if seqs and len(rows) >= limit else None
