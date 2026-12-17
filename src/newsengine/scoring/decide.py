@@ -1,4 +1,4 @@
-"""Decider: the decision table, price rows only in P6a (ARCH 10.2, research 03 section 5.3).
+"""Decider: the decision table, price rows (P6a) and news rows (P6b) (ARCH 10.2, research 03 s5.3).
 
 ``evaluate(ticker, now, price_state, stories)`` runs on every price poll (and, from P6b, on
 every story update) and returns the candidates for that ticker:
