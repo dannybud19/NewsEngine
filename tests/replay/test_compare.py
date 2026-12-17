@@ -35,6 +35,8 @@ async def test_trigger_4_vs_3(tmp_path: Path) -> None:
     b, t = table.rows[0].metrics, table.rows[1].metrics
     assert t.interrupts >= b.interrupts
     assert b.recall == 1.0 and b.precision == 1.0 and b.duplicate_rate == 0.0
+    # O-71(f): at 3% AAPL no longer pushes its own alert next to the market-wide one
+    assert t.duplicate_rate == 0.0 and t.interrupts == b.interrupts
     assert table.changed == {"price.trigger_pct": (4.0, 3.0)}
     text = table.render()
     for col in ("recall", "precision", "alerts/day", "dup rate", "Claude calls", "replay misses"):

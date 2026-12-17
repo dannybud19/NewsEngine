@@ -176,3 +176,46 @@ def test_market_wide_not_exempt_when_members_small() -> None:
     res = push(g, "NVDA", T, move=-4.2)
     assert res.alert is not None and res.alert.kind is AlertKind.MARKET_WIDE
     assert res.alert.tier is Tier.DIGEST_PRIORITY
+
+
+def test_three_percent_trigger_member_gets_no_own_same_step_alert() -> None:
+    """O-71(f): at a 3% trigger AAPL (-4.3%, the 4% rung) and MSFT/GOOGL (-3.3%) sell off in
+    the same poll. Before the fix AAPL pushed its own 4% price-only alert AND was listed in the
+    market-wide alert. Every rung below the 7% escalation step is covered by the group."""
+    from tests.fakes.scenarios import settings
+
+    cfg = settings()
+    cfg.price.trigger_pct = 3.0
+    rig = run_scenario(
+        {"AAPL": [-4.3] * 6, "MSFT": [-3.3] * 6, "GOOGL": [-3.3] * 6, "NVDA": [0.1] * 6},
+        T,
+        cfg=cfg,
+    )
+    pushes = [p.alert for p in rig.pushes() if p.alert]
+    assert [a.kind for a in pushes] == [AlertKind.MARKET_WIDE]
+    assert set(pushes[0].members) == {"AAPL", "MSFT", "GOOGL"}
+    assert len(rig.gates.interrupts) == 1
+
+
+def test_three_percent_trigger_member_climbing_to_four_stays_grouped() -> None:
+    """O-71(f): a member that joined at 3% and climbs to the 4% rung inside the group is still
+    covered by the group (no own sub-7% alert); its 7% step still pushes [O-40, O-49]."""
+    from tests.fakes.scenarios import settings
+
+    cfg = settings()
+    cfg.price.trigger_pct = 3.0
+    rig = run_scenario(
+        {
+            "AAPL": [-3.3] * 4 + [-4.4] * 4 + [-7.4] * 4,
+            "MSFT": [-3.3] * 12,
+            "GOOGL": [-3.3] * 12,
+        },
+        T,
+        cfg=cfg,
+    )
+    pushes = [p.alert for p in rig.pushes() if p.alert]
+    assert [(a.kind, a.ladder_level) for a in pushes] == [
+        (AlertKind.MARKET_WIDE, None),
+        (AlertKind.PRICE_ONLY, 7),
+    ]
+    assert pushes[1].tickers == ["AAPL"]

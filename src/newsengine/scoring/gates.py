@@ -12,7 +12,9 @@ Order (each gate can stop the candidate or lower its tier)::
     price hold     a confirmed price_only candidate waits ``price_only_hold_polls`` more poll
                    [O-40]; then the peer check: 2+ other watched tickers past 0.75 x trigger,
                    same direction, crossed within 10 min -> one market_wide alert (later
-                   members update it) [O-24, O-50]
+                   members update it) [O-24, O-50]. The group covers every rung below the
+                   7% escalation step, so a member never gets its own same-step alert;
+                   7% and 10% still push per ticker [O-40, O-49, O-71(f)]
     one per story  a story alerts once per tier; one DIGEST -> INTERRUPT upgrade; a ladder
                    step above the story's last pushed step may push again; a digested story
                    needs one more ladder step [O-41]
@@ -178,6 +180,13 @@ class AlertGates:
         self.max_hour = a.max_interrupts_per_hour
         self.max_day = a.max_interrupts_per_day
         self.exempt_pct = a.hourly_cap_exempt_ladder_pct
+        # rungs a market-wide group covers: every rung below the escalation step (7%), and at
+        # least the first. At the default 4% trigger that is only 4%; at a 3% trigger it is 3%
+        # and 4%, so a member never gets its own sub-7% alert next to the group [O-71(f)]
+        self.group_rungs: tuple[int, ...] = tuple(
+            r for r in self.rungs if r == self.first_rung or r < self.exempt_pct
+        )
+        self.group_top = max(self.group_rungs)
         self.breakthrough = {x.strip().lower() for x in a.quiet_hours_breakthrough}
         self.breakthrough_pct = a.quiet_breakthrough_pct
         self._reset_day(None)
@@ -398,10 +407,11 @@ class AlertGates:
                 if res is not None:
                     return res
                 trace.append("hold:released")
-            # only the first step can be grouped: 7% and 10% steps always push on their own
-            # (O-24 escalation, O-49 never silenced) [review #18 item 1]
-            if c.ladder_level is not None and c.ladder_level > self.first_rung:
-                trace.append("peers:skipped, step above the first")
+            # only steps below the escalation step can be grouped: 7% and 10% steps always
+            # push on their own (O-24 escalation, O-49 never silenced) [review #18 item 1,
+            # O-71(f)]
+            if c.ladder_level is not None and c.ladder_level not in self.group_rungs:
+                trace.append("peers:skipped, escalation step")
             else:
                 group = self.groups.get(direction.value)
                 if group is not None and now - group.window_start <= self.mw_window:
@@ -640,8 +650,9 @@ class AlertGates:
         if ticker not in group.members:
             group.members.append(ticker)
         lad = self._lad(ticker)
-        # joining suppresses only the first step [review #18 item 1]
-        self._fire_ladder(lad, self.first_rung, direction.value, group.alert_id)
+        # joining covers the grouped rungs only (4% by default; 3% and 4% at a 3% trigger),
+        # never the escalation steps [review #18 item 1, O-71(f)]
+        self._fire_ladder(lad, self.group_top, direction.value, group.alert_id)
         if alert is not None:
             alert.members = list(group.members)
             alert.tickers = list(group.members)
@@ -729,10 +740,10 @@ class AlertGates:
             members = list(alert.members or alert.tickers)
             self.groups[d] = _Group(d, alert.window_start, alert.id, members)
             if c is not None:
-                self._fire_ladder(self._lad(c.ticker), self.first_rung, d, alert.id)
-            else:  # rebuild: the leader (listed first) at its move, the others at step one
-                for tk in members:  # a group only ever holds first steps
-                    self._fire_ladder(self._lad(tk), self.first_rung, d, alert.id)
+                self._fire_ladder(self._lad(c.ticker), self.group_top, d, alert.id)
+            else:  # rebuild: every member, at the grouped rungs only
+                for tk in members:  # a group only ever holds sub-escalation steps
+                    self._fire_ladder(self._lad(tk), self.group_top, d, alert.id)
         elif alert.ladder_level is not None and d is not None:
             lad = self._lad(alert.tickers[0])
             if c is None:  # rebuild from stored rows: the arm comes from the row [O-51]
