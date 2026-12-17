@@ -4,12 +4,13 @@ O-32, O-45].
 One file per provider per UTC day: ``<dir>/YYYY-MM-DD/<provider>.jsonl``. One line per
 exchange::
 
-    {"ts", "provider", "kind", "req": {"method", "url", "params", "headers"},
+    {"ts", "provider", "kind", "req": {"method", "url", "params": [[k, v], ...], "headers"},
      "status", "latency_ms", "resp_headers", "body", "error"}
 
 Scrubbing happens before anything touches disk:
 
-- query params named like a key (``token``, ``apikey``, ``api_key``, ``key`` ...) are dropped;
+- query params named like a key (``token``, ``apikey``, ``api_key``, ``x-api-key``,
+  ``api_token``, ``key`` ..., any case, ``-`` or ``_``) are dropped; repeated params are kept;
 - request headers are not kept, except ``User-Agent``, which is written as
   ``"NewsEngine <redacted>"`` because the SEC one carries Danny's name and email [O-45];
 - as a last line of defence every configured secret value (API keys, ``SEC_USER_AGENT``) is
@@ -33,19 +34,23 @@ from newsengine.config import SECRET_FIELDS, Settings
 
 REDACTED = "<redacted>"
 REDACTED_UA = "NewsEngine <redacted>"
+# Compared after lower-casing and removing "-" and "_", so api_key, API-KEY, apiKey, x-api-key,
+# X_API_KEY, api_token, apiToken ... all match.
 SECRET_PARAM_NAMES = frozenset(
     {
         "token",
-        "apikey",
-        "api_key",
         "key",
-        "access_token",
-        "access_key",
+        "apikey",
+        "xapikey",
+        "apitoken",
+        "authtoken",
+        "accesstoken",
+        "accesskey",
         "secret",
-        "client_secret",
+        "clientsecret",
         "password",
-        "apca-api-key-id",
-        "apca-api-secret-key",
+        "apcaapikeyid",
+        "apcaapisecretkey",
     }
 )
 KEPT_RESPONSE_HEADERS = frozenset(
@@ -66,12 +71,16 @@ def secret_values(settings: Settings) -> list[str]:
 
 
 def is_secret_param(name: str) -> bool:
-    return name.lower() in SECRET_PARAM_NAMES
+    return name.lower().replace("-", "").replace("_", "") in SECRET_PARAM_NAMES
 
 
-def scrub_params(params: Iterable[tuple[str, str]]) -> dict[str, str]:
-    """Drop key-like params; sorted so the same request always scrubs to the same dict."""
-    return {k: v for k, v in sorted(params) if not is_secret_param(k)}
+def scrub_params(params: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Drop key-like params. Returns (name, value) pairs sorted by name only (a stable sort),
+    so repeated params like ``a=1&a=2`` are all kept, in their original order."""
+    return sorted(
+        ((str(k), str(v)) for k, v in params if not is_secret_param(str(k))),
+        key=lambda kv: kv[0],
+    )
 
 
 def split_url(url: str | httpx.URL) -> tuple[str, list[tuple[str, str]]]:
@@ -109,8 +118,8 @@ class Recorder:
         url: str | httpx.URL,
         params: Mapping[str, Any] | Iterable[tuple[str, Any]] | None = None,
         headers: Mapping[str, str] | None = None,
-    ) -> tuple[str, dict[str, str], dict[str, str]]:
-        """Return (url without query, safe params, safe headers)."""
+    ) -> tuple[str, list[tuple[str, str]], dict[str, str]]:
+        """Return (url without query, safe params as pairs, safe headers)."""
         base, query = split_url(url)
         items = list(query)
         if params is not None:
@@ -157,7 +166,7 @@ class Recorder:
             "req": {
                 "method": method.upper(),
                 "url": base,
-                "params": safe_params,
+                "params": [list(kv) for kv in safe_params],
                 "headers": safe_headers,
             },
             "status": status,

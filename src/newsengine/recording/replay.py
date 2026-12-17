@@ -53,7 +53,7 @@ def load_lines(source: Path | Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _key(method: str, url: str, params: Iterable[tuple[str, str]]) -> Key:
-    return method.upper(), url, tuple(scrub_params(params).items())
+    return method.upper(), url, tuple(scrub_params(params))
 
 
 class ReplayTransport(httpx.AsyncBaseTransport):
@@ -74,7 +74,9 @@ class ReplayTransport(httpx.AsyncBaseTransport):
         for ln in lines:
             req = ln["req"]
             base, query = split_url(req["url"])
-            params = list(query) + [(str(k), str(v)) for k, v in req.get("params", {}).items()]
+            recorded = req.get("params") or []
+            pairs = recorded.items() if isinstance(recorded, dict) else recorded
+            params = list(query) + [(str(k), str(v)) for k, v in pairs]
             times, rows = self._index.setdefault(_key(req["method"], base, params), ([], []))
             times.append(datetime.fromisoformat(ln["ts"]))
             rows.append(ln)

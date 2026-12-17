@@ -79,8 +79,8 @@ async def test_secrets_scrubbed(tmp_path: Path, fake_clock: FakeClock, settings:
     ):
         assert forbidden not in raw, forbidden
     first, second = _lines(path)
-    assert first["req"]["params"] == {"symbol": "NVDA"}
-    assert second["req"]["params"] == {"symbol": "AAPL"}
+    assert first["req"]["params"] == [["symbol", "NVDA"]]
+    assert second["req"]["params"] == [["symbol", "AAPL"]]
     assert first["req"]["url"] == "https://finnhub.io/api/v1/quote"
     assert first["req"]["headers"] == {"user-agent": REDACTED_UA}
     assert first["status"] == 200 and first["provider"] == "finnhub"
@@ -94,7 +94,7 @@ def test_scrub_direct(tmp_path: Path, fake_clock: FakeClock) -> None:
         {"User-Agent": "anything", "Accept": "application/json"},
     )
     assert url == "https://api.example.com/v2/reference/news"
-    assert params == {"limit": "10", "ticker": "NVDA"}
+    assert params == [("limit", "10"), ("ticker", "NVDA")]
     assert headers == {"user-agent": REDACTED_UA}
 
 
@@ -148,3 +148,36 @@ def test_one_file_per_provider_per_utc_day(tmp_path: Path) -> None:
         "2026-12-18/finnhub.jsonl",
     ]
     assert len(_lines(tmp_path / "2026-12-17" / "finnhub.jsonl")) == 2
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "api-key",
+        "API-KEY",
+        "x-api-key",
+        "X_API_KEY",
+        "api_token",
+        "apiToken",
+        "Api-Token",
+        "apikey",
+        "apiKey",
+        "TOKEN",
+        "access_token",
+        "auth-token",
+    ],
+)
+def test_key_like_param_variants_dropped(tmp_path: Path, fake_clock: FakeClock, name: str) -> None:
+    rec = Recorder(tmp_path, fake_clock, "p")
+    _, params, _ = rec.scrub(f"https://x.test/q?{name}=s3cr3tvalue&symbol=NVDA")
+    assert params == [("symbol", "NVDA")]
+    rec.record_exchange(
+        method="GET", url=f"https://x.test/q?{name}=s3cr3tvalue", status=200, latency_ms=1, body=""
+    )
+    assert "s3cr3tvalue" not in rec.path_for(fake_clock.now()).read_text()
+
+
+def test_repeated_params_kept_in_order(tmp_path: Path, fake_clock: FakeClock) -> None:
+    rec = Recorder(tmp_path, fake_clock, "alpaca")
+    _, params, _ = rec.scrub("https://x.test/bars?symbols=NVDA&symbols=AAPL&feed=iex&token=t1")
+    assert params == [("feed", "iex"), ("symbols", "NVDA"), ("symbols", "AAPL")]

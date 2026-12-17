@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -105,3 +105,20 @@ async def test_in_memory_lines_and_provider_filter(tmp_path: Path) -> None:
     async with _client(ReplayTransport(lines, clock, provider="alpaca")) as client:
         assert (await client.get(URL, params={"symbol": "NVDA"})).json() == {"from": "alpaca"}
     assert load_lines(lines) == lines
+
+
+async def test_repeated_params_distinguish_requests(tmp_path: Path) -> None:
+    at = datetime(2026, 12, 17, 14, 0, tzinfo=UTC)
+    rec = Recorder(tmp_path, FakeClock(at), "alpaca")
+    bars = "https://data.alpaca.test/v2/bars"
+    rec.record_exchange(
+        method="GET", url=bars + "?s=NVDA&s=AAPL", status=200, latency_ms=1, body='{"two": 1}'
+    )
+    rec.record_exchange(
+        method="GET", url=bars + "?s=NVDA", status=200, latency_ms=1, body='{"one": 1}'
+    )
+    clock = FakeClock(at + timedelta(minutes=1))
+    async with _client(ReplayTransport(tmp_path, clock)) as client:
+        assert (await client.get(bars + "?s=NVDA&s=AAPL")).json() == {"two": 1}
+        assert (await client.get(bars + "?s=NVDA")).json() == {"one": 1}
+        assert (await client.get(bars + "?s=AAPL&s=NVDA")).status_code == 503  # order matters
