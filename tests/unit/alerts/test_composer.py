@@ -250,3 +250,17 @@ def test_summary_articles_rank_originals_and_cap() -> None:
     assert len(picked) == 8
     assert picked[0].id == "art5" and picked[0].outlets == 2
     assert all(p.id != "art20" for p in picked[:5])
+
+
+async def test_pending_patch_entries_expire(fake_clock: FakeClock) -> None:
+    fake = FakeSummariser(delay_s=20, clock=fake_clock)
+    composer = build(fake_clock, fake)
+    composer.patch_window_s = 60
+    task = asyncio.ensure_future(composer.compose(Candidate(), story(ARTS), ARTS))
+    await fake_clock.run_until(T0 + timedelta(seconds=8))
+    alert = task.result()
+    assert composer.pending_patches == 1
+    # nobody calls late_patch: the entry is gone once the patch window has passed
+    await fake_clock.run_until(T0 + timedelta(seconds=69))
+    assert composer.pending_patches == 0
+    assert await composer.late_patch(alert) is None

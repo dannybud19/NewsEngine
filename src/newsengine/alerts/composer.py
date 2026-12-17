@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Protocol
 
 from newsengine.clock import Clock
@@ -162,6 +162,7 @@ class AlertComposer:
         *,
         companies: dict[str, str] | None = None,
         max_articles: int = MAX_ARTICLES,
+        patch_window_s: float = 120.0,
     ) -> None:
         self.summaries = summary_service
         self.book = book
@@ -170,7 +171,10 @@ class AlertComposer:
         self.companies = companies or {}
         self.max_articles = max_articles
         self.template = HeadlineFallbackSummariser(clock=clock)
-        self._requests: dict[str, SummaryRequest] = {}
+        # alert id -> (request, when the alert was composed); entries expire after
+        # ``patch_window_s`` (longer than the service's hard timeout), so nothing leaks
+        self.patch_window_s = patch_window_s
+        self._requests: dict[str, tuple[SummaryRequest, datetime]] = {}
 
     # ------------------------------------------------------------ compose
     def build_request(
@@ -201,6 +205,7 @@ class AlertComposer:
         self, candidate: CandidateLike, story: Story | None, articles: Sequence[Article]
     ) -> Alert:
         now = self.clock.now()
+        self._expire(now)
         state = self.book.state(candidate.ticker) if self.book is not None else None
         req = self.build_request(candidate, story, articles, state)
 
@@ -273,7 +278,7 @@ class AlertComposer:
         )
         alert.id = "al_" + sha1_hex(alert.dedupe_key)[:20]
         if req.articles and candidate.needs_summary and not result.is_model_output:
-            self._requests[alert.id] = req  # a late Claude result may still patch it
+            self._requests[alert.id] = (req, now)  # a late Claude result may still patch it
         return alert
 
     # ------------------------------------------------------------ patch
@@ -294,17 +299,25 @@ class AlertComposer:
     async def late_patch(self, alert: Alert) -> Alert | None:
         """Wait for the summary that missed the deadline and patch ``alert`` with it. ``None``
         when there is nothing to patch (no pending call, or it failed)."""
-        req = self._requests.get(alert.id)
-        if req is None:
+        self._expire(self.clock.now())
+        pending = self._requests.get(alert.id)
+        if pending is None:
             return None
+        req = pending[0]
         result = await self.summaries.late_result(req)
         if result is None:
             self._requests.pop(alert.id, None)
             return None
         return await self.patch(alert, result)
 
+    def _expire(self, now: datetime) -> None:
+        cutoff = now - timedelta(seconds=self.patch_window_s)
+        for alert_id in [k for k, (_, at) in self._requests.items() if at < cutoff]:
+            del self._requests[alert_id]
+
     @property
     def pending_patches(self) -> int:
+        self._expire(self.clock.now())
         return len(self._requests)
 
     # ------------------------------------------------------------ text
