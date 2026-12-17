@@ -277,6 +277,7 @@ class StorageSettings(_Section):
     snapshot_interval_s: int = 30
     hot_window_h: float = 72.0  # DurableStore keeps this much in memory [O-25]
     remote_timeout_s: float = 5.0  # one Mongo call, at most; the engine never waits on it
+    init_timeout_s: float = 60.0  # Mongo connect: index check + window warm-up
 
 
 class ApiSettings(_Section):

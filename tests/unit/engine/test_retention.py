@@ -258,3 +258,31 @@ async def test_d1_rollup_skips_non_trading_days() -> None:
     assert report.bars["1m"] == 5 and report.bars["1d"] == 0
     assert date(2026, 12, 19).weekday() == 5
     assert BarRes.D1.value == "1d"
+
+
+async def test_watermark_waits_for_mongo() -> None:
+    """Review 6: while Mongo is behind, no rollup is built from partial (hot-only) reads and
+    the watermark stays; it moves once the bars are in Mongo."""
+    fake = FakeMongo()
+    clock = FakeClock(T0)
+    db = LocalDB(":memory:")
+    store = DurableStore(
+        MongoStore("mongodb://fake", "newsengine", client_factory=fake), InMemoryStore(), db, clock
+    )
+    await store.init()
+    await store.add_ticks(ticks_for(T0, 10))
+    clock.advance(20 * 60)
+    fake.down = True
+    await store.drain()  # Mongo down: degraded
+    j = job(store, clock)
+    report = await j.run(clock.now())
+    assert report.bars == {"1m": 0, "5m": 0, "1h": 0, "1d": 0}
+    assert await store.hot.get_ingest_state("retention:rollup:1m") is None
+    fake.down = False
+    await store.drain()
+    report = await j.run(clock.now())
+    assert report.bars["1m"] == 10
+    st = await store.get_ingest_state("retention:rollup:1m")
+    assert st is not None and st.watermark == clock.now()
+    assert len([d for d in fake.db()["price_bars"].docs.values() if d["res"] == "1m"]) == 10
+    db.close()

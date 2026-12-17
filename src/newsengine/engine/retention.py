@@ -16,7 +16,9 @@ Runs once at start and every ``retention.interval_min`` (15) minutes with the in
 Steps:
 1. Rollups, each from the next finer resolution, from a stored watermark (``ingest_state``
    ``retention:rollup:<res>``) minus a small lookback, so a late tick or a half-built bucket
-   is recomputed: ticks -> 1m -> 5m -> 1h -> 1d. Each coarser bar is built long before the
+   is recomputed: ticks -> 1m -> 5m -> 1h -> 1d. Skipped while the store reports Mongo
+   behind (partial reads must not overwrite complete bars); the watermark moves only once
+   the bars are in Mongo (``DurableStore.flush``). Each coarser bar is built long before the
    finer one expires (1m 14 d, 5m 31 d, 1h 92 d; 1d forever), so no gap appears.
 2. ``Store.compact()`` per kind per tier boundary with the plain field lists of
    :data:`TIER_FIELDS`; the store refuses forever fields (and Mongo's validators back that up).
@@ -163,6 +165,8 @@ class RetentionJob:
         source_ttl: timedelta,
     ) -> int:
         key = f"{WATERMARK_PREFIX}{res.value}"
+        if not await self.store.ping():
+            return 0  # Mongo behind: reads could be partial, so build nothing, keep the mark
         st = await self.store.get_ingest_state(key)
         oldest = now - source_ttl
         since = oldest
@@ -179,7 +183,13 @@ class RetentionJob:
         if res is BarRes.D1 and self.calendar is not None:
             cal = self.calendar
             bars = [b for b in bars if cal.is_trading_day(ny_date(b.t))]
+        if not await self.store.ping():
+            return 0  # a read went degraded midway: these bars may be partial, write none
         if bars:
             await self.store.upsert_bars(bars)
+        flush = getattr(self.store, "flush", None)  # DurableStore: are the bars in Mongo?
+        if flush is not None and not await flush():
+            log.info("retention.watermark_held", res=res.value, reason="bars not in Mongo yet")
+            return len(bars)
         await self.store.set_ingest_state(IngestState(key=key, watermark=now, last_success=now))
         return len(bars)

@@ -25,6 +25,21 @@ retention tiers of D-12. This page is the how-to for Danny's laptop.
 `python -m newsengine check-config` prints `"store": "mongo"` or `"memory"` so you can see
 which one you will get. The URI itself is never printed or logged.
 
+## Users and roles
+
+Two jobs, two sets of rights. The engine never needs admin rights.
+
+| who | does what | Atlas built-in role (Database Access) |
+|---|---|---|
+| `db init` (once, and after an upgrade that adds indexes) | creates collections, the time series, `$jsonSchema` validators (`collMod`), indexes, the vector search index | `dbAdmin` + `readWrite` on `newsengine` (or "Atlas admin") |
+| the engine (`make run`) | reads and writes documents; at start only lists collections and indexes | `readWrite` on `newsengine` ("Read and write to any database" also works) |
+
+If `db init` was never run, the engine still starts: it logs `mongo.setup_missing` with what
+is missing (and the unique dedupe index is then absent, so run `db init`). If the engine's
+user loses its rights, or Atlas says the free cluster is over its space quota, draining
+pauses: rows stay in the outbox, `/health` shows `mongo_degraded` with the error, and the
+queue drains by itself once the cause is fixed.
+
 ## 1. Test locally with Docker (about 10 minutes)
 
 The `mongodb/mongodb-atlas-local` image is a real `mongod` plus the Atlas Search process, so
@@ -91,7 +106,14 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
 - Writes never wait on Mongo; a Mongo call is capped at `storage.remote_timeout_s` (5 s) and
   only the drainer, retention and history reads (older than `storage.hot_window_h`, 72 h)
   ever make one.
-- A row Mongo refuses for a reason other than an outage (a validator, a bug) moves to the
-  `outbox_dead` table in `state/local.sqlite3` so it never blocks the queue. `/health`
-  shows `dead_letters`; inspect with
-  `sqlite3 state/local.sqlite3 'select op, error from outbox_dead'`.
+- Errors about the whole cluster or user (Unauthorized, authentication, space quota,
+  shutting down, or several refused rows in a row) pause draining and keep every row.
+- A row Mongo refuses on its own (a validator, a bug) moves to the `outbox_dead` table in
+  `state/local.sqlite3` so it never blocks the queue. `/health` shows `dead_letters`;
+  inspect with `sqlite3 state/local.sqlite3 'select op, error from outbox_dead'`, fix the
+  cause, then `python -m newsengine db replay-dead` puts them back in the queue.
+- The connect at start (index check + loading the last 72 h into memory) has its own,
+  longer limit, `storage.init_timeout_s` (60 s); if it fails, the engine starts degraded
+  and retries it with backoff.
+- A missing or failing vector index is checked again every 10 minutes, so creating it
+  while the engine runs is picked up without a restart.

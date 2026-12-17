@@ -544,5 +544,28 @@ async def test_similar_same_candidates_across_backends(store: Store) -> None:
     for q in ([1.0, 0.0, 0.0, 0.0], [0.3, 0.3, 0.3, 0.3], [0.0, 1.0, 0.2, 0.0]):
         want = await reference.similar("NVDA", q, since, k=4)
         got = await store.similar("NVDA", q, since, k=4)
-        assert [a.id for a, _ in got] == [a.id for a, _ in want]
-        assert [s for _, s in got] == pytest.approx([s for _, s in want], abs=1e-6)
+        assert_same_candidates(got, want, await reference.similar("NVDA", q, since, k=100))
+
+
+def assert_same_candidates(
+    got: list[tuple[Article, float]],
+    want: list[tuple[Article, float]],
+    every: list[tuple[Article, float]],
+    eps: float = 1e-5,
+) -> None:
+    """Same ids in the same order, except that ids whose float64 scores are within ``eps``
+    may swap (Mongo stores float32 vectors, so near-ties can reorder) [review 8]."""
+    ref = {a.id: s for a, s in every}
+    assert len(got) == len(want)
+    assert [s for _, s in got] == pytest.approx([s for _, s in want], abs=eps)
+    for (g, _), (w, ws) in zip(got, want, strict=True):
+        assert g.id == w.id or abs(ref[g.id] - ws) <= eps, (g.id, w.id)
+
+
+def test_same_candidates_tolerates_float32_near_ties() -> None:
+    a, b, c = (article(n) for n in (1, 2, 3))
+    want = [(a, 0.9000001), (b, 0.9000000)]
+    every = [*want, (c, 0.5)]
+    assert_same_candidates([(b, 0.9000000), (a, 0.9000001)], want, every)
+    with pytest.raises(AssertionError):
+        assert_same_candidates([(a, 0.9), (c, 0.9)], want, every)

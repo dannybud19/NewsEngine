@@ -154,3 +154,24 @@ def test_check_config_reports_store(
 def test_demo_never_uses_mongo(clean_env: Path) -> None:
     demo = cli.demo_settings(settings(mongodb_uri=URI), "/tmp/x")
     assert store_backend(demo) == "memory"
+
+
+async def test_engine_start_survives_unauthorized_mongo() -> None:
+    """Review 1: start-up with a user that may not list indexes (code 13) runs degraded."""
+    clock = FakeClock(et(2026, 12, 16, 9, 40))
+    fake = FakeMongo()
+    fake.server.deny = {"index_information": (13, "not authorized")}
+    db = LocalDB(":memory:")
+    store = DurableStore(
+        MongoStore("mongodb://fake", "newsengine", client_factory=fake), InMemoryStore(), db, clock
+    )
+    eng = make_engine(clock, FakeMarket(clock), store=store)
+    await eng.start()  # never raises
+    await clock.run_until(et(2026, 12, 16, 9, 45))
+    assert (await eng.health())["store"]["mode"] == "mongo_degraded"
+    kinds = [e.payload.get("kind") for e in await eng.bus.since(0) or [] if e.type == "status"]
+    assert "store_degraded" in kinds
+    fake.server.deny = {}
+    await clock.run_until(et(2026, 12, 16, 9, 50))
+    assert (await eng.health())["store"]["mode"] == "mongo"
+    await eng.stop()

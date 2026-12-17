@@ -116,6 +116,11 @@ def _parser() -> argparse.ArgumentParser:
             action="store_true",
             help="also create the Atlas Vector Search index articles_embedding",
         )
+    rd = dsub.add_parser(
+        "replay-dead", help="put outbox rows Mongo refused back in the queue (after a fix)"
+    )
+    rd.add_argument("--config", type=Path, default=None)
+    rd.add_argument("--state-dir", default=None, help="folder of local.sqlite3 (app.state_dir)")
     return p
 
 
@@ -450,6 +455,25 @@ async def db_init(
     return 0
 
 
+def replay_dead(settings: Settings, state_dir: str | None = None) -> int:
+    """Move ``outbox_dead`` rows back into the outbox; the running (or next) engine drains
+    them. Safe while the engine runs (SQLite WAL)."""
+    from newsengine.localdb import LocalDB
+    from newsengine.store.durable import requeue_dead
+
+    path = Path(state_dir or settings.app.state_dir) / "local.sqlite3"
+    if not path.exists():
+        print(f"db replay-dead: {path} not found", file=sys.stderr)
+        return 2
+    db = LocalDB(path)
+    try:
+        n = requeue_dead(db)
+    finally:
+        db.close()
+    print(f"requeued {n} dead outbox rows")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.cmd == "check-config":
@@ -468,6 +492,8 @@ def main(argv: list[str] | None = None) -> int:
             # a bad labels file, a missing config or a bad --set/--days: one line, no traceback
             print(f"{args.cmd}: {exc}", file=sys.stderr)
             return 2
+    if args.cmd == "db" and args.db_cmd == "replay-dead":
+        return replay_dead(load_settings(args.config), args.state_dir)
     if args.cmd in ("db", "init-db"):
         settings = load_settings(args.config)
         return asyncio.run(db_init(settings, vector_index=args.vector_index))

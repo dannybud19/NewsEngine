@@ -43,11 +43,15 @@ def store_backend(settings: Settings) -> Literal["memory", "mongo"]:
     return "mongo" if has_uri else "memory"
 
 
-def make_mongo(settings: Settings, client_factory: Callable[..., Any] | None = None) -> MongoStore:
+def make_mongo(
+    settings: Settings,
+    client_factory: Callable[..., Any] | None = None,
+    clock: Clock | None = None,
+) -> MongoStore:
     uri = settings.mongodb_uri
     if uri is None:
         raise StorageConfigError("MONGODB_URI is not set")
-    kw: dict[str, Any] = {}
+    kw: dict[str, Any] = {"clock": clock}
     if client_factory is not None:
         kw["client_factory"] = client_factory
     return MongoStore(uri.get_secret_value(), settings.storage.db, **kw)
@@ -63,11 +67,12 @@ def build_store(
     if store_backend(settings) == "memory":
         return InMemoryStore()
     return DurableStore(
-        make_mongo(settings, client_factory),
+        make_mongo(settings, client_factory, clock),
         InMemoryStore(),
         localdb,
         clock,
         hot_window_h=settings.storage.hot_window_h,
         tickers=list(settings.symbols),
         remote_timeout_s=settings.storage.remote_timeout_s,
+        init_timeout_s=settings.storage.init_timeout_s,
     )
