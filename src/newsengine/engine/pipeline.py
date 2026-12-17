@@ -337,6 +337,11 @@ class Engine:
 
     # ================================================================ small helpers
     def _spawn(self, coro: Coroutine[Any, Any, Any]) -> None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:  # called outside the loop (sync code): nothing to run it on
+            coro.close()
+            return
         task = asyncio.ensure_future(coro)
         self._bg.add(task)
         task.add_done_callback(self._bg.discard)

@@ -28,13 +28,14 @@ from newsengine.clock import Clock
 from newsengine.config import Settings
 from newsengine.market.calendar import NY, MarketCalendar, StaticCalendar
 from newsengine.models import Session, ny_date
+from tests.fakes.prices import FAKE_ALPACA_ID, FAKE_ALPACA_SEC, FAKE_FINNHUB
 
 TICKERS = ["NVDA", "AAPL", "MSFT", "GOOGL", "AMZN"]
 BASE = {"NVDA": 180.0, "AAPL": 250.0, "MSFT": 480.0, "GOOGL": 300.0, "AMZN": 230.0}
-FAKE_KEYS = {
-    "finnhub_api_key": "fake-finnhub-value-0001",
-    "alpaca_api_key_id": "fake-alpaca-id-0001",
-    "alpaca_api_secret_key": "fake-alpaca-sec-0001",
+FAKE_KEYS = {  # the P3 test fakes (tests/fakes/prices.py), not real keys
+    "finnhub_api_key": FAKE_FINNHUB,
+    "alpaca_api_key_id": FAKE_ALPACA_ID,
+    "alpaca_api_secret_key": FAKE_ALPACA_SEC,
 }
 
 

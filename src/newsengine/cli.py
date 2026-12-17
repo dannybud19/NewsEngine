@@ -31,12 +31,11 @@ from newsengine.logging import configure_logging, get_logger
 log = get_logger(__name__)
 
 DEMO_DIR = Path("tests/fixtures/recorded/fixture-day")
-DEMO_KEYS = {
-    # placeholders: the replayed recordings never carried real keys (O-45)
-    "finnhub_api_key": "demo-finnhub-placeholder",
-    "alpaca_api_key_id": "demo-alpaca-placeholder",
-    "alpaca_api_secret_key": "demo-alpaca-placeholder",
-}
+DEMO_PLACEHOLDER = "demo-placeholder-not-a-key"
+# the replayed recordings never carried real keys (O-45); the adapters only need something
+DEMO_KEYS = dict.fromkeys(
+    ("finnhub_api_key", "alpaca_api_key_id", "alpaca_api_secret_key"), DEMO_PLACEHOLDER
+)
 
 
 def _parser() -> argparse.ArgumentParser:
