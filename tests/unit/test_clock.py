@@ -157,3 +157,68 @@ async def test_system_clock_is_aware_and_sleeps() -> None:
     m = clock.mono()
     await clock.sleep(0)
     assert clock.mono() >= m
+
+
+async def test_fake_wait_for_times_out_on_clock_time() -> None:
+    clock = FakeClock(T0)
+    slow_done = False
+
+    async def slow() -> str:
+        nonlocal slow_done
+        await clock.sleep(30)
+        slow_done = True
+        return "late"
+
+    waiter = asyncio.create_task(clock.wait_for(slow(), 8))
+    await clock.settle()
+    clock.advance(7.9)
+    await clock.settle()
+    assert not waiter.done()
+    clock.advance(0.1)
+    await clock.settle()
+    with pytest.raises(TimeoutError):
+        await waiter
+    clock.advance(60)
+    await clock.settle()
+    assert slow_done is False  # the inner work was cancelled
+    assert clock.pending_sleepers == 0
+
+
+async def test_fake_wait_for_returns_result_before_deadline() -> None:
+    clock = FakeClock(T0)
+
+    async def quick() -> int:
+        await clock.sleep(2)
+        return 42
+
+    waiter = asyncio.create_task(clock.wait_for(quick(), 8))
+    await clock.run_until(T0 + timedelta(seconds=3))
+    assert await waiter == 42
+    assert clock.pending_sleepers == 0  # timer sleeper cleaned up
+
+
+async def test_fake_wait_for_propagates_errors_and_cancel() -> None:
+    clock = FakeClock(T0)
+
+    async def boom() -> None:
+        raise RuntimeError("x")
+
+    with pytest.raises(RuntimeError):
+        await clock.wait_for(boom(), 5)
+
+    waiter = asyncio.create_task(clock.wait_for(clock.sleep(100), 50))
+    await clock.settle()
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    await clock.settle()
+    assert clock.pending_sleepers == 0
+
+
+async def test_system_wait_for() -> None:
+    clock = SystemClock()
+
+    async def value() -> int:
+        return 7
+
+    assert await clock.wait_for(value(), 1) == 7

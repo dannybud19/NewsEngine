@@ -60,6 +60,9 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 "time.time".msg = "Use the injected Clock (newsengine.clock) instead [O-06]"
 "time.monotonic".msg = "Use the injected Clock (newsengine.clock) instead [O-06]"
 "asyncio.sleep".msg = "Use clock.sleep / sleep_until (chunked <= 5 s) instead [O-30]"
+"asyncio.wait_for".msg = "Use clock.wait_for so FakeClock drives the timeout [P1-A]"
+"asyncio.timeout".msg = "Use clock.wait_for so FakeClock drives the timeout [P1-A]"
+"asyncio.timeout_at".msg = "Use clock.wait_for so FakeClock drives the timeout [P1-A]"
 
 [tool.ruff.lint.per-file-ignores]
 "src/newsengine/clock.py" = ["TID251"]
