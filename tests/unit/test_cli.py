@@ -97,3 +97,19 @@ def test_unsafe_bind_is_allowed_loudly(capsys: pytest.CaptureFixture[str]) -> No
         cli.check_bind(ok, unsafe=False)
     cli.check_bind("0.0.0.0", unsafe=True)
     assert "WARNING" in capsys.readouterr().err
+
+
+def test_feed_command_uses_configured_api(clean_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import newsengine.feed as feed_mod
+    from newsengine.cli import feed_url
+
+    got: list[str] = []
+    monkeypatch.setattr(feed_mod, "main", lambda url: got.append(url) or 0)
+    assert cli.main(["feed"]) == 0
+    assert cli.main(["feed", "--url", "http://127.0.0.1:9999/stream"]) == 0
+    assert got == ["http://127.0.0.1:8787/stream", "http://127.0.0.1:9999/stream"]
+
+    docker = Settings(_env_file=None, api={"host": "0.0.0.0", "port": 8787})
+    assert feed_url(docker) == "http://127.0.0.1:8787/stream"  # never the wildcard
+    v6 = Settings(_env_file=None, api={"host": "::1", "port": 1})
+    assert feed_url(v6) == "http://[::1]:1/stream"
