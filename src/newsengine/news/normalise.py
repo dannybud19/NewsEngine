@@ -17,7 +17,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import date, timedelta
-from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from newsengine.clock import Clock
 from newsengine.logging import get_logger
@@ -77,6 +77,11 @@ TRACKING_PARAMS: frozenset[str] = frozenset(
         "feedtype",
         "rss",
         "amp",
+        "amp_js_v",  # AMP cache viewer params
+        "amp_gsa",
+        "amp_tf",
+        "usqp",
+        "aoh",
     }
 )
 _HOST_PREFIXES = ("www.", "m.", "amp.")
@@ -87,12 +92,61 @@ def _is_tracking(name: str) -> bool:
     return low.startswith("utm_") or low in TRACKING_PARAMS
 
 
+_UNRESERVED = re.compile(r"%([0-9A-Fa-f]{2})")
+_AMP_CACHE = re.compile(r"^/(?:c|v|i)/(?P<s>s/)?(?P<rest>.+)$")
+_GOOGLE_AMP = re.compile(r"^/amp/(?P<s>s/)?(?P<rest>.+)$")
+# a trailing /amp is an AMP form only after an article-like segment ("nvidia.html",
+# "nvidia-beats-estimates", "12345"); "/tags/amp" keeps its segment [review #15]
+_AMP_SUFFIX = re.compile(r"(?<=[^/])/amp/?$", re.IGNORECASE)
+_ARTICLE_SEGMENT = re.compile(r"[.\-]|\d")
+
+
+def _decode_unreserved(path: str) -> str:
+    """Decode %XX only for unreserved characters (RFC 3986); keep %2F and friends, with the
+    hex in upper case, so ``a%2Fb`` never turns into a new path segment."""
+
+    def sub(m: re.Match[str]) -> str:
+        ch = chr(int(m.group(1), 16))
+        if ch.isascii() and (ch.isalnum() or ch in "-._~"):
+            return ch
+        return "%" + m.group(1).upper()
+
+    return _UNRESERVED.sub(sub, path)
+
+
+def _unwrap_amp_cache(parts: SplitResult) -> str | None:
+    """The publisher URL inside a Google AMP or AMP-project cache URL, else None."""
+    host = (parts.hostname or "").lower()
+    m = None
+    if host.endswith(".cdn.ampproject.org"):
+        m = _AMP_CACHE.match(parts.path)
+    elif host in ("google.com", "www.google.com") or host.endswith(".google.com"):
+        m = _GOOGLE_AMP.match(parts.path)
+    if m is None:
+        return None
+    scheme = "https" if m.group("s") else "http"
+    inner = f"{scheme}://{m.group('rest')}"
+    return f"{inner}?{parts.query}" if parts.query else inner
+
+
+def _strip_amp_suffix(path: str) -> str:
+    m = _AMP_SUFFIX.search(path)
+    if m is None:
+        return path
+    head = path[: m.start()]
+    last = head.rsplit("/", 1)[-1]
+    return head if _ARTICLE_SEGMENT.search(last) else path
+
+
 def canonical_url(url: str) -> str:
     """Canonical form used for exact dedupe. Pure string work, no network."""
     raw = url.strip()
     if "://" not in raw:
         raw = "https://" + raw.lstrip("/")
     parts = urlsplit(raw)
+    inner = _unwrap_amp_cache(parts)
+    if inner is not None:
+        return canonical_url(inner)
     host = (parts.hostname or "").lower().rstrip(".")
     changed = True
     while changed:
@@ -103,9 +157,8 @@ def canonical_url(url: str) -> str:
                 changed = True
     if parts.port and parts.port not in (80, 443):
         host = f"{host}:{parts.port}"
-    path = quote(unquote(parts.path), safe="/:@!$&'()*+,;=-._~%")
-    # AMP path forms: trailing /amp or /amp/
-    path = re.sub(r"/amp/?$", "", path, flags=re.IGNORECASE)
+    path = quote(_decode_unreserved(parts.path), safe="/:@!$&'()*+,;=-._~%")
+    path = _strip_amp_suffix(path)
     path = path.rstrip("/")
     params = [
         (k, v)

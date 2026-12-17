@@ -169,3 +169,42 @@ def test_wire_credit_flag(fake_clock: FakeClock) -> None:
 
 def test_empty_headline_rejected(fake_clock: FakeClock) -> None:
     assert to_article(_item(fake_clock, headline="  "), fake_clock) is None
+
+
+def test_amp_caches_unwrapped() -> None:
+    plain = "https://cnbc.com/2026/12/17/nvidia.html"
+    assert (
+        canonical_url("https://www.google.com/amp/s/www.cnbc.com/2026/12/17/nvidia.html") == plain
+    )
+    assert (
+        canonical_url(
+            "https://www-cnbc-com.cdn.ampproject.org/c/s/www.cnbc.com/2026/12/17/nvidia.html"
+        )
+        == plain
+    )
+    assert (
+        canonical_url(
+            "https://www-cnbc-com.cdn.ampproject.org/v/s/amp.cnbc.com/2026/12/17/nvidia.html?amp_js_v=0.1&usqp=mq331AQ"
+        )
+        == plain  # viewer params dropped
+    )
+    # an ordinary google.com path is left alone
+    assert canonical_url("https://www.google.com/finance/quote/NVDA:NASDAQ") == (
+        "https://google.com/finance/quote/NVDA:NASDAQ"
+    )
+
+
+def test_genuine_amp_segment_kept() -> None:
+    assert canonical_url("https://example.com/tags/amp") == "https://example.com/tags/amp"
+    assert canonical_url("https://example.com/amp") == "https://example.com/amp"
+    assert canonical_url("https://site.com/news/nvidia-beats-estimates/amp") == (
+        "https://site.com/news/nvidia-beats-estimates"
+    )
+    assert canonical_url("https://site.com/story/123456/amp/") == "https://site.com/story/123456"
+
+
+def test_percent_encoding_preserved_for_reserved_chars() -> None:
+    assert canonical_url("https://x.com/a%2Fb") == "https://x.com/a%2Fb"
+    assert canonical_url("https://x.com/a%2fb") == "https://x.com/a%2Fb"
+    assert canonical_url("https://x.com/%7Euser/n%76da") == "https://x.com/~user/nvda"
+    assert canonical_url("https://x.com/a b") == "https://x.com/a%20b"
