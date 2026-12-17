@@ -1,0 +1,634 @@
+"""Three-layer online clusterer, per ticker (ARCH 9.5) [O-17, O-19, O-22, O-23, O-31, D-11].
+
+For each new relevant article, for each of its (primary) tickers, cheapest layer first:
+
+| Layer | Rule                                                                              |
+|-------|-----------------------------------------------------------------------------------|
+| 2     | syndicated copy: word-shingle Jaccard >= 0.80 with a member of a story whose last |
+|       | activity is within 72 h (closed stories too: late copies attach), no hard conflict |
+| 3a    | singleton type: same ticker, same singleton EventType, story active, no hard       |
+|       | conflict, same counterparty for MA_ACQUIRER                                        |
+| 3b    | semantic (only when the embedder is semantic): candidates from                     |
+|       | ``Store.similar(ticker, vec, since=now-72h)`` [O-22]; best story by max member     |
+|       | cosine; centroid cosine >= t_low - 0.10 (anti-chaining); >= t_high joins, t_low to |
+|       | t_high joins only when corroborated (same non-generic type or a shared salient     |
+|       | token: counterparty, money amount, a capitalised name)                             |
+| new   | new Story seeded by the article; ``follows`` = the older story it would have       |
+|       | matched, when that story is past its window                                        |
+
+(Layer 1, exact dedupe, runs in ``news.poller`` before this.)
+
+Windows: a story accepts members while ``t - last_seen <= 24 h`` and ``t - first_seen <= 72 h``
+where ``t`` is the article's ``published_at`` (already sanitised by P4), so replays and
+backfills cluster by event time. Roundups (poller flag, >= 3 tickers, roundup phrases) go to a
+per-day bucket: they never seed or join a story and never count as an outlet [O-23].
+
+Story statistics come only from ``news.outlets.count_outlets()`` [O-23], measured from the
+earliest ``seen_at`` among the members (the 30 min pickup window is about when we saw it).
+Batches are processed in ``(published_at, id)`` order, so shuffled input gives identical
+stories (D-14).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from collections import OrderedDict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import Any
+
+import numpy as np
+
+from newsengine.classify.rules import RUMOUR_FLAG, classify
+from newsengine.clock import Clock
+from newsengine.cluster.embedder import Embedder, HashingEmbedder, embed_text
+from newsengine.cluster.guards import Features, hard_conflict, is_roundup, money_match
+from newsengine.cluster.shingles import copy_similarity
+from newsengine.config import ClusteringSettings, EmbedderThresholds
+from newsengine.logging import get_logger
+from newsengine.models import (
+    Article,
+    SourceRef,
+    Story,
+    StoryStatus,
+    ny_date,
+    sha1_hex,
+)
+from newsengine.news.outlets import ROUNDUP_FLAG, corroboration, count_outlets, is_primary
+from newsengine.store.base import Store
+from newsengine.taxonomy import (
+    GENERIC_TYPES,
+    SINGLETON_TYPES,
+    EventType,
+    SourceKind,
+    SourceTier,
+    tier_for_outlet,
+)
+
+log = get_logger(__name__)
+
+NEEDS_REVIEW_FLAG = "needs_review"
+SECOND_TYPE_PREFIX = "second_type:"
+LATE_COPY_FIELD = "late_copy"  # pseudo field in changed_fields: a copy joined a closed story
+VECTOR_CACHE_MAX = 5000
+LOAD_LIMIT = 100_000
+
+_CAP_WORD = re.compile(r"(?=[\w&.'-]*[A-Z])[\w&.'-]{3,}")
+_COMMON_CAPS = frozenset(
+    {
+        "the", "and", "for", "with", "after", "over", "into", "from", "says", "said", "say",
+        "new", "its", "inc", "corp", "co", "ltd", "plc", "llc", "stock", "stocks", "shares",
+        "update", "exclusive", "corrected", "breaking", "report", "reports", "wall", "street",
+        "news", "this", "that", "will", "has", "have", "are", "was", "were", "amid", "as",
+        "ceo", "cfo", "sources", "company", "deal", "billion", "million", "biggest",
+    }
+)  # fmt: skip
+
+
+@dataclass(frozen=True, slots=True)
+class StoryUpdate:
+    """One story touched by one ``ingest`` batch: the input to scoring (P6b)."""
+
+    story: Story
+    is_new: bool
+    added_article_ids: tuple[str, ...]
+    changed_fields: frozenset[str]
+
+
+@dataclass
+class _Live:
+    story: Story
+    vec_sum: np.ndarray | None = None
+    salient: set[str] = field(default_factory=set)
+
+
+@dataclass
+class _Touched:
+    is_new: bool
+    before: dict[str, Any] | None
+    added: list[str] = field(default_factory=list)
+    late_copy: bool = False
+
+
+def _story_id(ticker: str, seed_id: str) -> str:
+    return "st_" + sha1_hex(f"{ticker}|{seed_id}")[:20]
+
+
+def _cos(a: np.ndarray, b: np.ndarray) -> float:
+    na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return float(a @ b) / (na * nb)
+
+
+class Clusterer:
+    """Online per-ticker clusterer. One instance per engine; not thread safe (one loop)."""
+
+    def __init__(
+        self,
+        store: Store,
+        embedder: Embedder,
+        cfg: ClusteringSettings,
+        clock: Clock,
+        *,
+        aliases: Mapping[str, Sequence[str]] | None = None,
+    ) -> None:
+        self.store = store
+        self.embedder = embedder
+        self.cfg = cfg
+        self.clock = clock
+        self.aliases = {k.upper(): list(v) for k, v in (aliases or {}).items()}
+        self._stories: dict[str, _Live] = {}
+        self._by_ticker: dict[str, list[str]] = {}
+        self._articles: dict[str, Article] = {}
+        self._features: dict[str, Features] = {}
+        self._vectors: dict[str, np.ndarray] = {}
+        self._vec_cache: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._roundups: dict[date, list[str]] = {}
+        log.info(
+            "cluster.mode",
+            embedder=embedder.name,
+            mode="semantic" if embedder.semantic else "lexical",
+        )
+
+    # ------------------------------------------------------------ config helpers
+    @property
+    def idle(self) -> timedelta:
+        return timedelta(hours=self.cfg.idle_window_h)
+
+    @property
+    def lifespan(self) -> timedelta:
+        return timedelta(hours=self.cfg.max_window_h)
+
+    @property
+    def thresholds(self) -> EmbedderThresholds:
+        return self.cfg.thresholds.get(self.embedder.name) or EmbedderThresholds()
+
+    def roundup_bucket(self, day: date) -> list[str]:
+        """Article ids routed to the roundup bucket for one New York day."""
+        return list(self._roundups.get(day, []))
+
+    def stories(self, ticker: str | None = None) -> list[Story]:
+        """Stories held in memory (copies), oldest first."""
+        out = [lv.story for lv in self._stories.values()]
+        if ticker is not None:
+            out = [s for s in out if s.ticker == ticker]
+        return [s.model_copy(deep=True) for s in sorted(out, key=lambda s: (s.first_seen, s.id))]
+
+    # ------------------------------------------------------------ public API
+    async def ingest(self, articles: Iterable[Article]) -> list[StoryUpdate]:
+        """Cluster one batch of new relevant articles; persist articles and stories."""
+        now = self.clock.now()
+        unique = {a.id: a.model_copy(deep=True) for a in articles}
+        batch = sorted(unique.values(), key=lambda a: (a.published_at, a.id))
+        touched: dict[str, _Touched] = {}
+        fresh: list[Article] = []
+        for a in batch:
+            self._classify(a)
+            if is_roundup(a):
+                await self._to_roundup(a)
+            elif a.id in self._articles and self._articles[a.id].story_ids:
+                self._update_member(a, touched)
+                await self.store.upsert_article(self._articles[a.id])
+            else:
+                fresh.append(a)
+        vectors = await self._encode(fresh)
+        for a in fresh:
+            vec = vectors.get(a.id)
+            if vec is not None:
+                a.embedding = [float(x) for x in vec]
+                a.embedder = self.embedder.name
+                self._vectors[a.id] = vec
+            self._articles[a.id] = a
+            self._features[a.id] = Features.of_article(a)
+            for ticker in sorted(dict.fromkeys(t.upper() for t in a.tickers)):
+                await self._assign(a, ticker, now, touched)
+            await self.store.upsert_article(a)
+        return await self._finish(touched)
+
+    async def load_active(self, now: datetime) -> int:
+        """Rebuild in-memory state from the store after a restart. Returns stories loaded."""
+        since = now - timedelta(hours=self.cfg.follows_lookback_h)
+        stories = await self.store.stories(since, limit=LOAD_LIMIT)
+        wanted: dict[str, set[str]] = {}
+        first: dict[str, datetime] = {}
+        for s in sorted(stories, key=lambda s: (s.first_seen, s.id)):
+            if s.id in self._stories:
+                continue
+            self._stories[s.id] = _Live(story=s)
+            self._by_ticker.setdefault(s.ticker, []).append(s.id)
+            wanted.setdefault(s.ticker, set()).update(s.article_ids)
+            first[s.ticker] = min(first.get(s.ticker, s.first_seen), s.first_seen)
+        for ticker, ids in sorted(wanted.items()):
+            for a in await self.store.recent_articles(ticker, first[ticker]):
+                if a.id in ids and a.id not in self._articles:
+                    self._articles[a.id] = a
+                    self._features[a.id] = Features.of_article(a)
+                    if a.embedding:
+                        self._vectors[a.id] = np.asarray(a.embedding, dtype=np.float64)
+        for lv in self._stories.values():
+            self._rebuild(lv)
+        log.info("cluster.loaded", stories=len(stories), articles=len(self._articles))
+        return len(stories)
+
+    async def sweep(self, now: datetime) -> list[Story]:
+        """Close stories past their window and evict long-dead ones from memory.
+        Returns the stories closed by this call (already persisted)."""
+        closed: list[Story] = []
+        for sid in sorted(self._stories):
+            s = self._stories[sid].story
+            if s.status is StoryStatus.OPEN and (
+                now - s.last_seen > self.idle or now - s.first_seen > self.lifespan
+            ):
+                s.status = StoryStatus.CLOSED
+                await self.store.upsert_story(s)
+                closed.append(s.model_copy(deep=True))
+        horizon = now - timedelta(hours=self.cfg.follows_lookback_h)
+        dead = [sid for sid, lv in self._stories.items() if lv.story.last_seen < horizon]
+        for sid in dead:
+            lv = self._stories.pop(sid)
+            self._by_ticker[lv.story.ticker].remove(sid)
+        if dead:
+            keep = {i for lv in self._stories.values() for i in lv.story.article_ids}
+            for aid in [i for i in self._articles if i not in keep]:
+                self._articles.pop(aid, None)
+                self._features.pop(aid, None)
+                self._vectors.pop(aid, None)
+        for day in [d for d in self._roundups if d < ny_date(horizon)]:
+            del self._roundups[day]
+        return closed
+
+    # ------------------------------------------------------------ batch steps
+    def _ticker_aliases(self, a: Article) -> list[str]:
+        out: list[str] = []
+        for t in a.tickers:
+            out.append(t)
+            out.extend(self.aliases.get(t.upper(), []))
+        return out
+
+    def _classify(self, a: Article) -> None:
+        if a.event_type is not None and a.source_kind is not SourceKind.FILING:
+            return
+        c = classify(a, aliases=self._ticker_aliases(a))
+        a.event_type = c.event_type
+        a.type_confidence = c.confidence
+        flags = [f for f in a.flags if not f.startswith(SECOND_TYPE_PREFIX) and f != RUMOUR_FLAG]
+        if c.rumour:
+            flags.append(RUMOUR_FLAG)
+        if c.second_type is not None:
+            flags.append(SECOND_TYPE_PREFIX + c.second_type.value)
+        a.flags = flags
+
+    async def _to_roundup(self, a: Article) -> None:
+        if ROUNDUP_FLAG not in a.flags:
+            a.flags = [*a.flags, ROUNDUP_FLAG]
+        bucket = self._roundups.setdefault(ny_date(a.published_at), [])
+        if a.id not in bucket:
+            bucket.append(a.id)
+        await self.store.upsert_article(a)
+
+    async def _encode(self, fresh: Sequence[Article]) -> dict[str, np.ndarray]:
+        if not fresh or not self.embedder.semantic:
+            return {}
+        texts = {
+            a.id: embed_text(a.title_norm, a.snippet, self.cfg.embed_snippet_chars) for a in fresh
+        }
+        keys = {aid: sha1_hex(t) for aid, t in texts.items()}
+        todo = sorted(
+            {keys[aid]: t for aid, t in texts.items() if keys[aid] not in self._vec_cache}.items()
+        )
+        if todo:
+            try:
+                mat = await asyncio.to_thread(self.embedder.encode, [t for _, t in todo])
+            except Exception as exc:  # D-02: a broken model degrades to lexical mode
+                log.warning(
+                    "cluster.embedder_failed",
+                    embedder=self.embedder.name,
+                    error=f"{type(exc).__name__}: {exc}"[:200],
+                    mode="lexical",
+                )
+                self.embedder = HashingEmbedder()
+                return {}
+            for (key, _), row in zip(todo, mat, strict=True):
+                self._vec_cache[key] = np.asarray(row, dtype=np.float64)
+                if len(self._vec_cache) > VECTOR_CACHE_MAX:
+                    self._vec_cache.popitem(last=False)
+        return {aid: self._vec_cache[keys[aid]] for aid in texts if keys[aid] in self._vec_cache}
+
+    # ------------------------------------------------------------ assignment
+    def _window_ok(self, s: Story, t: datetime) -> bool:
+        return (
+            s.status is StoryStatus.OPEN
+            and t - s.last_seen <= self.idle
+            and t - s.first_seen <= self.lifespan
+        )
+
+    def _ticker_stories(self, ticker: str) -> list[_Live]:
+        return [self._stories[sid] for sid in self._by_ticker.get(ticker, [])]
+
+    def _story_conflict(self, fa: Features, s: Story) -> str | None:
+        for aid in dict.fromkeys((s.seed_article_id, s.headline_article_id)):
+            fb = self._features.get(aid)
+            if fb is None:
+                continue
+            reason = hard_conflict(fa, fb, self.cfg.money_tolerance)
+            if reason is not None:
+                return reason
+        return None
+
+    def _copy_match(
+        self, a: Article, ticker: str, stories: Sequence[_Live]
+    ) -> tuple[_Live, Article] | None:
+        t = a.published_at
+        lookback = timedelta(hours=self.cfg.late_copy_lookback_h)
+        fa = self._features[a.id]
+        best: tuple[float, int, _Live, Article] | None = None
+        for rank, lv in enumerate(stories):
+            if t - lv.story.last_seen > lookback:
+                continue
+            for mid in lv.story.article_ids:
+                m = self._articles.get(mid)
+                if m is None or m.id == a.id:
+                    continue
+                sim = copy_similarity(
+                    a.title_norm, a.snippet, m.title_norm, m.snippet, self.cfg.shingle_n
+                )
+                if sim < self.cfg.syndicated_jaccard:
+                    continue
+                if hard_conflict(fa, self._features[m.id], self.cfg.money_tolerance) is not None:
+                    continue
+                if best is None or (sim, -rank) > (best[0], -best[1]):
+                    best = (sim, rank, lv, m)
+        return (best[2], best[3]) if best is not None else None
+
+    def _type_match(self, a: Article, stories: Sequence[_Live]) -> _Live | None:
+        et = a.event_type
+        if et not in SINGLETON_TYPES:
+            return None
+        fa = self._features[a.id]
+        active = [lv for lv in stories if self._window_ok(lv.story, a.published_at)]
+        for lv in sorted(active, key=lambda lv: (lv.story.last_seen, lv.story.id), reverse=True):
+            s = lv.story
+            if s.event_type is not et or self._story_conflict(fa, s) is not None:
+                continue
+            if et is EventType.MA_ACQUIRER:
+                seed = self._features.get(s.seed_article_id)
+                if not (fa.counterparty and seed and seed.counterparty == fa.counterparty):
+                    continue
+            return lv
+        return None
+
+    def _corroborated(self, a: Article, lv: _Live) -> bool:
+        s = lv.story
+        if (
+            a.event_type is not None
+            and a.event_type not in GENERIC_TYPES
+            and a.event_type is s.event_type
+        ):
+            return True
+        fa = self._features[a.id]
+        for mid in (s.seed_article_id, s.headline_article_id):
+            fm = self._features.get(mid)
+            if fm is None:
+                continue
+            if fa.counterparty and fa.counterparty == fm.counterparty:
+                return True
+            if any(money_match(x, y, self.cfg.money_tolerance) for x in fa.money for y in fm.money):
+                return True
+        return bool(self._salient(a, s.ticker) & lv.salient)
+
+    def _salient(self, a: Article, ticker: str) -> set[str]:
+        skip = {ticker.lower(), *(x.lower() for x in self.aliases.get(ticker, []))}
+        words = {re.sub(r"'s$", "", w.lower()).strip(".") for w in _CAP_WORD.findall(a.title)}
+        return {w for w in words if w and w not in _COMMON_CAPS and w not in skip}
+
+    async def _semantic_match(
+        self, a: Article, ticker: str, now: datetime, stories: Sequence[_Live]
+    ) -> _Live | None:
+        vec = self._vectors.get(a.id)
+        if not self.embedder.semantic or vec is None or not np.any(vec):
+            return None
+        try:
+            hits = await self.store.similar(
+                ticker, vec.tolist(), now - self.lifespan, self.cfg.similar_k
+            )
+        except ValueError as exc:  # e.g. vectors stored by another embedder (dims differ)
+            log.warning("cluster.similar_failed", ticker=ticker, error=str(exc)[:200])
+            return None
+        active = {lv.story.id: lv for lv in stories if self._window_ok(lv.story, a.published_at)}
+        best: dict[str, float] = {}
+        for art, score in hits:
+            sid = art.story_ids.get(ticker)
+            if sid in active and score > best.get(sid, -2.0):
+                best[sid] = score
+        if not best:
+            return None
+        sid, score = max(best.items(), key=lambda kv: (kv[1], kv[0]))
+        lv = active[sid]
+        th = self.thresholds
+        if self._story_conflict(self._features[a.id], lv.story) is not None:
+            return None
+        if lv.vec_sum is None or _cos(vec, lv.vec_sum) < th.t_low - self.cfg.centroid_margin:
+            return None  # anti-chaining
+        if score >= th.t_high or (score >= th.t_low and self._corroborated(a, lv)):
+            return lv
+        return None
+
+    def _follows(self, a: Article, ticker: str, stories: Sequence[_Live]) -> str | None:
+        """The most recent older story ``a`` would have matched, now past its window."""
+        t = a.published_at
+        horizon = timedelta(hours=self.cfg.follows_lookback_h)
+        fa = self._features[a.id]
+        vec = self._vectors.get(a.id)
+        older = [
+            lv
+            for lv in stories
+            if not self._window_ok(lv.story, t)
+            and timedelta(0) <= t - lv.story.last_seen <= horizon
+        ]
+        for lv in sorted(older, key=lambda lv: (lv.story.last_seen, lv.story.id), reverse=True):
+            s = lv.story
+            if self._story_conflict(fa, s) is not None:
+                continue
+            if a.event_type in SINGLETON_TYPES and a.event_type is s.event_type:
+                return s.id
+            for mid in s.article_ids:
+                m = self._articles.get(mid)
+                if m is not None and (
+                    copy_similarity(
+                        a.title_norm, a.snippet, m.title_norm, m.snippet, self.cfg.shingle_n
+                    )
+                    >= self.cfg.syndicated_jaccard
+                ):
+                    return s.id
+            if (
+                vec is not None
+                and lv.vec_sum is not None
+                and _cos(vec, lv.vec_sum) >= self.thresholds.t_high
+            ):
+                return s.id
+        return None
+
+    async def _assign(
+        self, a: Article, ticker: str, now: datetime, touched: dict[str, _Touched]
+    ) -> None:
+        stories = self._ticker_stories(ticker)
+        copy = self._copy_match(a, ticker, stories)
+        if copy is not None:
+            lv, original = copy
+            if a.syndicated_of is None:
+                a.syndicated_of = original.syndicated_of or original.id
+            self._join(lv, a, touched, layer="copy")
+            return
+        lv_t = self._type_match(a, stories)
+        if lv_t is not None:
+            self._join(lv_t, a, touched, layer="type")
+            return
+        lv_s = await self._semantic_match(a, ticker, now, stories)
+        if lv_s is not None:
+            self._join(lv_s, a, touched, layer="semantic")
+            return
+        self._new_story(a, ticker, stories, touched)
+
+    # ------------------------------------------------------------ story mutation
+    def _source(self, a: Article) -> SourceRef:
+        return SourceRef(url=a.canonical_url, headline=a.title, outlet=a.outlet_id)
+
+    def _touch(self, lv: _Live, touched: dict[str, _Touched]) -> _Touched:
+        sid = lv.story.id
+        if sid not in touched:
+            touched[sid] = _Touched(is_new=False, before=lv.story.model_dump())
+        return touched[sid]
+
+    def _new_story(
+        self, a: Article, ticker: str, stories: Sequence[_Live], touched: dict[str, _Touched]
+    ) -> None:
+        sid = _story_id(ticker, a.id)
+        t = a.published_at
+        s = Story(
+            id=sid,
+            ticker=ticker,
+            event_type=a.event_type or EventType.OTHER,
+            first_seen=t,
+            last_seen=t,
+            seed_article_id=a.id,
+            headline_article_id=a.id,
+            headline=a.title,
+            one_line=a.one_line,
+            article_ids=[a.id],
+            sources=[self._source(a)],
+            corrected="correction" in a.flags,
+            follows=self._follows(a, ticker, stories),
+        )
+        lv = _Live(story=s)
+        self._stories[sid] = lv
+        self._by_ticker.setdefault(ticker, []).append(sid)
+        a.story_ids = {**a.story_ids, ticker: sid}
+        self._rebuild(lv)
+        touched[sid] = _Touched(is_new=True, before=None, added=[a.id])
+        log.debug("cluster.new_story", ticker=ticker, story=sid, follows=s.follows)
+
+    def _join(self, lv: _Live, a: Article, touched: dict[str, _Touched], layer: str) -> None:
+        tc = self._touch(lv, touched)
+        s = lv.story
+        if s.status is StoryStatus.CLOSED:
+            tc.late_copy = True
+        s.article_ids = [*s.article_ids, a.id]
+        s.sources = [*s.sources, self._source(a)]
+        s.first_seen = min(s.first_seen, a.published_at)
+        s.last_seen = max(s.last_seen, a.published_at)
+        if "correction" in a.flags:
+            s.corrected = True
+        if (
+            s.event_type in GENERIC_TYPES
+            and a.event_type is not None
+            and a.event_type not in GENERIC_TYPES
+        ):
+            s.event_type = a.event_type
+        a.story_ids = {**a.story_ids, s.ticker: s.id}
+        tc.added.append(a.id)
+        self._rebuild(lv)
+        log.debug("cluster.join", ticker=s.ticker, story=s.id, layer=layer, article=a.id)
+
+    def _update_member(self, a: Article, touched: dict[str, _Touched]) -> None:
+        """A re-seen article keeps its story; a changed version is re-checked [research 04 s7]."""
+        old = self._articles[a.id]
+        a.story_ids = dict(old.story_ids)
+        a.syndicated_of = old.syndicated_of
+        a.embedding, a.embedder = old.embedding, old.embedder
+        changed = a.content_hash != old.content_hash or a.title != old.title
+        self._articles[a.id] = a
+        self._features[a.id] = Features.of_article(a)
+        for ticker, sid in sorted(a.story_ids.items()):
+            lv = self._stories.get(sid)
+            if lv is None:
+                continue
+            s = lv.story
+            conflict = None
+            if a.id not in (s.seed_article_id, s.headline_article_id):
+                conflict = self._story_conflict(self._features[a.id], s)
+            if conflict is not None and NEEDS_REVIEW_FLAG not in a.flags:
+                a.flags = [*a.flags, NEEDS_REVIEW_FLAG]
+                log.warning(
+                    "cluster.needs_review", ticker=ticker, story=sid, article=a.id, guard=conflict
+                )
+            if changed or "correction" in a.flags:
+                self._touch(lv, touched)
+                if "correction" in a.flags:
+                    s.corrected = True
+                s.sources = [self._source(a) if r.url == a.canonical_url else r for r in s.sources]
+                self._rebuild(lv)
+
+    def _rebuild(self, lv: _Live) -> None:
+        """Recompute centroid, salient tokens, headline and outlet stats for one story."""
+        s = lv.story
+        members = [self._articles[i] for i in s.article_ids if i in self._articles]
+        vecs = [self._vectors[m.id] for m in members if m.id in self._vectors]
+        if vecs:
+            lv.vec_sum = np.sum(np.stack(vecs), axis=0)
+            norm = float(np.linalg.norm(lv.vec_sum))
+            s.centroid = [float(x) for x in (lv.vec_sum / norm if norm else lv.vec_sum)]
+        lv.salient = set()
+        for m in members:
+            lv.salient |= self._salient(m, s.ticker)
+        if not members:
+            return
+        head = min(members, key=self._headline_rank)
+        s.headline_article_id, s.headline, s.one_line = head.id, head.title, head.one_line
+        count = count_outlets(members, min(m.seen_at for m in members))
+        s.outlets = sorted(count.outlets)
+        s.weighted_outlets_30m = count.weighted
+        s.tier1_outlets_30m = count.tier1_in_window
+        s.has_primary_source = count.has_primary_source
+        s.corroboration = corroboration(count)
+
+    @staticmethod
+    def _headline_rank(m: Article) -> tuple[int, int, datetime, str]:
+        """Company source or tier-1 newsroom first, then earliest; never a syndicated copy."""
+        tier = tier_for_outlet(m.outlet_id)
+        best = is_primary(m) or tier is SourceTier.MAJOR
+        return (1 if m.syndicated_of else 0, 0 if best else 1, m.published_at, m.id)
+
+    async def _finish(self, touched: dict[str, _Touched]) -> list[StoryUpdate]:
+        out: list[StoryUpdate] = []
+        for sid, tc in touched.items():
+            s = self._stories[sid].story
+            await self.store.upsert_story(s)
+            after = s.model_dump()
+            if tc.before is None:
+                changed = frozenset(after)
+            else:
+                changed = frozenset(k for k, v in after.items() if tc.before.get(k) != v)
+                if tc.late_copy:
+                    changed |= {LATE_COPY_FIELD}
+            out.append(
+                StoryUpdate(
+                    story=s.model_copy(deep=True),
+                    is_new=tc.is_new,
+                    added_article_ids=tuple(tc.added),
+                    changed_fields=changed,
+                )
+            )
+        return out
