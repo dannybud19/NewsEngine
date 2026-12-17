@@ -97,3 +97,5 @@ Where a revision conflicts with an earlier row, the revision wins.
 | O-48 | docs | Fix ARCH/plan text still using `move_day` for the early bar (O-35) and drop the per-phase plan requirement (O-36) |
 | O-49 | O-40 | Ladder steps >=7% and confirmed critical news are exempt from both the hourly and the daily alert cap | A 10% move must never be silenced (Danny cares about money moves) |
 | O-50 | planner gaps | Confirmed: market-wide = 2 other watched tickers each past 0.75x trigger, same direction, within 10 min; provisional reference close on first run holds price-only alerts until a dated close arrives; no `early_bar_lookback_min` for the MVP; where O-24 and O-40 differ on market-wide budget, O-40 wins | Planner report after review 2 |
+| O-51 | ladder dedupe | Ladder dedupe key = `{kind}|{ticker}|ladder:{level}|{direction}|arm:{n}|{session_day}`; `n` increments each time the move re-arms below 3%, so re-armed alerts are allowed (ARCH 10.3) | Phase 1 review, PR #12 |
+| O-52 | story dedupe | Story alert dedupe key = `{kind}|{story_id}|{tier}` with no session_day, so a story spanning after-hours into pre-market alerts once (O-41) | Phase 1 review, PR #12 |
