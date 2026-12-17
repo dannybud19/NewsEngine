@@ -51,3 +51,6 @@ Every decision, who made it, and why. `D-xx` = decided by Danny in the planning 
 | O-14 | No-move critical news | A confirmed critical event (filing or two major newsrooms) interrupts even before the price moves | Danny wants the cause before the outcome (D-07) |
 | O-15 | Move with no news | A 4% move with no news interrupts immediately; the cause is attached when found | D-06 plain % trigger |
 | O-16 | Earnings with small move | Earnings always get a digest entry, interrupt only via normal rules | Avoid alert fatigue |
+| O-17 | Clustering | Three layers: exact dedupe (canonical URL/id/title) -> wire-copy overlap >=0.80 -> embeddings; per-ticker online clustering, 24h idle / 72h max window; event-type rule; merge blockers; outlets counted by original publisher | Research #4 |
+| O-18 | Vector search | Matching runs in-process (numpy) for both stores; Atlas only stores vectors. Narrows D-11 (vector search not used for matching) so offline/in-memory and Mongo share one code path. Flagged for Danny | Research #4, D-23 |
+| O-19 | Embedder | Pluggable; default all-MiniLM-L6-v2 (thresholds tuned for it), deterministic hashing stand-in for tests/offline | Build box cannot download models |
