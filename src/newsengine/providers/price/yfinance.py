@@ -27,7 +27,8 @@ from newsengine.logging import get_logger
 from newsengine.market.calendar import MarketCalendar
 from newsengine.market.sessions import is_extended
 from newsengine.models import BarRes, PriceBar, PriceQuote, Session
-from newsengine.providers.base import Capability, check_quotes
+from newsengine.providers.base import Capability
+from newsengine.providers.price.common import check_quotes
 from newsengine.recording.recorder import Recorder
 from newsengine.reliability.errors import BadData, ProviderError, RateLimited, classify_http
 

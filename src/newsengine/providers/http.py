@@ -1,41 +1,28 @@
-"""The one httpx client factory every HTTP adapter uses (ARCH 7.1, 7.4) [D-14, O-32, O-45].
+"""httpx client factory and the one request helper every adapter uses (ARCH 7.1, 7.4).
 
-- Timeouts ``Timeout(10, connect=5)``.
-- A neutral ``User-Agent`` (EDGAR passes its declared one through ``user_agent``; the recorder
-  writes every User-Agent as ``NewsEngine <redacted>``).
-- With a :class:`Recorder`, every response is written by the event hook and every transport
-  exception (timeout, connect error) by :class:`RecordingTransport`, because httpx response
-  hooks do not fire on exceptions. Failures must be recorded so failover replays.
-- ``transport`` is injectable: a ``ReplayTransport`` for replay, or a respx mock in tests.
+- ``make_client``: ``Timeout(10, connect=5)``, a default ``User-Agent``, the recorder's event
+  hooks, and an injectable transport (respx in tests, ``ReplayTransport`` in replay).
+- ``fetch``: one request; transport exceptions and non-2xx answers become
+  ``reliability.errors`` (``classify_http``), and exceptions are recorded too, because httpx
+  response hooks do not fire when no response arrives.
 """
 
 from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime
+from typing import Any
+from weakref import WeakKeyDictionary
 
 import httpx
 
 from newsengine.config import Settings
 from newsengine.recording.recorder import Recorder
+from newsengine.reliability.errors import RateLimited, classify_http
 
 DEFAULT_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 DEFAULT_USER_AGENT = "NewsEngine/0.1"
-
-
-class RecordingTransport(httpx.AsyncBaseTransport):
-    """Wraps a transport and records requests that fail before a response exists."""
-
-    def __init__(self, inner: httpx.AsyncBaseTransport, recorder: Recorder) -> None:
-        self.inner = inner
-        self.recorder = recorder
-
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        try:
-            return await self.inner.handle_async_request(request)
-        except Exception as exc:
-            self.recorder.record_exception(request, exc)
-            raise
-
-    async def aclose(self) -> None:
-        await self.inner.aclose()
+_RECORDERS: WeakKeyDictionary[httpx.AsyncClient, Recorder] = WeakKeyDictionary()
 
 
 def make_client(
@@ -44,21 +31,56 @@ def make_client(
     recorder: Recorder | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     *,
-    user_agent: str | None = None,
-    timeout: httpx.Timeout = DEFAULT_TIMEOUT,
+    headers: Mapping[str, str] | None = None,
 ) -> httpx.AsyncClient:
-    """An ``httpx.AsyncClient`` for provider ``name``. ``settings`` is accepted so callers
-    hand over one object; only ``app.record`` is read (False turns the recorder off)."""
-    if settings is not None and not settings.app.record:
-        recorder = None
-    inner: httpx.AsyncBaseTransport = transport or httpx.AsyncHTTPTransport()
-    hooks = {}
-    if recorder is not None:
-        inner = RecordingTransport(inner, recorder)
-        hooks = recorder.event_hooks()
-    return httpx.AsyncClient(
-        transport=inner,
-        timeout=timeout,
-        headers={"User-Agent": user_agent or DEFAULT_USER_AGENT},
+    """An ``httpx.AsyncClient`` for provider ``name`` (``name`` is for logs and symmetry).
+
+    ``settings`` is accepted so a later phase can read per-provider options; secrets are never
+    put on the client here (adapters add their own auth headers per request).
+    """
+    del settings  # reserved (per-provider timeouts later); keeps one signature for P3 and P4
+    hooks = recorder.event_hooks() if recorder is not None else None
+    client = httpx.AsyncClient(
+        timeout=DEFAULT_TIMEOUT,
+        headers={"User-Agent": DEFAULT_USER_AGENT, **dict(headers or {})},
         event_hooks=hooks,
+        transport=transport,
+        follow_redirects=True,
     )
+    if recorder is not None:
+        _RECORDERS[client] = recorder
+    return client
+
+
+def _recorder_of(client: httpx.AsyncClient) -> Recorder | None:
+    return _RECORDERS.get(client)
+
+
+async def fetch(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    params: Mapping[str, Any] | None = None,
+    headers: Mapping[str, str] | None = None,
+    now: datetime | None = None,
+    min_retry_after: float | None = None,
+) -> httpx.Response:
+    """GET ``url``; return the 2xx response or raise a ``ProviderError``.
+
+    ``min_retry_after`` raises the back-off of a 429 to at least that many seconds (Google
+    News answers 429 with a CAPTCHA page and no useful ``Retry-After``).
+    """
+    request = client.build_request("GET", url, params=params, headers=headers)
+    try:
+        response = await client.send(request)
+    except httpx.HTTPError as exc:
+        recorder = _recorder_of(client)
+        if recorder is not None:
+            recorder.record_exception(request, exc)
+        raise classify_http(exc, now=now) from exc
+    if response.is_success:
+        return response
+    err = classify_http(response, now=now)
+    if isinstance(err, RateLimited) and min_retry_after is not None:
+        err = RateLimited(max(err.retry_after or 0.0, min_retry_after))
+    raise err

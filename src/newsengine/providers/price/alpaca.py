@@ -25,8 +25,11 @@ from newsengine.clock import Clock
 from newsengine.market.calendar import MarketCalendar
 from newsengine.market.sessions import is_extended
 from newsengine.models import BarRes, PriceBar, PriceQuote, ny_date
-from newsengine.providers.base import Capability, check_quotes
-from newsengine.reliability.errors import BadData, classify_http
+from newsengine.providers.base import Capability
+from newsengine.providers.http import fetch
+from newsengine.providers.parsing import parse_ts as _parse_any
+from newsengine.providers.price.common import check_quotes
+from newsengine.reliability.errors import BadData
 
 BASE_URL = "https://data.alpaca.markets"
 TIMEFRAMES = {"1m": "1Min", "5m": "5Min", "1h": "1Hour", "1d": "1Day"}
@@ -38,14 +41,10 @@ def parse_ts(value: Any) -> datetime:
     """RFC 3339 with up to nanoseconds (``2026-12-17T14:59:58.123456789Z``) -> aware UTC."""
     if not isinstance(value, str) or not value:
         raise BadData(f"alpaca: bad timestamp {value!r}")
-    text = _FRACTION.sub(r"\1", value.strip())
     try:
-        ts = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return _parse_any(_FRACTION.sub(r"\1", value.strip()), "rfc3339")
     except ValueError as exc:
         raise BadData(f"alpaca: bad timestamp {value!r}") from exc
-    if ts.tzinfo is None:
-        raise BadData(f"alpaca: naive timestamp {value!r}")
-    return ts
 
 
 class AlpacaPrice:
@@ -75,14 +74,13 @@ class AlpacaPrice:
         self.base_url = base_url.rstrip("/")
 
     async def _get(self, path: str, params: dict[str, str]) -> Any:
-        try:
-            resp = await self.client.get(
-                f"{self.base_url}{path}", params=params, headers=self._headers
-            )
-        except httpx.HTTPError as exc:
-            raise classify_http(exc, now=self.clock.now()) from exc
-        if resp.status_code != 200:
-            raise classify_http(resp, now=self.clock.now())
+        resp = await fetch(
+            self.client,
+            f"{self.base_url}{path}",
+            params=params,
+            headers=self._headers,
+            now=self.clock.now(),
+        )
         try:
             return resp.json()
         except ValueError as exc:

@@ -19,13 +19,20 @@ from newsengine.market.calendar import MarketCalendar
 from newsengine.providers.base import PriceProvider
 from newsengine.providers.http import make_client
 from newsengine.providers.price.alpaca import AlpacaPrice
+from newsengine.providers.price.common import check_quotes
 from newsengine.providers.price.finnhub import FinnhubPrice
 from newsengine.providers.price.yfinance import FetchFn, HistoryFn, YFinancePrice
 from newsengine.recording.recorder import Recorder
 
 log = get_logger(__name__)
 
-__all__ = ["AlpacaPrice", "FinnhubPrice", "YFinancePrice", "make_price_providers"]
+__all__ = [
+    "AlpacaPrice",
+    "FinnhubPrice",
+    "YFinancePrice",
+    "check_quotes",
+    "make_price_providers",
+]
 
 
 def _secret(settings: Settings, name: str) -> str | None:
@@ -47,6 +54,8 @@ def make_price_providers(
     cfg = settings.providers.price
     stale_s, ext_s = float(cfg.stale_after_s), float(cfg.extended_stale_after_s)
     rec = recorder_for or (lambda _name: None)
+    if not settings.app.record:  # D-14 switch: no recording at all
+        rec = lambda _name: None  # noqa: E731
     out: list[PriceProvider] = []
     for name in cfg.chain:
         if name == "finnhub":

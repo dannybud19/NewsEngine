@@ -23,8 +23,10 @@ from newsengine.clock import Clock
 from newsengine.market.calendar import MarketCalendar
 from newsengine.market.sessions import is_extended
 from newsengine.models import PriceBar, PriceQuote
-from newsengine.providers.base import Capability, check_quotes
-from newsengine.reliability.errors import BadData, ProviderError, classify_http
+from newsengine.providers.base import Capability
+from newsengine.providers.http import fetch
+from newsengine.providers.price.common import check_quotes
+from newsengine.reliability.errors import BadData, ProviderError
 
 BASE_URL = "https://finnhub.io/api/v1"
 
@@ -53,14 +55,13 @@ class FinnhubPrice:
         self.base_url = base_url.rstrip("/")
 
     async def _get(self, path: str, params: dict[str, str]) -> Any:
-        try:
-            resp = await self.client.get(
-                f"{self.base_url}{path}", params=params, headers={"X-Finnhub-Token": self._key}
-            )
-        except httpx.HTTPError as exc:
-            raise classify_http(exc, now=self.clock.now()) from exc
-        if resp.status_code != 200:
-            raise classify_http(resp, now=self.clock.now())
+        resp = await fetch(
+            self.client,
+            f"{self.base_url}{path}",
+            params=params,
+            headers={"X-Finnhub-Token": self._key},
+            now=self.clock.now(),
+        )
         try:
             return resp.json()
         except ValueError as exc:
