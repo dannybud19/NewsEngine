@@ -49,3 +49,19 @@ def _reset_structlog() -> Iterator[None]:
     that capture, later log calls would hit a closed file. Reset after every test."""
     yield
     structlog.reset_defaults()
+
+
+EMBEDDING_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "embeddings" / "minilm_merge_cases.json"
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """``needs_model`` tests are skipped offline (D-23): they run once the MiniLM fixture
+    vectors exist (scripts/gen_embedding_fixtures.py) or with ``NE_RUN_MODEL_TESTS=1``."""
+    if os.environ.get("NE_RUN_MODEL_TESTS") == "1" or EMBEDDING_FIXTURE.exists():
+        return
+    skip = pytest.mark.skip(
+        reason="needs_model: no embedding fixtures yet (run scripts/gen_embedding_fixtures.py)"
+    )
+    for item in items:
+        if "needs_model" in item.keywords:
+            item.add_marker(skip)

@@ -1,0 +1,136 @@
+"""Hard merge guards (BUILD_PLAN P5) [O-17, research 04 s6]."""
+
+from __future__ import annotations
+
+import pytest
+
+from newsengine.cluster.guards import (
+    Features,
+    counterparty,
+    direction,
+    fiscal_periods,
+    hard_conflict,
+    is_roundup,
+    money_conflict,
+    parse_money,
+    period_conflict,
+)
+from newsengine.models import Direction
+from newsengine.taxonomy import EventType
+from tests.unit.cluster.helpers import make_article
+
+E = EventType
+
+
+def _f(text: str, et: EventType | None = None) -> Features:
+    return Features.of_text(text, et)
+
+
+# research 04 section 6 table rows: (a, type a, b, type b, guard)
+CASES = [
+    (
+        "Nvidia beats estimates",
+        E.EARNINGS,
+        "Nvidia CFO resigns",
+        E.EXEC_EXIT,
+        "type",
+    ),
+    (
+        "Alphabet Q3 earnings beat estimates",
+        E.EARNINGS,
+        "Alphabet Q2 earnings beat estimates",
+        E.EARNINGS,
+        "period",
+    ),
+    (
+        "Microsoft to buy studio for $2 billion",
+        E.OTHER,
+        "Microsoft settles for $20 million",
+        E.OTHER,
+        "money",
+    ),
+    (
+        "Nvidia stock rises 3% in premarket trading",
+        E.PRICE_EXPLAINER,
+        "Nvidia stock falls 3% in premarket trading",
+        E.PRICE_EXPLAINER,
+        "direction",
+    ),
+    (
+        "Amazon in talks to buy Peloton",
+        E.MA_ACQUIRER,
+        "Amazon in talks to buy iRobot",
+        E.MA_ACQUIRER,
+        "counterparty",
+    ),
+]
+
+
+@pytest.mark.parametrize(("a", "ta", "b", "tb", "guard"), CASES)
+def test_each_guard_both_directions(
+    a: str, ta: EventType, b: str, tb: EventType, guard: str
+) -> None:
+    assert hard_conflict(_f(a, ta), _f(b, tb)) == guard
+    assert hard_conflict(_f(b, tb), _f(a, ta)) == guard
+    # and the same pair with itself never conflicts
+    assert hard_conflict(_f(a, ta), _f(a, ta)) is None
+
+
+def test_money_parsing_equivalence() -> None:
+    assert parse_money("$490M") == parse_money("$490 million") == parse_money("$0.49 billion")
+    assert parse_money("$490M") == [490_000_000.0]
+    assert parse_money("US$1,200 and $1.7bn") == [1200.0, 1_700_000_000.0]
+    assert parse_money("no dollars here, 94%") == []
+    assert not money_conflict([490e6], [500e6])  # within 5%
+    assert money_conflict([490e6], [600e6])
+    assert not money_conflict([], [1.0])
+
+
+def test_percent_alone_never_conflicts() -> None:
+    assert hard_conflict(_f("Nvidia up 3%"), _f("Nvidia up 4%")) is None
+    assert hard_conflict(_f("Nvidia stock up 3%"), _f("Nvidia stock up 4% at the close")) is None
+
+
+def test_fiscal_periods() -> None:
+    assert fiscal_periods("NVIDIA Q3 earnings") == {"Q3"}
+    assert fiscal_periods("fourth-quarter revenue") == {"Q4"}
+    assert fiscal_periods("first quarter of fiscal 2026") == {"Q1", "FY2026"}
+    assert fiscal_periods("FY26 outlook") == {"FY2026"}
+    assert fiscal_periods("2Q profit") == {"Q2"}
+    assert not period_conflict(frozenset({"Q3"}), frozenset({"Q3", "FY2026"}))
+    assert period_conflict(frozenset({"Q1", "FY2026"}), frozenset({"Q1", "FY2027"}))
+    assert not period_conflict(frozenset({"Q3"}), frozenset())
+
+
+def test_direction_only_for_price_move_style() -> None:
+    assert direction("Alphabet shares fall after DOJ ruling") is Direction.DOWN
+    assert direction("Alphabet stock drops") is Direction.DOWN
+    assert direction("Nvidia stock rises 3%") is Direction.UP
+    assert direction("Nvidia beats as data center revenue jumps 94%") is None
+    assert direction("Microsoft raises dividend") is None
+    assert direction("Shares rise, then fall") is Direction.UP
+
+
+def test_counterparty() -> None:
+    assert counterparty("Amazon is in talks to buy Peloton, sources say") == "peloton"
+    assert counterparty("Amazon to acquire iRobot for $1.7 billion") == "irobot"
+    assert counterparty("Nvidia to invest $5 billion in Intel") == "intel"
+    assert counterparty("Alphabet agrees to be acquired by Apple's rival") == "apple"
+    assert counterparty("Microsoft to buy gaming studio for $2 billion") is None
+    assert counterparty("Microsoft cuts guidance") is None
+
+
+def test_generic_types_never_type_conflict() -> None:
+    assert hard_conflict(_f("a", E.OTHER), _f("b", E.EARNINGS)) is None
+    assert hard_conflict(_f("a", E.OPINION), _f("b", E.EXEC_EXIT)) is None
+    assert hard_conflict(_f("a", None), _f("b", E.EXEC_EXIT)) is None
+
+
+def test_roundup_guard_and_detection() -> None:
+    r = make_article("5 stocks to watch this week: Nvidia, Microsoft", ["MSFT", "NVDA"])
+    single = make_article("Nvidia beats estimates")
+    assert is_roundup(r)
+    assert is_roundup(make_article("Nvidia, Apple and Amazon rally", ["AAPL", "AMZN", "NVDA"]))
+    assert not is_roundup(single)
+    assert hard_conflict(r, single) == "roundup"
+    assert hard_conflict(single, r) == "roundup"
