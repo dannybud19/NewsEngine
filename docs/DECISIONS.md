@@ -1,0 +1,35 @@
+# Decision log
+
+Every decision, who made it, and why. `D-xx` = decided by Danny in the planning chat (17 Dec 2026). `O-xx` = decided by the orchestrator overnight, each cross-checked by the consultant.
+
+## Decisions from Danny
+
+| ID | Area | Decision |
+|---|---|---|
+| D-01 | Scope | MVP watches 5 US stocks: NVDA, AAPL, MSFT, GOOGL, AMZN (configurable). Company news and price moves only |
+| D-02 | Priority | Availability over latency. Must be usable any time; never a blank screen. Slightly stale beats broken |
+| D-03 | Cost | Free tiers only for data. No subscriptions for the MVP |
+| D-04 | Usage pattern | Engine pulls on its own schedule in the background; the user only reads saved state (10 to 50 reads a day costs no API calls) |
+| D-05 | Availability | At least two data sources per data type with automatic failover; last known state always cached |
+| D-06 | Price trigger | Plain percentage move, default 4%, configurable. Not a per-stock volatility measure (for now) |
+| D-07 | Cause trigger | Judge news by type (earnings, CEO exit, lawsuit, takeover, government ban...) plus how many outlets pick it up quickly. Strongest alert = heavy news + an early price move together. Do not try to predict price |
+| D-08 | Early bar | A smaller early move (around 1.5%) only counts when heavy news lands too |
+| D-09 | Hosting | Runs on the laptop for the MVP; must be easy to move to cloud later: Docker + config file, no hardcoded keys |
+| D-10 | Offline digest | On wake / restart, backfill what was missed and produce a "while you were away" digest (top items) |
+| D-11 | Storage | MongoDB (Danny has Atlas). Time series for prices, documents for news, vector search for dedupe |
+| D-12 | Retention | Full detail for 2 weeks, then progressively less detail at 1, 3, 6, 12 months. Source links kept forever at every age |
+| D-13 | Summariser | Claude Sonnet via API (Danny's ~$100 credits), only for events that pass the trigger, ~20 calls/day |
+| D-14 | Testing | Record everything; replay recorded days to tune triggers |
+| D-15 | Output (no UI yet) | Local FastAPI API with a live event stream (for the future notch UI) + a terminal feed |
+| D-16 | Extended hours | Track pre-market and after-hours, label moves as extended |
+| D-17 | Quiet hours | Default to UK work hours, configurable; outside them, items roll into the digest instead of interrupting |
+| D-18 | Stack | Python + FastAPI (Danny's usual backend) |
+| D-19 | Process | Research first (many agents), research continues throughout. Each phase: planner, builder, reviewer are separate agents. No phase moves on until review passes and tests pass. Consultant cross-checks the orchestrator |
+| D-20 | GitHub | Coordinate through issues and PRs; frequent checkpoint commits; PRs self-merged into main only after reviewer approval, tests run at every review |
+| D-21 | Understanding | Every PR includes a plain "what was built, why, how" so Danny can catch up in the morning |
+| D-22 | After MVP | Harden and test only until Saturday. No new features |
+| D-23 | Offline build | Live price streams and MongoDB are unreachable from the cloud build box: build against recorded/fake data and a stand-in DB; Danny connects real sources himself |
+
+## Orchestrator decisions
+
+(Added below as they are made.)
