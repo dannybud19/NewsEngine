@@ -54,4 +54,3 @@ def story(
         confidence=confidence,
         follows=follows,
     )
-

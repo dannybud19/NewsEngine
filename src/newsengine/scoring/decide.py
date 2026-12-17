@@ -232,13 +232,9 @@ class Decider:
             for lvl in self.ladder
             if lvl in tr.confirmed and abs(move) >= self._threshold(lvl, ps.extended)
         ]
-        mine = [
-            s for s in stories if s.ticker.upper() == ticker and s.status is StoryStatus.OPEN
-        ]
+        mine = [s for s in stories if s.ticker.upper() == ticker and s.status is StoryStatus.OPEN]
         verdicts = {s.id: judge(s, self.cfg, stories) for s in mine}
-        story = self.attached_story(
-            ticker, now, mine, heavy_since=ps.ref_time, verdicts=verdicts
-        )
+        story = self.attached_story(ticker, now, mine, heavy_since=ps.ref_time, verdicts=verdicts)
         low = ps.extended or ps.confidence is Confidence.LOW
         base = dict(
             ticker=ticker,
