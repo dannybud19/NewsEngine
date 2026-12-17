@@ -1,0 +1,72 @@
+"""FastAPI application factory (ARCH 13, 16) [D-15, O-05, O-07, O-29].
+
+``create_app(settings, engine=None, clock=None, store=None)``:
+
+- with no engine, the lifespan builds one (``Engine.build`` with the in-memory store, the
+  snapshot and the SQLite event log under ``app.state_dir``) and starts and stops it;
+- with an injected engine the lifespan leaves it alone unless ``manage_engine=True`` (the
+  CLI builds the engine itself, then hands it over).
+
+The server binds ``api.host`` (127.0.0.1 on the laptop, O-05); only Docker sets 0.0.0.0 inside
+the container, published on 127.0.0.1 by compose (O-29, P8b). No auth on localhost (D-09).
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from newsengine import __version__
+from newsengine.api.routes import router
+from newsengine.api.views import Views
+from newsengine.clock import Clock, SystemClock
+from newsengine.config import Settings
+from newsengine.engine.pipeline import Engine
+from newsengine.store.base import Store
+from newsengine.store.memory import InMemoryStore
+
+
+def create_app(
+    settings: Settings,
+    *,
+    engine: Engine | None = None,
+    clock: Clock | None = None,
+    store: Store | None = None,
+    manage_engine: bool | None = None,
+) -> FastAPI:
+    manage = engine is None if manage_engine is None else manage_engine
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        eng = app.state.engine
+        if eng is None:
+            eng = Engine.build(
+                settings,
+                clock or SystemClock(),
+                store or InMemoryStore(),
+                state_dir=settings.app.state_dir,
+            )
+            app.state.engine = eng
+            app.state.views = Views(eng)
+        if manage:
+            await eng.start()
+        try:
+            yield
+        finally:
+            if manage:
+                await eng.stop()
+
+    app = FastAPI(
+        title="NewsEngine",
+        version=__version__,
+        lifespan=lifespan,
+        docs_url="/docs",
+        redoc_url=None,
+    )
+    app.state.engine = engine
+    app.state.views = Views(engine) if engine is not None else None
+    app.state.settings = settings
+    app.include_router(router)
+    return app
