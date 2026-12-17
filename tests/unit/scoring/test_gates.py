@@ -505,3 +505,91 @@ def test_overnight_earnings_carry_over() -> None:
     step = g.apply(news("MSFT", "earn", later, move=7.2), later)
     assert step.action == "new" and step.alert is not None
     assert step.alert.tier is Tier.INTERRUPT
+
+
+# ------------------------------------------------------------------ review #18 fixes
+
+
+def test_news_alert_with_big_move_exempt_from_caps() -> None:
+    """Review #18 item 2: a >=7% move is cap-exempt whatever the candidate's origin."""
+    g = bare_gates()
+    t = et(2026, 12, 17, 5, 0)
+    push(g, "AAPL", t)
+    push(g, "MSFT", t + 5 * M)
+    big = g.apply(news("NVDA", "n7", t + 10 * M, move=-7.4), t + 10 * M)
+    assert big.alert is not None and big.alert.tier is Tier.INTERRUPT
+    assert big.alert.hourly_cap_exempt
+    small = g.apply(news("GOOGL", "n2", t + 11 * M, move=2.0), t + 11 * M)
+    assert small.alert is not None and small.alert.tier is Tier.DIGEST_PRIORITY
+
+
+async def test_rearm_survives_restart() -> None:
+    """Review #18 item 3: 4% alert, dip to 2% (re-arm), restart at 3.5%, rise to 4.6%."""
+    store = InMemoryStore()
+    rig = make_rig()
+    price_path(rig, "NVDA", T, [4.2, 4.2, 4.2])
+    for r in rig.new():
+        assert r.alert is not None and await store.add_alert(r.alert)
+    dip = T + 70 * M
+    rig.book.update(
+        quote(102.0, dip, pc=100.0, pc_date=CAL.previous_regular_close(dip).date(), ticker="NVDA")
+    )
+    state = rig.book.state("NVDA", dip)
+    assert await rig.gates.observe_persist("NVDA", state, dip, store) is True
+    assert rig.gates.ladders["NVDA"].arm == 1
+    restart = dip + 5 * M
+    fresh = AlertGates(rig.cfg, rig.gates.quiet, CAL, rig.clock, peers=lambda: dict(rig.states))
+    await fresh.rebuild(store, restart)
+    assert fresh.ladders["NVDA"].arm == 1
+    rig.gates, rig.decider = fresh, Decider(rig.cfg, CAL)
+    price_path(rig, "NVDA", restart, [3.5, 4.6, 4.6, 4.6])
+    assert len(rig.pushes()) == 2
+    assert rig.pushes()[-1].alert is not None and rig.pushes()[-1].alert.arm == 1
+
+
+def test_rebuild_keeps_snapshot_arm() -> None:
+    g = bare_gates()
+    first = push(g, "NVDA", T)
+    assert first.alert is not None
+    assert g.observe("NVDA", price_state("NVDA", 2.0, T + 5 * M), T + 5 * M) is True
+    assert g.observe("NVDA", price_state("NVDA", 2.0, T + 6 * M), T + 6 * M) is False
+    snap = g.state_snapshot()
+    g2 = bare_gates()
+    g2.restore(snap)
+    g2.rebuild_from_alerts([first.alert], DAY)
+    assert g2.ladders["NVDA"].arm == 1
+    # a record for another day is ignored
+    rec = g.arm_record(T)
+    assert AlertGates.arms_from_record(rec, DAY) == {"NVDA": 1}
+    assert AlertGates.arms_from_record(rec, DAY + timedelta(days=1)) == {}
+    assert AlertGates.arms_from_record(None, DAY) == {}
+
+
+def test_one_deferred_row_per_story_across_dst_reset() -> None:
+    """Review #18 item 4: outside the window a story keeps one DIGEST_PRIORITY row until the
+    next digest, also across the 04:00 ET reset, which is 08:00 London in the DST-mismatch
+    weeks (US on EDT from 14 Mar 2027, UK on GMT until 28 Mar 2027)."""
+    g = bare_gates()
+    night = uk(2027, 3, 16, 20, 30)  # 16:30 ET, after-hours earnings
+    kw = {"kind": AlertKind.NEWS_AND_MOVE, "story_id": "earn", "event_type": "earnings"}
+    r1 = g.apply(cand("MSFT", at=night, move=4.5, level=4, **kw), night)
+    assert r1.action == "new" and r1.alert is not None
+    assert r1.alert.tier is Tier.DIGEST_PRIORITY and r1.alert.deferred
+    later = uk(2027, 3, 16, 22, 0)
+    r2 = g.apply(cand("MSFT", at=later, move=7.4, level=7, **kw), later)
+    assert r2.action == "update" and r2.alert is not None and r2.alert.id == r1.alert.id
+    assert r2.alert.ladder_level == 7 and r2.alert.move_pct == 7.4  # highest step kept
+    reset = uk(2027, 3, 17, 8, 1)  # 04:01 ET: new session day, still before work hours
+    assert CAL.session_day(reset).isoformat() == "2027-03-17"
+    assert g.quiet.is_quiet(reset)
+    r3 = g.apply(cand("MSFT", at=reset, move=6.8, level=4, **kw), reset)
+    assert r3.action == "update" and r3.alert is not None and r3.alert.id == r1.alert.id
+    assert r3.alert.move_pct == 7.4
+    assert [a.id for a in g.story_alerts.values()] == [r1.alert.id]  # one digest row
+    # once the digest window opens, normal rules apply again
+    work = uk(2027, 3, 17, 9, 30)
+    g.mark_digested("earn", 7, uk(2027, 3, 17, 9, 0))
+    same = g.apply(cand("MSFT", at=work, move=7.5, level=7, **kw), work)
+    assert same.action == "update"  # digested at 7%: needs the next step
+    r4 = g.apply(cand("MSFT", at=work + 5 * M, move=10.6, level=10, **kw), work + 5 * M)
+    assert r4.action == "new" and r4.alert is not None and r4.alert.tier is Tier.INTERRUPT
