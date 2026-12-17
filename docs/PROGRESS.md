@@ -9,7 +9,7 @@ Resume point for every check-in. Newest status at the top of the log.
 | 0 | Repo bootstrap and decision log | done |
 | 1 | Research swarm | done (9/9) + consultant review 1 answered (#10) |
 | 2 | Research synthesis + architecture + phased build plan (consultant-checked) | done (reviews #10, #11 answered) |
-| 3+ | Build phases P1, P2, P3/P4/P6a/P7, P5, P6b, P8a, P8b/P9a, P9b (docs/BUILD_PLAN.md) | P1-P7, P6b, P8a merged (#20: runnable engine + REST + demo); P8b merged (#21); P9a in fix round (#22); P9b Mongo building |
+| 3+ | Build phases P1, P2, P3/P4/P6a/P7, P5, P6b, P8a, P8b/P9a, P9b (docs/BUILD_PLAN.md) | P1-P7, P6b, P8a merged (#20: runnable engine + REST + demo); P8b #21 and P9a #22 merged (857 tests); P9b Mongo building (last core phase) |
 | last | Hardening and tests until Saturday | pending |
 
 ## Log
@@ -26,3 +26,4 @@ Resume point for every check-in. Newest status at the top of the log.
 - 08:20 UK: P6b (#19) approved after 3 review rounds and merged. P8a engine runtime + REST started.
 - 10:00 UK: P8a (#20) approved after 4 review rounds (Finnhub call counting, wake while offline, catch-up never blocks live alerts, gap news kept) and merged. `make demo` runs a recorded day end to end. P8b (SSE, feed, Docker) and P9a (replay) started.
 - 10:45 UK: P8b (#21) approved first time (stress-tested stream: 450 resumes under load, no gaps or duplicates) and merged. P9a fixing metrics bug. P9b started.
+- 11:10 UK: P9a (#22) approved after 3 rounds (metrics credit fix, strict labels, env isolation) and merged. Only P9b remains in the core build.
