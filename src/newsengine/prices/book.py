@@ -39,9 +39,11 @@ from newsengine.logging import get_logger
 from newsengine.market.calendar import SESSION_DAY_START, MarketCalendar, ny_datetime
 from newsengine.market.sessions import is_extended
 from newsengine.models import (
+    BarRes,
     Confidence,
     Freshness,
     LatestPrice,
+    PriceBar,
     PriceQuote,
     ReferenceType,
     Session,
@@ -166,8 +168,9 @@ class PriceBook:
         st.ref_mismatch = False
 
     def _note_own_close(self, st: _Ticker, q: PriceQuote) -> None:
-        if q.session is not Session.REGULAR:
-            return
+        """Our own close = the last print stamped inside the 5 min before the regular close,
+        judged by the provider timestamp, so the official 16:00 print fetched a minute after
+        the bell (session POST at fetch time) counts too [review #16 item 7]."""
         d = ny_date(q.observed_at)
         hours = self.calendar.regular_hours(d)
         if hours is None:
@@ -184,11 +187,24 @@ class PriceBook:
     def seed_close(
         self, ticker: str, close_date: date, price: float, source: str = OWN_SOURCE
     ) -> None:
-        """A close we already hold for ``close_date`` (1d bar from the store or snapshot)."""
+        """A regular-session close we already hold for ``close_date`` (snapshot, or a provider
+        1d bar via :meth:`seed_close_bar`). Never feed it a 1d bar from ``prices.rollup``: its
+        ``c`` is the last tick of the whole day, after-hours included."""
         hours = self.calendar.regular_hours(close_date)
         if hours is None:
             raise ValueError(f"{close_date} is not a trading day")
         self._get(ticker).own_closes[close_date] = (price, hours[1], source)
+
+    def seed_close_bar(self, bar: PriceBar) -> None:
+        """Seed from a provider daily bar. Only ``res=1d`` bars marked ``session=REGULAR``
+        are accepted; rollup 1d bars always carry ``session=None`` and are refused, so an
+        after-hours tick can never become the reference close [review #16 item 8]."""
+        if bar.res is not BarRes.D1 or bar.session is not Session.REGULAR:
+            raise ValueError(
+                f"only regular-session 1d provider bars can seed a close, got "
+                f"{bar.res.value}/{bar.session}"
+            )
+        self.seed_close(bar.symbol, ny_date(bar.t), bar.c, source=f"bar:{bar.symbol}")
 
     # ------------------------------------------------------------ reference close [O-39]
     def pin_reference(
@@ -231,7 +247,7 @@ class PriceBook:
                     dated=pinned.price,
                     source=pinned.source,
                 )
-            st.ref = pinned
+            self._set_ref(st, pinned)
             log.info(
                 "price.ref_pinned",
                 ticker=ticker,
@@ -247,7 +263,7 @@ class PriceBook:
         if not undated:
             return None
         c = undated[0]
-        st.ref = PinnedRef(c.price, close_t, c.source, True, session_day)
+        self._set_ref(st, PinnedRef(c.price, close_t, c.source, True, session_day))
         log.warning(
             "price.ref_provisional",
             ticker=ticker,
@@ -256,6 +272,17 @@ class PriceBook:
             source=c.source,
         )
         return st.ref
+
+    def _set_ref(self, st: _Ticker, ref: PinnedRef) -> None:
+        """A new reference invalidates everything measured against the old one: confirm
+        counters and confirmed levels restart, and the high-water move is recomputed from
+        the current price only [review #16 item 2, O-39, O-50]."""
+        if st.ref == ref:
+            return
+        st.ref = ref
+        st.streaks.clear()
+        st.confirmed.clear()
+        st.high_water = 0.0 if st.last is None else pct(st.last.price, ref.price)
 
     def _cross_check(
         self, st: _Ticker, ticker: str, pinned: PinnedRef, dated: Sequence[RefCandidate]
@@ -298,13 +325,16 @@ class PriceBook:
         day = self.calendar.session_day(now)
         self._roll_day(st, day)
         self._note_own_close(st, quote)
-        newer = st.last is None or quote.observed_at >= st.last.observed_at
-        if newer:
+        # only a newer provider timestamp is a new observation: a repeated (frozen) or older
+        # quote never counts as a confirm poll [review #16 item 4]
+        newer = st.last is None or quote.observed_at > st.last.observed_at
+        if newer or (st.last is not None and quote.observed_at == st.last.observed_at):
             st.last = quote
             self._remember(st, quote.observed_at, quote.price)
         ref = self.pin_reference(quote.ticker, day, self.candidates_from(quote))
-        if ref is not None and st.last is not None:
-            self._confirm(st, pct(st.last.price, ref.price), now)
+        if ref is not None and st.last is not None and newer:
+            extended = is_extended(self.calendar.session_at(now))
+            self._confirm(st, pct(st.last.price, ref.price), quote.observed_at, extended)
         return self.state(quote.ticker, now)
 
     def _remember(self, st: _Ticker, t: datetime, price: float) -> None:
@@ -319,11 +349,12 @@ class PriceBook:
             del st.times[:cut]
             del st.prices[:cut]
 
-    def _confirm(self, st: _Ticker, move: float, now: datetime) -> None:
+    def _confirm(self, st: _Ticker, move: float, t: datetime, extended: bool) -> None:
+        """``t`` is the provider timestamp: the PRE/POST 3-minute span is measured on it."""
+        now = t
         if abs(move) > abs(st.high_water):
             st.high_water = move
         sign = 1 if move >= 0 else -1
-        extended = is_extended(self.calendar.session_at(now))
         for level in self.ladder:
             if abs(move) < level:
                 st.streaks.pop(level, None)
@@ -376,13 +407,27 @@ class PriceBook:
             return Freshness.STALE
         return Freshness.DEAD
 
+    def current_ref(self, ticker: str, now: datetime) -> PinnedRef | None:
+        """The pin for ``now``'s session day, or None. A previous day's pin is never used for
+        a later day [review #16 item 1, O-39, O-50]: at 04:00 ET before the first poll, or
+        when the day's first quotes bring nothing usable, there is no reference (move_day
+        None, confidence low) until our own close or a dated close pins it."""
+        st = self._get(ticker)
+        day = self.calendar.session_day(now)
+        if st.ref is not None and st.ref.session_day == day:
+            return st.ref
+        if st.day is None or day > st.day:  # moving forward: try our own close for that day
+            self._roll_day(st, day)
+            return self.pin_reference(ticker, day, [])
+        return None
+
     def state(self, ticker: str, now: datetime | None = None) -> PriceState:
         st = self._get(ticker)
         now = self._now(now, st)
         session = self.calendar.session_at(now)
         extended = is_extended(session)
         last = st.last
-        ref = st.ref
+        ref = self.current_ref(ticker, now)
         age = None if last is None else max(0.0, (now - last.observed_at).total_seconds())
         move = None if last is None or ref is None else pct(last.price, ref.price)
         low = (
