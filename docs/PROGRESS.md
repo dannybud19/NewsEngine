@@ -15,3 +15,4 @@ Resume point for every check-in. Newest status at the top of the log.
 ## Log
 
 - 2026-12-17 02:05 UK: Danny said execute. Repo bootstrapped, check-ins scheduled every 30 min, research swarm starting.
+- 02:10 UK: 9 research agents launched (issues #1 to #9). Waiting for results.
