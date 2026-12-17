@@ -56,3 +56,22 @@ Every decision, who made it, and why. `D-xx` = decided by Danny in the planning 
 | O-19 | Embedder | Pluggable; default all-MiniLM-L6-v2 (thresholds tuned for it), deterministic hashing stand-in for tests/offline | Build box cannot download models |
 | O-20 | Price sources | Chain: Finnhub /quote (primary, 60 s) -> Alpaca IEX snapshots (secondary, 08:00-17:00 ET) -> yfinance (extended hours, 5 min, backoff) -> Twelve Data (emergency). Poll 04:00-20:00 ET weekdays; cached state otherwise. Previous close cross-checked daily across two sources | Research #1, D-03, D-05, D-16 |
 | O-21 | Extended-hours data gap | Free extended-hours coverage is weak; extended moves are labelled and treated as lower confidence. Needs a live Finnhub check in US pre-market by Danny | Research #1 |
+
+## Revisions after consultant review 1 (issue #10)
+
+Where a revision conflicts with an earlier row, the revision wins.
+
+| ID | Revises | Decision |
+|---|---|---|
+| O-22 | O-18 | Restores D-11: `Store.similar()`; `MongoStore` uses Atlas `$vectorSearch` filtered by ticker and time, `InMemoryStore` uses numpy; thresholds and merge guards shared in Python; contract test asserts both stores return the same candidates |
+| O-23 | O-13, O-17 | One `taxonomy.py` enum for event types and one `count_outlets()`: 30-minute pickup window, PR wires raise confidence but add no outlet weight, roundup = mentions 3 or more watched tickers |
+| O-24 | O-13 | Price ladder steps (7%, 10%) bypass the per-ticker cooldown; a market-wide move (3+ watched tickers same direction within 10 min) sends one grouped alert instead of hitting the hourly cap; % move always measured against the previous official regular-session close, stored on each alert with `reference_type` |
+| O-25 | O-12 | Mongo outage plan: local snapshot of last known state plus a local write-ahead log (SQLite) that drains to Mongo on recovery; the event bus never awaits Mongo; test simulates a 1-hour outage |
+| O-26 | O-08 | Simplified: ordered provider chain + circuit breaker + quota counters; failover also triggers on stale data (provider timestamp too old); news pulls from the top 2 providers (D-07 needs outlet counts); price disagreement between sources marks the alert low-confidence. No weighted health scoring |
+| O-27 | O-04 | Haiku classifier dropped from the MVP; v2 idea |
+| O-28 | O-03 | Also cap Claude calls at 30/day (D-13 expects ~20); only interrupt and digest-headline events call Claude |
+| O-29 | O-05 | In Docker the server binds 0.0.0.0 inside the container and is published to 127.0.0.1 on the host only |
+| O-30 | O-06/O-07 | Clock sleeps are always chunked to 5 s or less, including in the injected clock |
+| O-31 | O-19 | Wording fix: clustering thresholds are untuned starting points, to be calibrated by replay |
+| O-32 | gaps | MVP must also include: split/reverse-split sanity guard (ignore >=40% move without corroborating news until confirmed), GOOG/GOOGL/Alphabet/Google alias map, `stale`/`as_of` in API, API keys stripped from recordings, quiet-hours digest delivered at the start of work hours and on wake, reject timestamps more than 5 min in the future, store headline + snippet + URL only (no full article text) |
+| O-33 | O-14 kept, flagged | Keeps "confirmed critical news interrupts before a move" (Danny said in the planning chat he would prioritise the cause), behind config `critical_news_interrupts` default on. Flagged for Danny |
