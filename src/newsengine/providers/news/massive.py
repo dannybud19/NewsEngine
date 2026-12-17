@@ -20,9 +20,9 @@ import httpx
 
 from newsengine.clock import Clock
 from newsengine.models import NewsItem
-from newsengine.news.normalise import parse_ts, trim_snippet
 from newsengine.providers.base import Capability
 from newsengine.providers.http import fetch
+from newsengine.providers.parsing import parse_ts, trim_snippet
 from newsengine.reliability.errors import BadData
 
 BASE_URL = "https://api.massive.com"

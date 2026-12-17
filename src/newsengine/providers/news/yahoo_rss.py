@@ -15,10 +15,10 @@ import httpx
 
 from newsengine.clock import Clock
 from newsengine.models import NewsItem
-from newsengine.news.normalise import trim_snippet
 from newsengine.providers.base import Capability
 from newsengine.providers.http import fetch
 from newsengine.providers.news._feeds import parse_feed
+from newsengine.providers.parsing import trim_snippet
 
 FEED_URL = "https://feeds.finance.yahoo.com/rss/2.0/headline"
 

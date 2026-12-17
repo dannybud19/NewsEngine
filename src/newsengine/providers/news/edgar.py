@@ -25,10 +25,10 @@ import httpx
 from newsengine.clock import Clock
 from newsengine.logging import get_logger
 from newsengine.models import NewsItem
-from newsengine.news.normalise import parse_ts
 from newsengine.providers.base import Capability
 from newsengine.providers.http import fetch
 from newsengine.providers.news._feeds import FeedEntry, parse_feed
+from newsengine.providers.parsing import parse_ts
 from newsengine.reliability.errors import BadData
 from newsengine.taxonomy import (
     EIGHT_K_ITEM_MAP,

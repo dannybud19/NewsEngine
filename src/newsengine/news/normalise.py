@@ -16,18 +16,29 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
-from email.utils import parsedate_to_datetime
+from datetime import date, timedelta
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 from newsengine.clock import Clock
 from newsengine.logging import get_logger
 from newsengine.models import Article, NewsItem, provider_key, sha1_hex, title_key_for, url_key_for
+from newsengine.providers.parsing import SNIPPET_MAX, parse_ts, trim_snippet
 from newsengine.taxonomy import PRIMARY_CONFIDENCE, EventType
 
 log = get_logger(__name__)
 
-SNIPPET_MAX = 400
+__all__ = [
+    "SNIPPET_MAX",
+    "TitleFlags",
+    "canonical_url",
+    "normalise_title",
+    "parse_ts",
+    "title_key",
+    "to_article",
+    "trim_snippet",
+    "url_key",
+]
+
 ONE_LINE_MAX = 200
 MAX_FUTURE = timedelta(minutes=5)  # O-32
 MAX_FIRST_SIGHT_AGE = timedelta(hours=72)  # research 04 s8: older on first sight -> seen_at
@@ -238,68 +249,6 @@ def wire_credit(text: str | None) -> str | None:
         return None
     m = _CREDIT.match(text)
     return _CREDIT_OUTLET.get(m.group(1).lower()) if m else None
-
-
-def trim_snippet(text: str | None, limit: int = SNIPPET_MAX) -> str | None:
-    """Plain text, whitespace collapsed, at most ``limit`` chars (cut on a word boundary)."""
-    if not text:
-        return None
-    t = re.sub(r"<[^>]+>", " ", text)
-    t = _WS.sub(" ", unicodedata.normalize("NFKC", t)).strip()
-    if not t:
-        return None
-    if len(t) <= limit:
-        return t
-    cut = t[: limit - 1]
-    space = cut.rfind(" ")
-    if space > limit // 2:
-        cut = cut[:space]
-    return cut.rstrip() + "\u2026"
-
-
-# ------------------------------------------------------------------ timestamps
-
-_AV = re.compile(r"^\d{8}T\d{4}(\d{2})?$")
-
-
-def _aware(dt: datetime) -> datetime:
-    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
-
-
-def parse_ts(value: str | int | float | datetime, fmt_hint: str | None = None) -> datetime:
-    """Parse a provider timestamp to tz-aware UTC.
-
-    Hints: ``unix`` (seconds, ms detected), ``rfc3339``, ``rfc822``, ``av`` (Alpha Vantage
-    ``YYYYMMDDTHHMMSS``, UTC). Without a hint the format is detected. Naive values are taken
-    as UTC (every provider we use documents UTC). Raises ``ValueError`` when unparseable.
-    """
-    if isinstance(value, datetime):
-        return _aware(value)
-    if fmt_hint == "unix" or isinstance(value, int | float):
-        n = float(value)
-        if n > 1e11:  # milliseconds
-            n /= 1000.0
-        return datetime.fromtimestamp(n, tz=UTC)
-    text = str(value).strip()
-    if not text:
-        raise ValueError("empty timestamp")
-    if fmt_hint == "av" or _AV.match(text):
-        fmt = "%Y%m%dT%H%M%S" if len(text) == 15 else "%Y%m%dT%H%M"
-        return datetime.strptime(text, fmt).replace(tzinfo=UTC)
-    if text.isdigit():
-        return parse_ts(int(text), "unix")
-    if fmt_hint == "rfc822" or (text[:3].isalpha() and "," in text[:5]):
-        try:
-            return _aware(parsedate_to_datetime(text))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"bad RFC 822 timestamp {text!r}") from exc
-    try:
-        return _aware(datetime.fromisoformat(text.replace("Z", "+00:00")))
-    except ValueError:
-        try:
-            return _aware(parsedate_to_datetime(text))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"unparseable timestamp {text!r}") from exc
 
 
 # ------------------------------------------------------------------ article

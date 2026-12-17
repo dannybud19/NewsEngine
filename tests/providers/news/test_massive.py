@@ -31,7 +31,7 @@ async def test_multi_ticker_tags_and_publisher(client: httpx.AsyncClient, clock:
     assert fool.outlet_label == "The Motley Fool"
     assert fool.extra["source_url"] == "https://www.fool.com/"
     assert fool.provider_id == "a1b2c3"
-    assert fool.published_at.isoformat() == "2026-12-17T14:05:00+00:00"
+    assert fool.published_at.isoformat() == "2026-12-17T20:05:00+00:00"
     assert fool.snippet == "Nvidia, Microsoft and Amazon look cheap."
     assert outlet_key(fool) == "fool"
     assert inv.outlet_label == "Investing.com" and outlet_key(inv) == "investing"

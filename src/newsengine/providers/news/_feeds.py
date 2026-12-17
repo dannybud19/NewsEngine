@@ -9,7 +9,7 @@ from typing import Any
 
 import feedparser
 
-from newsengine.news.normalise import parse_ts
+from newsengine.providers.parsing import parse_ts
 from newsengine.reliability.errors import BadData
 
 
