@@ -70,13 +70,23 @@ def test_worked_examples() -> None:
 
 
 def test_critical_requires_confirmation() -> None:
-    headline_only = story(E.GOV_ACTION, outlets=("reuters", "bloomberg"), confidence=0.85)
+    outlets = ("reuters", "marketwatch", "fortune")
+    headline_only = story(E.GOV_ACTION, outlets=outlets, confidence=0.85)
     n = n_of(headline_only)
     assert is_heavy(n, CFG)
-    assert not is_critical(headline_only, n, CFG)  # confidence 0.85 < 0.9
-    with_8k = story(E.GOV_ACTION, outlets=("reuters", "bloomberg"), primary=True)
+    assert not is_critical(headline_only, n, CFG)  # confidence 0.85 < 0.9, one newsroom
+    with_8k = story(E.GOV_ACTION, outlets=outlets, primary=True)
     assert story_confidence(with_8k) == pytest.approx(0.95)
     assert is_critical(with_8k, n_of(with_8k), CFG)
+
+
+def test_two_newsrooms_confirm_but_never_a_rumour() -> None:
+    both = story(E.GOV_ACTION, outlets=("reuters", "bloomberg"), confidence=0.85)
+    assert story_confidence(both) == pytest.approx(0.9)
+    assert is_critical(both, n_of(both), CFG)
+    rumour = story(E.TAKEOVER_TARGET, outlets=("reuters", "bloomberg"), confidence=0.595)
+    assert story_confidence(rumour) == pytest.approx(0.595)
+    assert not is_critical(rumour, n_of(rumour), CFG)
 
 
 def test_critical_needs_primary_or_two_tier1() -> None:

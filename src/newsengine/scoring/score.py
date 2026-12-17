@@ -29,6 +29,7 @@ from newsengine.news.outlets import velocity
 from newsengine.taxonomy import PRIMARY_CONFIDENCE, SPEC, EventType, TypeSpec
 
 DEFAULT_CONFIDENCE = 0.85  # a headline rule match, when the clusterer has no value yet
+CORROBORATED_CONFIDENCE = 0.9  # two major newsrooms, unhedged headline match
 NOVELTY_NEW = 1.0
 NOVELTY_FOLLOW_UP = 0.3
 NOVELTY_EARNINGS_FOLLOW_UP = 0.5
@@ -36,11 +37,21 @@ FOLLOW_UP_LOOKBACK = timedelta(days=7)
 EARNINGS_FIRST_HOUR = timedelta(hours=1)
 
 
-def story_confidence(story: Story) -> float:
-    """Type confidence of the story, at least 0.95 when a primary source confirms it."""
+def story_confidence(story: Story, min_tier1: int = 2) -> float:
+    """Type confidence of the story (research 03 s5.1):
+
+    - at least 0.95 when a primary source confirms it (filing, company IR, PR wire)
+    - at least 0.9 when ``min_tier1`` (2) major newsrooms carried an unhedged headline match
+      (>= 0.85) inside the 30 min window: two independent newsrooms confirm the type the way
+      a filing does. A hedged rumour (0.85 x 0.7) is never lifted. This is what lets an
+      aggregator-seeded GOV_ACTION become critical once enrichment finds Reuters and
+      Bloomberg (O-42, ARCH 10.4 required test).
+    """
     conf = story.confidence if story.confidence is not None else DEFAULT_CONFIDENCE
     if story.has_primary_source:
         conf = max(conf, PRIMARY_CONFIDENCE)
+    elif story.tier1_outlets_30m >= min_tier1 and conf >= DEFAULT_CONFIDENCE:
+        conf = max(conf, CORROBORATED_CONFIDENCE)
     return conf
 
 
@@ -76,12 +87,13 @@ def news_score(
     *,
     novelty_value: float | None = None,
     velocity_k: float = 2.0,
+    min_tier1: int = 2,
 ) -> float:
     """``N = 10 * S * confidence * novelty * (0.7 + 0.3 * V)``."""
     spec = spec or SPEC[story.event_type]
     nov = story.novelty if novelty_value is None else novelty_value
     v = velocity(story.weighted_outlets_30m, velocity_k)
-    return 10.0 * spec.severity * story_confidence(story) * nov * (0.7 + 0.3 * v)
+    return 10.0 * spec.severity * story_confidence(story, min_tier1) * nov * (0.7 + 0.3 * v)
 
 
 def is_heavy(n: float, cfg: Settings) -> bool:
@@ -96,7 +108,8 @@ def is_critical(
     return (
         SPEC[story.event_type].critical
         and is_heavy(n, cfg)
-        and story_confidence(story) >= cfg.scoring.critical_min_confidence
+        and story_confidence(story, cfg.scoring.critical_min_tier1_outlets)
+        >= cfg.scoring.critical_min_confidence
         and nov >= NOVELTY_NEW
         and (
             story.has_primary_source
@@ -128,11 +141,12 @@ class NewsVerdict:
 
 def judge(story: Story, cfg: Settings, history: Sequence[Story] = ()) -> NewsVerdict:
     nov = novelty(story, history)
-    n = news_score(story, novelty_value=nov, velocity_k=cfg.scoring.velocity_k)
+    tier1 = cfg.scoring.critical_min_tier1_outlets
+    n = news_score(story, novelty_value=nov, velocity_k=cfg.scoring.velocity_k, min_tier1=tier1)
     return NewsVerdict(
         n=n,
         novelty=nov,
-        confidence=story_confidence(story),
+        confidence=story_confidence(story, tier1),
         heavy=is_heavy(n, cfg),
         critical=is_critical(story, n, cfg, novelty_value=nov),
         enrich=is_enrichment_candidate(story, n, cfg),
