@@ -10,12 +10,20 @@ at the fixture's first recording and runs ``--speed`` times faster than real tim
 ``/state``, ``/alerts`` and ``/tickers/NVDA`` fill in.
 
 ``check-config`` prints the effective config with secrets masked and says which providers
-are enabled. ``feed`` follows ``GET /stream`` in the terminal (P8b); P9a adds ``replay``.
+are enabled. ``feed`` follows ``GET /stream`` in the terminal (P8b).
+
+``replay`` (P9a, D-14) runs recorded days through the real engine on simulated time and
+writes ``alerts.jsonl``, ``stories.jsonl``, ``report.md`` ... to ``--out``; with ``--labels``
+it scores them. ``compare`` (or ``replay --compare base.toml trial.toml``) replays the same
+days under two configs and prints one side-by-side table; ``--set price.trigger_pct=3``
+builds the trial from the base. Neither ever calls a provider or Claude.
 
 ``db init`` (alias ``init-db``, P9b) creates the MongoDB collections, validators, indexes and
 the raw-ticks time series, idempotently, and prints the Atlas vector index definition;
-``--vector-index`` also creates that index. ``serve`` uses Mongo behind the SQLite outbox
-whenever ``MONGODB_URI`` is set (``storage.backend = "auto"``), else the in-memory store.
+``--vector-index`` also creates that index. Run it once with a dbAdmin user (docs/MONGO.md).
+``db replay-dead`` puts rows Mongo refused back in the outbox. ``serve`` uses Mongo behind
+the SQLite outbox whenever ``MONGODB_URI`` is set (``storage.backend = "auto"``), else the
+in-memory store.
 """
 
 from __future__ import annotations
@@ -26,7 +34,7 @@ import ipaddress
 import json
 import sys
 import tempfile
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +74,29 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--speed", type=float, default=60.0, help="demo clock speed (x real time)")
     c = sub.add_parser("check-config", help="print the effective config, secrets masked")
     c.add_argument("--config", type=Path, default=None)
+    r = sub.add_parser("replay", help="replay recorded days on simulated time (D-14)")
+    _replay_source_args(r)
+    r.add_argument("--config", type=Path, default=None, help="config.toml (default ./config.toml)")
+    r.add_argument(
+        "--compare",
+        nargs=2,
+        type=Path,
+        metavar=("BASE", "TRIAL"),
+        default=None,
+        help="replay under two configs and compare them side by side",
+    )
+    cmp_ = sub.add_parser("compare", help="replay the same days under two configs (D-14)")
+    _replay_source_args(cmp_)
+    cmp_.add_argument("base", type=Path, nargs="?", default=None, help="base config.toml")
+    cmp_.add_argument("trial", type=Path, nargs="?", default=None, help="trial config.toml")
+    cmp_.add_argument(
+        "--set",
+        dest="overrides",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="trial = base with this change, e.g. price.trigger_pct=3 (repeatable)",
+    )
     f = sub.add_parser("feed", help="follow the live stream in this terminal (P8b)")
     f.add_argument(
         "--url",
@@ -86,6 +117,19 @@ def _parser() -> argparse.ArgumentParser:
             help="also create the Atlas Vector Search index articles_embedding",
         )
     return p
+
+
+def _replay_source_args(p: argparse.ArgumentParser) -> None:
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--day", type=date.fromisoformat, help="one day: <recordings>/YYYY-MM-DD")
+    src.add_argument("--days", help="range YYYY-MM-DD..YYYY-MM-DD or a comma list")
+    src.add_argument("--dir", type=Path, help="one folder of recordings (e.g. the fixture day)")
+    p.add_argument(
+        "--recordings", type=Path, default=None, help="recordings root (app.recordings_dir)"
+    )
+    p.add_argument("--labels", type=Path, default=None, help="labels.yaml of what mattered")
+    p.add_argument("--out", type=Path, default=None, help="output folder (default runs/<name>)")
+    p.add_argument("--log-level", default="ERROR", help="engine log level during the replay")
 
 
 # ---------------------------------------------------------------- check-config
@@ -255,6 +299,106 @@ async def serve(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- replay / compare
+def _replay_sources(
+    args: argparse.Namespace, settings: Settings
+) -> tuple[str, list[tuple[str, Path]]]:
+    from newsengine.replay.runner import parse_days
+
+    if args.dir is not None:
+        return args.dir.name, [(args.dir.name, args.dir)]
+    root = Path(args.recordings or settings.app.recordings_dir)
+    days = [args.day] if args.day is not None else parse_days(args.days)
+    name = days[0].isoformat() if len(days) == 1 else f"{days[0]}..{days[-1]}"
+    return name, [(d.isoformat(), root / d.isoformat()) for d in days]
+
+
+def _default_config() -> Settings:
+    """``./config.toml`` if present, else the defaults; never the environment."""
+    from newsengine.replay.runner import settings_from_toml
+
+    default = Path("config.toml")
+    return settings_from_toml(default if default.is_file() else None)
+
+
+def _warn_env_overrides(cmd: str) -> None:
+    import os
+
+    from newsengine.replay.runner import env_overrides
+
+    names = env_overrides(os.environ)
+    if names:
+        print(
+            f"WARNING {cmd}: ignoring environment overrides {', '.join(names)}: "
+            "replays use the TOML config files only",
+            file=sys.stderr,
+        )
+
+
+def _labels(args: argparse.Namespace) -> list[Any] | None:
+    from newsengine.replay.labels import load_labels
+
+    return load_labels(args.labels) if args.labels is not None else None
+
+
+async def replay_cmd(args: argparse.Namespace) -> int:
+    from newsengine.replay.compare import load_config
+    from newsengine.replay.runner import ReplayError, run_days
+
+    configure_logging(args.log_level, json=False)
+    if args.compare is not None:
+        args.base, args.trial = args.compare
+        args.overrides = []
+        return await compare_cmd(args, configured=True)
+    _warn_env_overrides(args.cmd)
+    settings = load_config(args.config) if args.config else _default_config()
+    name, sources = _replay_sources(args, settings)
+    out = args.out or Path("runs") / name.replace("..", "_")
+    try:
+        multi = await run_days(
+            sources, settings, out, labels=_labels(args), config_path=args.config
+        )
+    except ReplayError as exc:
+        print(f"replay: {exc}", file=sys.stderr)
+        return 1
+    for run in multi.runs:
+        print((Path(out) / run.name / "report.md").read_text(encoding="utf-8"))
+    if len(multi.runs) > 1 or multi.skipped:
+        print((Path(out) / "report.md").read_text(encoding="utf-8"))
+    print(f"replay: wrote {out}")
+    return 0
+
+
+async def compare_cmd(args: argparse.Namespace, *, configured: bool = False) -> int:
+    from newsengine.replay.compare import compare, load_config, with_overrides
+    from newsengine.replay.runner import ReplayError
+
+    if not configured:
+        configure_logging(args.log_level, json=False)
+    if not configured:
+        _warn_env_overrides(args.cmd)
+    base = load_config(args.base) if args.base else _default_config()
+    trial: Path | Settings
+    if args.trial is not None:
+        trial = args.trial
+    elif args.overrides:
+        trial = with_overrides(base, args.overrides)
+    else:
+        print("compare: give a trial config or --set KEY=VALUE", file=sys.stderr)
+        return 2
+    name, sources = _replay_sources(args, base)
+    out = args.out or Path("runs") / ("compare-" + name.replace("..", "_"))
+    try:
+        base_cfg: Path | Settings = args.base or base
+        table = await compare(sources, base_cfg, trial, _labels(args), out_dir=out)
+    except ReplayError as exc:
+        print(f"compare: {exc}", file=sys.stderr)
+        return 1
+    print(table.markdown())
+    print(f"compare: wrote {out}")
+    return 0
+
+
 def feed_url(settings: Settings) -> str:
     """Where the feed connects: the configured API, with 0.0.0.0 (Docker) read as loopback."""
     host = settings.api.host
@@ -314,6 +458,16 @@ def main(argv: list[str] | None = None) -> int:
         return feed(args)
     if args.cmd == "serve":
         return asyncio.run(serve(args))
+    if args.cmd in ("replay", "compare"):
+        from newsengine.replay.labels import LabelError
+
+        run = replay_cmd if args.cmd == "replay" else compare_cmd
+        try:
+            return asyncio.run(run(args))
+        except (LabelError, FileNotFoundError, ValueError) as exc:
+            # a bad labels file, a missing config or a bad --set/--days: one line, no traceback
+            print(f"{args.cmd}: {exc}", file=sys.stderr)
+            return 2
     if args.cmd in ("db", "init-db"):
         settings = load_settings(args.config)
         return asyncio.run(db_init(settings, vector_index=args.vector_index))

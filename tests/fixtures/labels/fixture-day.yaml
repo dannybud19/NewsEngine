@@ -1,0 +1,38 @@
+# What really mattered on the P8a fixture day (tests/fakes/fixture_day.py), for replay
+# metrics (D-14). Times are UTC; an alert matches inside [start - 15 min, end + 60 min].
+- date: 2026-12-16
+  symbol: NVDA
+  start: "2026-12-16T14:45:00Z"
+  end: "2026-12-16T15:00:00Z"
+  what: "preliminary revenue miss (3 newsrooms), shares -2.5% after the news"
+  must_alert: true
+- date: 2026-12-16
+  symbol: AAPL
+  start: "2026-12-16T15:15:00Z"
+  end: "2026-12-16T15:30:00Z"
+  what: "'could double' explainer, noise"
+  must_alert: false
+- date: 2026-12-16
+  symbol: AMZN
+  start: "2026-12-16T16:00:00Z"
+  end: "2026-12-16T16:30:00Z"
+  what: "-4.5% with no news, AWS outage found 20 min later"
+  must_alert: true
+- date: 2026-12-16
+  symbol: AAPL
+  start: "2026-12-16T17:15:00Z"
+  end: "2026-12-16T17:30:00Z"
+  what: "AAPL -4.3% with GOOGL and MSFT, a market-wide dip"
+  must_alert: true
+- date: 2026-12-16
+  symbol: GOOGL
+  start: "2026-12-16T18:30:00Z"
+  end: "2026-12-16T18:45:00Z"
+  what: "Pixel features, noise"
+  must_alert: false
+- date: 2026-12-16
+  symbol: MSFT
+  start: "2026-12-16T21:30:00Z"
+  end: "2026-12-16T22:00:00Z"
+  what: "earnings beat after hours, +5% (quiet hours: digest priority)"
+  must_alert: true
