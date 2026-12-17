@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from newsengine.clock import FakeClock
 from newsengine.engine.factory import PROVIDER_HOSTS, build_providers
 from newsengine.market.calendar import StaticCalendar
@@ -18,8 +20,41 @@ def test_finnhub_limiter_shared_and_counted_once() -> None:
     shared = eng.providers.limiters["finnhub"]
     assert finnhub.limiter is shared  # counted per HTTP call inside the adapter [O-59]
     assert "finnhub" not in eng.price_chain.limiters  # ... and never again by the chain
-    assert eng.news_chain.limiters["finnhub_news"] is shared  # one key, one limit
+    news = next(p for p in eng.providers.media if p.name == "finnhub_news")
+    assert news.limiter is shared  # one key, one limit, counted per HTTP call too [O-68]
+    assert "finnhub_news" not in eng.news_chain.limiters
     eng.localdb.close()
+
+
+class _CountingLimiter:
+    def __init__(self) -> None:
+        self.tokens = 0
+
+    async def __aenter__(self) -> None:
+        self.tokens += 1
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
+async def test_finnhub_news_poll_consumes_one_token_per_http_call() -> None:
+    """One news poll for 5 tickers plus the 2 market feeds is 7 HTTP calls = 7 tokens."""
+    from newsengine.providers.http import make_client
+    from newsengine.providers.news import FinnhubNews
+
+    clock = FakeClock(T0)
+    market = FakeMarket(clock)
+    limiter = _CountingLimiter()
+    news = FinnhubNews(
+        make_client("finnhub_news", transport=market.transport),
+        "-".join(["fake", "finnhub", "0001"]),
+        clock=clock,
+        limiter=limiter,
+    )
+    await news.get_news(["NVDA", "AAPL", "MSFT", "GOOGL", "AMZN"], T0 - timedelta(hours=1))
+    http_calls = sum(n for k, n in market.calls.items() if k.startswith("finnhub.io"))
+    assert http_calls == 7 and limiter.tokens == 7
+    await news.aclose()
 
 
 async def test_netgate_counts_finnhub_quotes_and_news_as_one_host() -> None:

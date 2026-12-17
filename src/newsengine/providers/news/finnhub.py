@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Sequence
+from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -46,8 +47,12 @@ class FinnhubNews:
         market_categories: Sequence[str] = ("general", "merger"),
         market_interval_s: float = 300.0,
         base_url: str = BASE_URL,
+        limiter: AbstractAsyncContextManager[Any] | None = None,
     ) -> None:
         self._client = client
+        # the Finnhub key's one limit, shared with the quote adapter and acquired per HTTP
+        # call, like FinnhubPrice [O-59, O-68]; the news chain gets no finnhub limiter
+        self.limiter = limiter
         self._key = api_key or None
         self._clock = clock
         self._base = base_url.rstrip("/")
@@ -68,13 +73,14 @@ class FinnhubNews:
         return {"X-Finnhub-Token": self._key} if self._key else {}
 
     async def _get_list(self, path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-        resp = await fetch(
-            self._client,
-            f"{self._base}{path}",
-            params=params,
-            headers=self._headers(),
-            now=self._clock.now(),
-        )
+        async with self.limiter or nullcontext():
+            resp = await fetch(
+                self._client,
+                f"{self._base}{path}",
+                params=params,
+                headers=self._headers(),
+                now=self._clock.now(),
+            )
         try:
             data = resp.json()
         except ValueError as exc:

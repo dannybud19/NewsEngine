@@ -6,9 +6,9 @@ O-26, O-34, O-46, O-54, O-59].
 - News: primaries (EDGAR, company IR RSS) are always polled directly; the media chain
   (Finnhub news, Massive, Yahoo RSS) is fanned in; Google News RSS is the on-demand enricher.
 - One Finnhub key, one limit: the same :class:`ProviderLimiter` object goes into the Finnhub
-  price adapter (counted per HTTP call) and into the media chain for ``finnhub_news``
-  (counted per poll). The price chain gets no ``finnhub`` limiter, so nothing is counted
-  twice [O-59].
+  price adapter and into the ``finnhub_news`` adapter, each counting per HTTP call
+  (one ``/company-news`` per ticker plus the market feeds). Neither chain gets that limiter,
+  so nothing is counted twice [O-59, O-68].
 - :data:`PROVIDER_HOSTS` feeds ``NetworkGate(hosts=...)``: Finnhub quotes and Finnhub news
   share ``finnhub.io`` and count as one host when the gate decides "offline" [O-54].
 """
@@ -166,7 +166,9 @@ def build_providers(
             if not key:
                 log.warning("provider.disabled", provider=name, reason="FINNHUB_API_KEY unset")
                 continue
-            media.append(FinnhubNews(client(name), key, clock=clock))
+            media.append(
+                FinnhubNews(client(name), key, clock=clock, limiter=limiters.get("finnhub"))
+            )
         elif name == "massive_news":
             key = _secret(settings, "massive_api_key")
             if not key:
@@ -203,8 +205,11 @@ def build_chains(
         for p in providers.price
         if p.name in providers.limiters and p.name != "finnhub"
     }
+    # finnhub_news acquires the shared Finnhub limiter per HTTP call inside the adapter
     news_limiters = {
-        p.name: providers.limiters[p.name] for p in providers.media if p.name in providers.limiters
+        p.name: providers.limiters[p.name]
+        for p in providers.media
+        if p.name in providers.limiters and p.name != "finnhub_news"
     }
     price_chain: FailoverChain[Any] = FailoverChain(
         providers.price,
