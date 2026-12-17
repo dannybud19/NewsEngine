@@ -24,6 +24,7 @@ dependencies = [
     "uvicorn>=0.30",  # P8a: ASGI server for `newsengine serve`, ARCH 2.2
     "httpx-sse>=0.4",  # P8b: terminal feed SSE client, ARCH 2.2
     "rich>=13.7",  # P8b: terminal feed rendering, ARCH 2.2
+    "pymongo>=4.13,<5",  # P9b: MongoStore via AsyncMongoClient, ARCH 2.2 [O-11]
 ]
 
 [project.scripts]
