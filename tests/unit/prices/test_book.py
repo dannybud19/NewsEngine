@@ -10,8 +10,17 @@ import pytest
 import respx
 
 from newsengine.clock import FakeClock
-from newsengine.models import Confidence, Freshness, ReferenceType, Session
+from newsengine.models import (
+    BarRes,
+    Confidence,
+    Freshness,
+    PriceBar,
+    PriceTick,
+    ReferenceType,
+    Session,
+)
 from newsengine.prices.book import PriceBook, RefCandidate
+from newsengine.prices.rollup import bars_to_bars, ticks_to_bars
 from tests.fakes.prices import (
     ALPACA_SNAPSHOTS,
     CAL,
@@ -247,3 +256,118 @@ def test_state_needs_a_time_source() -> None:
         bare.state("NVDA")
     clocked = PriceBook(CAL, settings(), clock=FakeClock(et(2026, 12, 17, 10, 0)))
     assert clocked.state("NVDA").price is None and clocked.latest_view("NVDA") is None
+
+
+# ------------------------------------------------------------------ review #16 fixes
+
+
+def test_previous_day_pin_never_carried(book: PriceBook) -> None:
+    """Item 1: a new session day with nothing usable has no reference, not yesterday's."""
+    d15 = date(2026, 12, 15)
+    s = book.update(quote(100.0, et(2026, 12, 16, 10, 0), src="alpaca", pc=95.0, pc_date=d15))
+    assert s.ref_price == 95.0
+    # 04:00 ET on the 17th, before any poll: yesterday's pin is not today's reference
+    early = book.state("NVDA", et(2026, 12, 17, 4, 0))
+    assert early.ref_price is None and early.move_day is None
+    assert early.confidence is Confidence.LOW
+    # first quotes of the day carry a wrongly dated close only
+    for minute in (0, 1):
+        s = book.update(
+            quote(104.5, et(2026, 12, 17, 9, 30 + minute), src="alpaca", pc=95.0, pc_date=d15)
+        )
+    assert s.ref_price is None and s.ref_time is None and s.move_day is None
+    assert s.confirmed_levels == () and s.confidence is Confidence.LOW
+    view = book.latest_view("NVDA", et(2026, 12, 17, 9, 31))
+    assert view is not None and view.prev_close is None and view.move_day_pct is None
+
+
+def test_own_close_pins_a_new_day_lazily(book: PriceBook) -> None:
+    book.update(quote(100.0, et(2026, 12, 18, 15, 59)))  # Friday's own close
+    s = book.state("NVDA", et(2026, 12, 19, 12, 0))  # Saturday, no poll
+    assert s.ref_price == 100.0 and s.ref_source == "own" and s.move_day == 0.0
+
+
+def test_repin_resets_confirmations_and_high_water(book: PriceBook) -> None:
+    """Item 2: provisional stale pc 100 confirms 4%; the dated close 105 must undo that."""
+    book.update(quote(105.3, et(2026, 12, 17, 9, 31), pc=100.0))
+    s = book.update(quote(105.3, et(2026, 12, 17, 9, 32), pc=100.0))
+    assert s.ref_provisional and s.confirmed_levels == (4.0,)
+    book.observe_reference(
+        quote(105.3, et(2026, 12, 17, 9, 32), src="alpaca", pc=105.0, pc_date=D16)
+    )
+    s = book.state("NVDA", et(2026, 12, 17, 9, 32))
+    assert not s.ref_provisional and s.ref_price == 105.0
+    assert s.confirmed_levels == ()
+    assert s.high_water == pytest.approx((105.3 - 105) / 105 * 100)
+    # and a real 4% move vs the new reference must be confirmed afresh (two new polls)
+    assert book.update(quote(109.4, et(2026, 12, 17, 9, 33))).confirmed_levels == ()
+    assert book.update(quote(109.4, et(2026, 12, 17, 9, 34))).confirmed_levels == (4.0,)
+
+
+def test_repeated_provider_timestamp_is_not_a_confirm_poll(book: PriceBook) -> None:
+    """Item 4: same observed_at fetched twice is one observation."""
+    pinned_at_100(book, et(2026, 12, 17, 9, 0))
+    t = et(2026, 12, 17, 10, 0)
+    book.update(quote(104.2, t))
+    s = book.update(quote(104.2, t + timedelta(seconds=60), observed=t))
+    assert s.confirmed_levels == ()
+    older = book.update(quote(99.0, t + timedelta(seconds=90), observed=t - timedelta(minutes=1)))
+    assert older.price == 104.2 and older.confirmed_levels == ()
+
+
+def test_extended_span_uses_provider_time(book: PriceBook) -> None:
+    """Item 4: one thin print seen for 3 minutes of fetches is not 3 minutes of trading."""
+    pinned_at_100(book, et(2026, 12, 17, 9, 0))
+    t = et(2026, 12, 17, 16, 30)
+    book.update(quote(104.5, t))
+    s = book.update(quote(104.5, t + timedelta(minutes=3), observed=t + timedelta(seconds=30)))
+    assert s.confirmed_levels == ()  # 30 s of provider time
+    s = book.update(quote(104.5, t + timedelta(minutes=4), observed=t + timedelta(minutes=3)))
+    assert s.confirmed_levels == (4.0,)
+
+
+def test_own_close_from_close_print_fetched_after_the_bell(book: PriceBook) -> None:
+    """Item 7: the 16:00:00 print fetched at 16:01 (session POST) is our own close."""
+    close = et(2026, 12, 16, 16, 0)
+    q = quote(101.5, close + timedelta(minutes=1), observed=close)
+    assert q.session is Session.POST
+    book.update(q)
+    book.update(quote(102.0, et(2026, 12, 16, 16, 30)))  # after-hours print: not the close
+    s = book.update(quote(102.0, et(2026, 12, 17, 4, 0)))
+    assert s.ref_price == 101.5 and s.ref_source == "own"
+
+
+def test_rollup_daily_bar_cannot_seed_the_close(book: PriceBook) -> None:
+    """Item 8: a rollup 1d bar's close includes after-hours; only provider 1d bars seed."""
+    ticks = [
+        PriceTick(
+            ts=et(2026, 12, 16, 15, 59),
+            symbol="NVDA",
+            source="f",
+            price=100.0,
+            session=Session.REGULAR,
+        ),
+        PriceTick(
+            ts=et(2026, 12, 16, 15, 59, 30),
+            symbol="NVDA",
+            source="f",
+            price=100.5,
+            session=Session.REGULAR,
+        ),
+    ]
+    rolled = bars_to_bars(ticks_to_bars(ticks, "1h"), "1d")[0]
+    assert rolled.session is None  # even an all-regular day is not marked regular
+    with pytest.raises(ValueError):
+        book.seed_close_bar(rolled)
+    provider_bar = PriceBar(
+        symbol="NVDA",
+        res=BarRes.D1,
+        t=et(2026, 12, 16, 0, 0),
+        o=99.0,
+        h=101.0,
+        l=98.0,
+        c=100.0,
+        session=Session.REGULAR,
+    )
+    book.seed_close_bar(provider_bar)
+    assert book.update(quote(101.0, et(2026, 12, 17, 4, 0))).ref_price == 100.0
