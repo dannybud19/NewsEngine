@@ -12,8 +12,9 @@ The reference close (O-39) is pinned once per ``session_day`` (the NY day that s
 3. With nothing dated, an undated close (Finnhub ``pc``, yfinance
    ``regularMarketPreviousClose``) is used as a *provisional* reference: ``confidence="low"``
    and replaced as soon as a dated close arrives. That is the only mid-day replacement.
-4. A dated close from another source that differs by more than ``disagreement_pp`` percent is
-   logged and marks the day ``confidence="low"``. The pinned value stays.
+4. A dated close from another source (or our own close) that differs by more than
+   ``disagreement_pp`` percent is logged and marks the day ``confidence="low"``. The pinned
+   value stays.
 
 ``move_day`` = (price - ref) / ref * 100, extended hours included. A ladder level is
 *confirmed* after ``confirm_polls`` consecutive polls past it; in PRE/POST those polls must
@@ -201,6 +202,11 @@ class PriceBook:
         current = st.ref if st.ref is not None and st.ref.session_day == session_day else None
 
         dated = [c for c in cands if c.close_date == close_d]
+        own: RefCandidate | None = None
+        if close_d in st.own_closes:
+            price, _, source = st.own_closes[close_d]
+            own = RefCandidate(price, source, close_d)
+        checks = dated + ([own] if own is not None else [])
         for c in cands:
             if c.close_date is not None and c.close_date != close_d:
                 log.info(
@@ -211,13 +217,10 @@ class PriceBook:
                     want=close_d.isoformat(),
                 )
         if current is not None and not current.provisional:
-            self._cross_check(st, ticker, current, dated)
+            self._cross_check(st, ticker, current, checks)
             return current
 
-        chosen: RefCandidate | None = dated[0] if dated else None
-        if chosen is None and close_d in st.own_closes:
-            price, _, source = st.own_closes[close_d]
-            chosen = RefCandidate(price, source, close_d)
+        chosen: RefCandidate | None = dated[0] if dated else own
         if chosen is not None:
             pinned = PinnedRef(chosen.price, close_t, chosen.source, False, session_day)
             if current is not None:
@@ -236,7 +239,7 @@ class PriceBook:
                 ref=pinned.price,
                 source=pinned.source,
             )
-            self._cross_check(st, ticker, pinned, dated)
+            self._cross_check(st, ticker, pinned, checks)
             return pinned
         if current is not None:
             return current
