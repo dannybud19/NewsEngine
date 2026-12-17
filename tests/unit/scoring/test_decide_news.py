@@ -128,7 +128,7 @@ def test_early_bar_window_60_min() -> None:
     assert all(c.tier is Tier.DIGEST for c, _ in f.log)
 
 
-def test_early_bar_confirmed_inside_window_stays_confirmed() -> None:
+def test_early_bar_uses_current_move_not_a_peak() -> None:
     f = Flow()
     s = heavy_earnings()
     f.poll(T0 + 58 * M, 101.7, [s])
@@ -137,7 +137,34 @@ def test_early_bar_confirmed_inside_window_stays_confirmed() -> None:
     later = f.poll(T0 + 80 * M, 101.0, [s])
     assert [r.action for _, r in later] == ["update"]  # one alert per story
     (c, _) = later[0]
-    assert c.move_since_news == pytest.approx(1.9)  # the peak inside the window
+    assert c.tier is Tier.DIGEST  # outside the window the P1 row no longer holds
+    assert c.move_since_news == pytest.approx(1.0)  # the current value, not the 1.9% peak
+
+
+def test_spike_reverted_before_story_turned_heavy_never_interrupts() -> None:
+    """PR #19 review: +1.7% while the story is not heavy, back to flat, then the story turns
+    heavy (enrichment found outlets) -> no early_move interrupt."""
+    f = Flow()
+    light = story(E.MAJOR_LEGAL, story_id="x", first_seen=T0, first_seen_price=100.0)
+    for m in (5, 6, 7):
+        f.poll(T0 + m * M, 101.7, [light])  # N about 42: digest row, not heavy
+    for m in (10, 11):
+        f.poll(T0 + m * M, 100.1, [light])
+    heavy = light.model_copy(
+        update={
+            "outlets": ["bloomberg", "cnbc", "reuters"],
+            "weighted_outlets_30m": 3.0,
+            "tier1_outlets_30m": 3,
+        }
+    )
+    for m in (40, 41, 42):
+        out = f.poll(T0 + m * M, 100.1, [heavy])
+        assert all(c.tier is not Tier.INTERRUPT for c, _ in out)
+    assert f.pushes() == []
+    # and once it is heavy, a fresh confirmed early move inside the window does push
+    for m in (43, 44):
+        f.poll(T0 + m * M, 101.6, [heavy])
+    assert len(f.pushes()) == 1
 
 
 def test_heavy_without_move_is_digest() -> None:

@@ -117,3 +117,62 @@ def test_heavy_story_with_confirmed_early_move_always_interrupts(
         ps = dataclasses.replace(price_state("NVDA", 0.5, t, ref=price / 1.005), price=price)
         kinds = [c.kind for c in decider.evaluate("NVDA", t, ps, [s]) if c.priority == 1]
     assert kinds == [AlertKind.EARLY_MOVE]
+
+
+spike = st.lists(st.floats(min_value=-3.5, max_value=3.5, allow_nan=False), min_size=1, max_size=10)
+
+
+@settings(max_examples=120, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    event_type=st.sampled_from(list(EventType)),
+    outlets=st.lists(st.sampled_from(OUTLETS), min_size=1, max_size=5, unique=True).map(tuple),
+    primary=st.booleans(),
+    spikes=spike,
+    after=st.lists(under, min_size=1, max_size=15),
+    heavy_at=st.integers(min_value=0, max_value=50),
+)
+def test_no_interrupt_below_early_bar_after_reverted_spike(
+    event_type: EventType,
+    outlets: tuple[str, ...],
+    primary: bool,
+    spikes: list[float],
+    after: list[tuple[float, float]],
+    heavy_at: int,
+) -> None:
+    """The bar is judged on the current move: a spike (any size) while the story is not heavy,
+    reverted under 1.5% before it turns heavy, never interrupts unless the story is critical."""
+    cfg = make_settings()
+    decider = Decider(cfg, CAL)
+    gates = bare_gates(cfg)
+    base = 100.0
+    light = story(event_type, story_id="s", confidence=0.42, first_seen=T0, first_seen_price=base)
+    heavy = story(
+        event_type,
+        story_id="s",
+        outlets=outlets,
+        primary=primary,
+        confidence=0.85,
+        first_seen=T0,
+        first_seen_price=base,
+    )
+    assert not judge(light, cfg).heavy
+    critical = judge(heavy, cfg).critical
+
+    def run(t: object, msn: float, day: float, s: object) -> None:
+        price = base * (1 + msn / 100)
+        ps = price_state("NVDA", day, t, ref=price / (1 + day / 100))  # type: ignore[arg-type]
+        ps = dataclasses.replace(ps, price=price)
+        gates.observe("NVDA", ps, t)  # type: ignore[arg-type]
+        for c in decider.evaluate("NVDA", t, ps, [s]):  # type: ignore[arg-type,list-item]
+            if c.tier is Tier.INTERRUPT:
+                assert s is heavy and critical and c.kind is AlertKind.CRITICAL_NEWS, c.trace
+            gates.apply(c, t)  # type: ignore[arg-type]
+
+    t = T0 + timedelta(minutes=1)
+    for msn in spikes:  # day move kept small: only the news bar is under test
+        run(t, msn, 0.5, light)
+        t += timedelta(minutes=1)
+    t = max(t, T0 + timedelta(minutes=heavy_at))
+    for msn, day in after:
+        run(t, msn, day, heavy)
+        t += timedelta(minutes=1)

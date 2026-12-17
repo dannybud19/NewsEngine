@@ -27,7 +27,7 @@ the ticker the news score N is computed (``scoring.score``) and the best row is 
   when abs(move_day) < trigger, else ``news_and_move``. ``move_since_news`` is measured from
   ``story.first_seen_price`` (the price when the story was first seen) [O-35], so a move that
   happened before the news never counts. Confirmation uses the ladder rule (2 polls; PRE/POST
-  also 3 minutes apart); once confirmed inside the window it stays confirmed.
+  also 3 minutes apart) on the current value: nothing is latched.
 - P2 critical story and ``critical_news_interrupts`` -> INTERRUPT ``critical_news`` ("price not
   moved yet") [O-14, O-33].
 - P3 heavy story without the early move, N >= ``digest_news`` (30), a critical story while
@@ -38,7 +38,7 @@ the ticker the news score N is computed (``scoring.score``) and the best row is 
 Story candidates have ``origin="news"`` (dedupe key ``{kind}|{story_id}|{tier}``, O-52) and
 carry ``score`` (N), ``corroboration`` (single source = "unconfirmed", O-38) and the news
 reference: ``news_ref_price = story.first_seen_price``, ``news_ref_time = story.first_seen``,
-``move_since_news`` (the peak inside the window once confirmed, else the current value). The
+``move_since_news`` (the current value at decision time). The
 ladder row's attached story carries the same news fields. Ladder candidates come first in the
 returned list, then news candidates by priority.
 
@@ -107,7 +107,6 @@ class _Early:
     first_at: datetime | None = None
     sign: int = 0
     confirmed: bool = False
-    peak: float = 0.0  # signed, largest abs move_since_news seen inside the window
     last_obs: datetime | None = None
     base: float | None = None  # first_seen_price the counts belong to
 
@@ -322,9 +321,6 @@ class Decider:
         if story.first_seen_price is None:
             return {"move_since_news": None, "news_ref_price": None, "news_ref_time": None}
         msn = move_since_news(story, ps.price)
-        e = self._early.get(story.id)
-        if e is not None and e.confirmed and e.base == story.first_seen_price:
-            msn = e.peak
         return {
             "move_since_news": msn,
             "news_ref_price": story.first_seen_price,
@@ -332,16 +328,16 @@ class Decider:
         }
 
     def early_confirmed(self, story: Story, ps: PriceState) -> bool:
-        """Count the early bar on ``move_since_news`` for ``story`` with this poll; True once
-        it held ``confirm_polls`` polls inside the window after ``first_seen`` [O-35, D-08]."""
+        """Count the early bar on ``move_since_news`` for ``story`` with this poll. True while
+        the CURRENT move since news has held the bar for ``confirm_polls`` consecutive polls
+        inside the window after ``first_seen`` [O-35, D-08]. Nothing is latched: a spike that
+        reverted before the story turned heavy never interrupts later (PR #19 review)."""
         base = story.first_seen_price
         if base is None or ps.price is None or ps.observed_at is None:
             return False
         e = self._early.setdefault(story.id, _Early())
         if e.base != base:  # first_seen_price (re)set: start over
             self._early[story.id] = e = _Early(base=base)
-        if e.confirmed:
-            return True
         obs = ps.observed_at
         if e.last_obs is not None and obs <= e.last_obs:
             return e.confirmed
@@ -349,14 +345,12 @@ class Decider:
         msn = (ps.price - base) / base * 100.0
         inside = story.first_seen <= obs <= story.first_seen + self.early_window
         if not inside or abs(msn) < self._threshold(self.early_bar, ps.extended):
-            e.count, e.first_at, e.sign = 0, None, 0
+            e.count, e.first_at, e.sign, e.confirmed = 0, None, 0, False
             return False
         sign = 1 if msn > 0 else -1
         if sign != e.sign or e.first_at is None:
-            e.count, e.first_at, e.sign, e.peak = 0, obs, sign, 0.0
+            e.count, e.first_at, e.sign = 0, obs, sign
         e.count += 1
-        if abs(msn) > abs(e.peak):
-            e.peak = msn
         enough = e.count >= self.confirm_polls
         if enough and ps.extended:
             enough = obs - e.first_at >= EXTENDED_CONFIRM_SPAN
