@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+import structlog
 
 from newsengine.clock import FakeClock
 
@@ -40,3 +41,11 @@ def t0() -> datetime:
 @pytest.fixture
 def fake_clock(t0: datetime) -> FakeClock:
     return FakeClock(t0)
+
+
+@pytest.fixture(autouse=True)
+def _reset_structlog() -> Iterator[None]:
+    """configure_logging() binds the sys.stderr of the test that called it; once pytest closes
+    that capture, later log calls would hit a closed file. Reset after every test."""
+    yield
+    structlog.reset_defaults()

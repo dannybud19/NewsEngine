@@ -97,6 +97,10 @@ media_chain = ["finnhub_news", "massive_news", "yahoo_rss"]
 fan_in = 2
 enrichers = ["google_news"]
 
+[network]              # O-43: all providers failing to connect = offline; probe until back
+offline_probe_interval_s = 10.0
+wake_probe_max_s = 120.0
+
 [clustering]           # O-17, O-19, O-31
 embedder = "minilm"
 idle_window_h = 24

@@ -194,6 +194,13 @@ class ProvidersSettings(_Section):
     news: NewsProviders = Field(default_factory=NewsProviders)
 
 
+class NetworkSettings(_Section):
+    """Network gate and wake probing (ARCH 6, 3.2) [O-09, O-43]."""
+
+    offline_probe_interval_s: float = 10.0
+    wake_probe_max_s: float = 120.0
+
+
 class ClusteringSettings(_Section):
     embedder: str = "minilm"  # falls back to "hashing" with a warning (O-19)
     # untuned starting points, calibrated by replay (O-31)
@@ -284,6 +291,7 @@ class Settings(BaseSettings):
     scoring: ScoringSettings = Field(default_factory=ScoringSettings)
     alerts: AlertSettings = Field(default_factory=AlertSettings)
     providers: ProvidersSettings = Field(default_factory=ProvidersSettings)
+    network: NetworkSettings = Field(default_factory=NetworkSettings)
     clustering: ClusteringSettings = Field(default_factory=ClusteringSettings)
     summariser: SummariserSettings = Field(default_factory=SummariserSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
