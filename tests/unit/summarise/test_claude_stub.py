@@ -385,3 +385,48 @@ async def test_retry_backoff_runs_on_the_clock(fake_clock: FakeClock) -> None:
     await fake_clock.run_until(fake_clock.now() + timedelta(seconds=0.5))
     assert (await task).status is ReasonStatus.SUMMARISED
     assert len(client.messages.calls) == 2
+
+
+async def test_half_open_probe_resolved_when_retry_is_refused_by_budget(
+    fake_clock: FakeClock,
+) -> None:
+    """Re-review #14: probe gets a malformed reply, the retry is refused by the per-story cap;
+    the probe must still resolve, so a fresh budget the next day can call again."""
+    db = LocalDB()
+    overloaded = [status_error(anthropic.OverloadedError, 529) for _ in range(9)]
+    client = StubClient(*overloaded, message(text="{oops"), message())
+    svc = service(fake_clock, client, db)
+    for i in range(3):
+        await svc.summarise(request(article(i, f"Story {i}"), story_id=f"s{i}"))
+    assert svc.breaker.state is BreakerState.OPEN
+    fake_clock.advance(301)
+    assert svc.budget is not None
+    svc.budget.record(story_id="story-1")
+    svc.budget.record(story_id="story-1")  # the probe will be story-1's 3rd call today
+    res = await svc.summarise(REQ)
+    assert res.status is ReasonStatus.UNSUMMARISED
+    assert "budget:per_story_per_day" in res.errors
+    assert len(client.messages.calls) == 10  # the malformed reply was not retried
+    assert svc.breaker.state is BreakerState.CLOSED  # probe resolved, not stuck half-open
+    fake_clock.advance(86_400)
+    res = await svc.summarise(REQ)
+    assert res.status is ReasonStatus.SUMMARISED
+    assert len(client.messages.calls) == 11
+
+
+async def test_cancelled_probe_is_released(fake_clock: FakeClock) -> None:
+    import asyncio
+
+    class Hangs:
+        async def create(self, **kwargs: Any) -> Any:
+            await fake_clock.sleep(10_000)
+
+    svc = service(fake_clock, SimpleNamespace(messages=Hangs()))  # type: ignore[arg-type]
+    svc.breaker.trip(retry_after=1)
+    fake_clock.advance(1)
+    assert svc.breaker.state is BreakerState.HALF_OPEN
+    task = asyncio.ensure_future(svc.summarise(REQ))
+    await fake_clock.run_until(fake_clock.now() + timedelta(seconds=9))
+    assert "deadline" in task.result().errors
+    await svc.aclose()  # cancels the in-flight probe call
+    assert svc.breaker.allow()  # the probe slot was handed back

@@ -171,13 +171,9 @@ class SummaryService:
     ) -> tuple[SummaryResult | None, tuple[str, ...]]:
         assert self.primary is not None
         errors: list[str] = []
+        # Every exit below resolves a claimed half-open probe: success -> record_success,
+        # failure -> _on_failure, cancellation -> release_probe (PR #14 re-review).
         for attempt in (1, 2):
-            if attempt == 2:
-                retry_slot = self._reserve(req)
-                if isinstance(retry_slot, str):
-                    errors.append(f"budget:{retry_slot}")
-                    return None, tuple(errors)
-                reservation = retry_slot
             self.api_calls += 1
             try:
                 res = await self.clock.wait_for(self.primary.summarise(req), self.hard_timeout_s)
@@ -187,6 +183,7 @@ class SummaryService:
                 err = exc
             except asyncio.CancelledError:
                 self._settle(reservation, None)
+                self.breaker.release_probe()
                 raise
             except Exception as exc:
                 err = SummariserTransient(f"{type(exc).__name__}: {exc}")
@@ -208,6 +205,13 @@ class SummaryService:
             self._settle(reservation, err.usage)
             errors.append(f"{err.code}:{err.detail}")
             retry = isinstance(err, GuardFailure) and err.reason == "malformed" and attempt == 1
+            if retry:
+                retry_slot = self._reserve(req)
+                if isinstance(retry_slot, str):
+                    errors.append(f"budget:{retry_slot}")
+                    retry = False
+                else:
+                    reservation = retry_slot
             if not retry:
                 self._on_failure(err, req)
                 return None, tuple(errors)
