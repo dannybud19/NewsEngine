@@ -44,6 +44,7 @@ async def test_restart_mid_session_no_new_interrupt(tmp_path: Path, durable: str
     assert uk(*DAY, 14, 59) <= first[0].ts <= uk(*DAY, 15, 1)
     # crash: children die, nothing is saved, the snapshot on disk predates the alert
     await eng.supervisor.stop()
+    eng.localdb.close()  # the process is gone
     shutil.copy(tmp_path / "before.json", snap)
     seq_before = log.last_seq()
 
