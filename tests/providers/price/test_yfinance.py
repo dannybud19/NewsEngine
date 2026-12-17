@@ -10,12 +10,20 @@ from typing import Any
 import pytest
 
 from newsengine.clock import FakeClock
-from newsengine.models import BarRes, Session
+from newsengine.models import BarRes, BreakerState, Session
 from newsengine.providers.base import Capability
 from newsengine.providers.price import make_price_providers
-from newsengine.providers.price.yfinance import YFinancePrice
+from newsengine.providers.price.yfinance import PacedOut, YFinancePrice
 from newsengine.recording.recorder import Recorder
-from newsengine.reliability.errors import BadData, ProviderError, RateLimited
+from newsengine.reliability.chain import FailoverChain
+from newsengine.reliability.errors import (
+    AllProvidersFailed,
+    BadData,
+    ProviderError,
+    RateLimited,
+    StaleData,
+)
+from newsengine.reliability.retry import RetryConfig
 from tests.fakes.prices import (
     CAL,
     FAKE_ALPACA_ID,
@@ -110,3 +118,40 @@ async def test_factory_builds_chain_in_config_order(monkeypatch: pytest.MonkeyPa
     assert [p.name for p in providers] == ["finnhub", "alpaca", "yfinance"]
     for p in providers:
         await p.aclose()
+
+
+async def test_missing_timestamp_is_never_now() -> None:
+    """Review #16 item 5: an untimed price is unknown, not fresh."""
+    clock = FakeClock(et(2026, 12, 17, 10, 0))
+    info = {"regularMarketPrice": 181.0, "regularMarketPreviousClose": 180.4}
+    p = YFinancePrice(lambda t: {"NVDA": info}, clock=clock, calendar=CAL)
+    with pytest.raises(StaleData):
+        await p.get_quotes(["NVDA"])
+    timed = {**info, "regularMarketTime": int(clock.now().timestamp()) - 5}
+    clock.advance(300)
+    timed["regularMarketTime"] = int(clock.now().timestamp()) - 5
+    p2 = YFinancePrice(lambda t: {"NVDA": info, "AAPL": timed}, clock=clock, calendar=CAL)
+    assert [q.ticker for q in await p2.get_quotes(["NVDA", "AAPL"])] == ["AAPL"]
+
+
+async def test_fallback_paced_to_five_minutes() -> None:
+    """Review #16 item 9: as the chain's fallback yfinance is asked at most every 5 min, and
+    being paced out does not hurt its breaker."""
+    clock = FakeClock(et(2026, 12, 17, 6, 0))
+    calls: list[int] = []
+
+    def fetch_fn(tickers: list[str]) -> dict[str, Any]:
+        calls.append(1)
+        info = {"preMarketPrice": 183.1, "preMarketTime": int(clock.now().timestamp()) - 5}
+        return {"NVDA": info}
+
+    yf = YFinancePrice(fetch_fn, clock=clock, calendar=CAL)
+    chain: FailoverChain[Any] = FailoverChain([yf], clock=clock, retry=RetryConfig(attempts=1))
+    for _ in range(6):  # six 60 s polls
+        try:
+            await chain.call(lambda p: p.get_quotes(["NVDA"]), Capability.QUOTE)
+        except AllProvidersFailed as exc:
+            assert isinstance(exc.errors["yfinance"], PacedOut)
+        clock.advance(60)
+    assert len(calls) == 2  # t = 0 and t = 300 s
+    assert chain.breakers["yfinance"].state is BreakerState.CLOSED

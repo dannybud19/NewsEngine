@@ -9,7 +9,7 @@ import pytest
 import respx
 
 from newsengine.clock import FakeClock
-from newsengine.models import BarRes
+from newsengine.models import BarRes, Session
 from newsengine.providers.http import make_client
 from newsengine.providers.price.alpaca import AlpacaPrice, parse_ts
 from newsengine.reliability.errors import AuthError, BadData, StaleData
@@ -117,3 +117,24 @@ def test_parse_ts_rejects_garbage() -> None:
         parse_ts("yesterday")
     with pytest.raises(BadData):
         parse_ts(None)
+
+
+async def test_symbol_without_trade_is_skipped_not_fatal(clock: FakeClock) -> None:
+    """Review #16 item 6: one bad symbol keeps the rest of the batch."""
+    body = load("alpaca", "snapshots_5.json")
+    body["AAPL"] = {k: v for k, v in body["AAPL"].items() if k != "latestTrade"}
+    body["MSFT"]["latestTrade"]["t"] = "garbage"
+    with respx.mock() as mock:
+        mock.get(ALPACA_SNAPSHOTS).respond(json=body)
+        async with make_client("alpaca") as client:
+            quotes = await adapter(client, clock).get_quotes(TICKERS)
+    assert [q.ticker for q in quotes] == ["NVDA", "GOOGL", "AMZN"]
+
+
+async def test_daily_bars_are_regular_session(clock: FakeClock) -> None:
+    page = load("alpaca", "bars_NVDA_5m.json")
+    with respx.mock() as mock:
+        mock.get("https://data.alpaca.markets/v2/stocks/NVDA/bars").respond(json=page)
+        async with make_client("alpaca") as client:
+            bars = await adapter(client, clock).get_bars("NVDA", T, T, "1d")
+    assert all(b.session is Session.REGULAR for b in bars)

@@ -137,3 +137,29 @@ async def test_quote_only_no_bars(clock: FakeClock) -> None:
         assert p.capabilities == {Capability.QUOTE}
         with pytest.raises(ProviderError):
             await p.get_bars("NVDA", T, T)
+
+
+class _CountingLimiter:
+    def __init__(self) -> None:
+        self.entered = 0
+
+    async def __aenter__(self) -> None:
+        self.entered += 1
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
+async def test_limiter_counts_every_http_call(clock: FakeClock) -> None:
+    """Review #16 item 9: a 5-ticker poll is 5 Finnhub calls against the shared key."""
+    limiter = _CountingLimiter()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=finnhub_body(100.0, 99.0, clock.now()))
+
+    with respx.mock() as mock:
+        route = mock.get(FINNHUB_QUOTE).mock(side_effect=answer)
+        async with make_client("finnhub") as client:
+            p = FinnhubPrice(client, FAKE_FINNHUB, clock=clock, calendar=CAL, limiter=limiter)
+            await p.get_quotes(["NVDA", "AAPL", "MSFT", "GOOGL", "AMZN"])
+    assert route.call_count == limiter.entered == 5
