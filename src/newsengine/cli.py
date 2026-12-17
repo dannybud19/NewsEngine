@@ -339,10 +339,16 @@ def main(argv: list[str] | None = None) -> int:
         return check_config(args.config)
     if args.cmd == "serve":
         return asyncio.run(serve(args))
-    if args.cmd == "replay":
-        return asyncio.run(replay_cmd(args))
-    if args.cmd == "compare":
-        return asyncio.run(compare_cmd(args))
+    if args.cmd in ("replay", "compare"):
+        from newsengine.replay.labels import LabelError
+
+        run = replay_cmd if args.cmd == "replay" else compare_cmd
+        try:
+            return asyncio.run(run(args))
+        except (LabelError, FileNotFoundError, ValueError) as exc:
+            # a bad labels file, a missing config or a bad --set/--days: one line, no traceback
+            print(f"{args.cmd}: {exc}", file=sys.stderr)
+            return 2
     return 2  # pragma: no cover (argparse enforces the choices)
 
 

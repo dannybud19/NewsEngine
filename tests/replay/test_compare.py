@@ -148,3 +148,37 @@ def test_cli_replay_missing_day_fails_cleanly(
     code = cli.main(["replay", "--day", "2026-12-01", "--recordings", str(tmp_path)])
     assert code == 1
     assert "no recorded days" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("extra", "needle"),
+    [
+        (["--labels", "missing.yaml"], "missing.yaml"),
+        (["--labels", "bad.yaml"], "bad.yaml line 2: must_alert must be true or false"),
+        (["--config", "nope.toml"], "config not found"),
+    ],
+)
+def test_cli_bad_inputs_one_line_no_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    extra: list[str],
+    needle: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "bad.yaml").write_text(
+        '- symbol: NVDA\n  must_alert: ture\n  start: "2026-12-16T15:00:00Z"\n'
+    )
+    code = cli.main(["replay", "--dir", str(FIXTURE_DIR), *extra])
+    err = capsys.readouterr().err
+    assert code == 2 and needle in err
+    assert "Traceback" not in err and len(err.strip().splitlines()) == 1
+
+
+def test_cli_compare_bad_set_is_one_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    code = cli.main(["compare", "--dir", str(FIXTURE_DIR), "--set", "price.nope=3"])
+    err = capsys.readouterr().err
+    assert code == 2 and "unknown config key" in err and len(err.strip().splitlines()) == 1
