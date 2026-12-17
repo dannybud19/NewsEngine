@@ -1,0 +1,13 @@
+{
+  "NVDA": {
+    "symbol": "NVDA",
+    "currency": "USD",
+    "marketState": "PRE",
+    "regularMarketPrice": 180.4,
+    "regularMarketTime": 1797454800,
+    "regularMarketPreviousClose": 178.9,
+    "preMarketPrice": 183.1,
+    "preMarketTime": 1797505140,
+    "preMarketChangePercent": 1.4967
+  }
+}

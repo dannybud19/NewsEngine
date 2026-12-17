@@ -245,11 +245,17 @@ class FailoverChain[P: ChainProvider]:
         return await self._run_cycle(body)
 
     async def fan_in[T](
-        self, op: Callable[[P], Awaitable[T]], need: Hashable, n: int = 2
+        self,
+        op: Callable[[P], Awaitable[T]],
+        need: Hashable,
+        n: int = 2,
+        *,
+        exclude: Collection[str] = (),
     ) -> list[tuple[T, str]]:
         """Answers from the top ``n`` healthy providers, in config order (news uses this so
-        outlet counts see more than one feed, D-07). Raises :class:`AllProvidersFailed` only
-        when none answered."""
+        outlet counts see more than one feed, D-07). Providers named in ``exclude`` are not
+        asked (the price cross-check uses this to reach a second source, P3). Raises
+        :class:`AllProvidersFailed` only when none answered."""
 
         async def body() -> list[tuple[T, str]]:
             errors: dict[str, Exception] = {}
@@ -257,6 +263,8 @@ class FailoverChain[P: ChainProvider]:
             for p in self._ordered(need, use_sticky=False):
                 if len(out) >= n:
                     break
+                if p.name in exclude:
+                    continue
                 skip = self._skip_reason(p, need)
                 if skip is not None:
                     errors[p.name] = skip

@@ -199,6 +199,9 @@ class PriceQuote(_Frozen):
     ticker: str
     price: Price
     prev_close: Price | None = None
+    # NY trading date of ``prev_close``, only when the provider dates it (Alpaca
+    # ``prevDailyBar.t``); undated closes are a cross-check, never the reference [O-39]
+    prev_close_date: date | None = None
     observed_at: UtcDatetime  # provider timestamp of the trade/quote
     fetched_at: UtcDatetime  # our clock
     source: str
@@ -240,10 +243,13 @@ class LatestPrice(_Frozen):
     price: Price
     as_of: UtcDatetime
     source: str
-    prev_close: Price | None = None
-    prev_close_time: UtcDatetime | None = None
+    prev_close: Price | None = None  # the pinned session reference close (ref_price) [O-39]
+    prev_close_time: UtcDatetime | None = None  # ref_time
+    ref_source: str | None = None  # provider name, or "own" for our own last regular tick
+    ref_provisional: bool = False  # undated close used until a dated one arrives [O-39]
     move_day_pct: float | None = None
     session: Session
+    extended: bool = False  # PRE/POST label [D-16]
     stale: bool = False
     freshness: Freshness = Freshness.FRESH
     age_s: float = 0.0
