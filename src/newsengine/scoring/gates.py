@@ -38,6 +38,7 @@ re-alert [O-38, O-41].
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -52,6 +53,7 @@ from newsengine.models import (
     Alert,
     AlertKind,
     Direction,
+    IngestState,
     ReasonStatus,
     Tier,
     sha1_hex,
@@ -82,6 +84,7 @@ TIER_RANK: dict[Tier, int] = {
 }
 HOLD_MAX_GAP = timedelta(minutes=10)  # a held poll older than this does not count as "previous"
 SNAPSHOT_VERSION = 1
+ARMS_KEY = "gates:arms"  # IngestState row holding today's arm counters
 
 
 @dataclass
@@ -117,6 +120,8 @@ class _StoryState:
     digested_at: datetime | None = None
     digested_level: int | None = None
     baseline: int | None = None
+    deferred_id: str | None = None  # the DIGEST_PRIORITY row waiting for the next digest
+    deferred_until: datetime | None = None  # next work-window start
 
 
 @dataclass
@@ -211,20 +216,26 @@ class AlertGates:
         return max(hit) if hit else 0
 
     # ------------------------------------------------------------ per-poll observation
-    def observe(self, ticker: str, state: PriceState, now: datetime) -> None:
+    def observe(self, ticker: str, state: PriceState, now: datetime) -> bool:
         """Call on every price poll for every watched ticker: re-arms ladders [O-51], drops
-        stale holds and tracks when each ticker crossed the market-wide peer level."""
+        stale holds and tracks when each ticker crossed the market-wide peer level.
+
+        Returns True when the ticker re-armed: the caller should then persist
+        :meth:`arm_record` (``observe_persist`` does it), so a re-arm is not lost if the
+        process restarts before its next alert [review #18 item 3]."""
         self._roll(now)
         ticker = ticker.upper()
+        rearmed = False
         move = self._adjusted_move(ticker, state)
         self._track_peer(ticker, move, state.observed_at or now)
         if move is None:
-            return
+            return False
         lad = self._lad(ticker)
         if abs(move) < self.rearm:
             current = [f for f in lad.fired if f[2] == lad.arm and f[0] >= self.first_rung]
             if current:
                 lad.arm += 1
+                rearmed = True
                 log.info("gates.rearm", ticker=ticker, arm=lad.arm, move=round(move, 3))
         held = self.holds.get(ticker)
         if held is not None and (
@@ -235,6 +246,36 @@ class AlertGates:
             move, state.price, state.ref_price
         ):
             self.split_holds.discard(ticker)
+        return rearmed
+
+    async def observe_persist(
+        self, ticker: str, state: PriceState, now: datetime, store: Store
+    ) -> bool:
+        """``observe`` plus a write of the arm counters when the ticker re-armed."""
+        rearmed = self.observe(ticker, state, now)
+        if rearmed:
+            await store.set_ingest_state(self.arm_record(now))
+        return rearmed
+
+    def arm_record(self, now: datetime) -> IngestState:
+        """Today's arm counters as a small key-value record (``gates:arms``)."""
+        arms = {tk: lad.arm for tk, lad in self.ladders.items() if lad.arm}
+        day = None if self.day is None else self.day.isoformat()
+        return IngestState(
+            key=ARMS_KEY, last_success=now, cursor=json.dumps({"day": day, "arms": arms})
+        )
+
+    @staticmethod
+    def arms_from_record(rec: IngestState | None, session_day: date) -> dict[str, int]:
+        if rec is None or not rec.cursor:
+            return {}
+        try:
+            data = json.loads(rec.cursor)
+        except ValueError:
+            return {}
+        if data.get("day") != session_day.isoformat():
+            return {}
+        return {str(k): int(v) for k, v in (data.get("arms") or {}).items()}
 
     def _track_peer(self, ticker: str, move: float | None, at: datetime) -> None:
         if move is None or abs(move) < self.peer_pct:
@@ -330,15 +371,20 @@ class AlertGates:
                 if res is not None:
                     return res
                 trace.append("hold:released")
-            group = self.groups.get(direction.value)
-            if group is not None and now - group.window_start <= self.mw_window:
-                return self._join_group(group, c, direction, now, trace)
-            peers = self._peers_with(ticker, direction, now)
-            if len(peers) + 1 >= self.mw_min:
-                c = self._market_wide(c, direction, peers, now)
-                trace.append(f"market_wide:{'+'.join(c.members)}")
+            # only the first step can be grouped: 7% and 10% steps always push on their own
+            # (O-24 escalation, O-49 never silenced) [review #18 item 1]
+            if c.ladder_level is not None and c.ladder_level > self.first_rung:
+                trace.append("peers:skipped, step above the first")
             else:
-                trace.append("peers:calm")
+                group = self.groups.get(direction.value)
+                if group is not None and now - group.window_start <= self.mw_window:
+                    return self._join_group(group, c, direction, now, trace)
+                peers = self._peers_with(ticker, direction, now)
+                if len(peers) + 1 >= self.mw_min:
+                    c = self._market_wide(c, direction, peers, now)
+                    trace.append(f"market_wide:{'+'.join(c.members)}")
+                else:
+                    trace.append("peers:calm")
 
         # ---- one alert per story [O-41]
         if c.story_id is not None:
@@ -358,6 +404,11 @@ class AlertGates:
             elif self.quiet.is_quiet(now) and not self._breaks_through(c):
                 tier, deferred = Tier.DIGEST_PRIORITY, True
                 trace.append("window:outside work hours, deferred")
+
+        if deferred and c.story_id is not None:
+            res = self._deferred_story_update(c, now, trace)
+            if res is not None:
+                return res
 
         # ---- per-ticker cooldown [O-13, O-24]
         if tier is Tier.INTERRUPT and c.kind is not AlertKind.MARKET_WIDE:
@@ -379,11 +430,7 @@ class AlertGates:
             hour = sum(1 for t in self.interrupts if now - t < timedelta(hours=1))
             spent = hour >= self.max_hour or len(self.interrupts) >= self.max_day
             if spent:
-                exempt = c.is_critical_confirmed or (
-                    c.origin == "ladder"
-                    and c.ladder_level is not None
-                    and c.ladder_level >= self.exempt_pct
-                )
+                exempt = c.is_critical_confirmed or self._top_step(c) >= self.exempt_pct
                 if exempt:
                     exempt_used = True
                     trace.append("budget:exempt (>=7% step or confirmed critical)")
@@ -422,6 +469,46 @@ class AlertGates:
             return hold
         del self.holds[ticker]
         return None
+
+    def _deferred_story_update(
+        self, c: AlertCandidate, now: datetime, trace: list[str]
+    ) -> GateResult | None:
+        """Outside the interrupt window a story keeps ONE DIGEST_PRIORITY row until the next
+        digest (work start): a later step, or the same story after the 04:00 ET reset, updates
+        that row with the highest move instead of adding rows [O-41, review #18 item 4]."""
+        assert c.story_id is not None
+        st = self.stories.get(c.story_id)
+        if st is None or st.deferred_id is None or st.deferred_until is None:
+            return None
+        if now >= st.deferred_until:
+            return None
+        row = self.alerts.get(st.deferred_id) or self.story_alerts.get(st.deferred_id)
+        if row is None:
+            return None
+        if c.move_day is not None and abs(c.move_day) > abs(row.move_pct or 0.0):
+            row.move_pct = c.move_day
+            row.price = c.price
+        if (
+            row.ladder_level is not None
+            and c.ladder_level is not None
+            and c.ladder_level > row.ladder_level
+        ):
+            self.keys.discard(row.dedupe_key)
+            row.ladder_level = c.ladder_level
+            self.keys.add(row.dedupe_key)
+        if c.origin == "ladder" and c.ladder_level is not None and c.direction is not None:
+            # this step is covered by the row: do not propose it again every poll
+            self._fire_ladder(self._lad(c.ticker), c.ladder_level, c.direction.value, row.id)
+        row.updated_at = now
+        row.gate_trace.append(f"deferred update step {c.ladder_level} move {c.move_day}")
+        return GateResult("update", row, [*trace, "window:story already has a deferred row"])
+
+    def _top_step(self, c: AlertCandidate) -> int:
+        """Highest ladder step among the alert's moves (all members for market_wide), so a
+        >=7% move is cap-exempt whatever its origin [O-49, review #18 item 2]."""
+        moves = [m for m in (c.move_day, c.top_move) if m is not None]
+        top = max((abs(m) for m in moves), default=0.0)
+        return max(c.ladder_level or 0, self.rung_of(top))
 
     def _breaks_through(self, c: AlertCandidate) -> bool:
         if c.event_type is not None and c.event_type.lower() in self.breakthrough:
@@ -473,6 +560,9 @@ class AlertGates:
     ) -> AlertCandidate:
         leader = c.ticker.upper()
         members = (leader, *sorted(p for p in peers if p != leader))  # leader first
+        states = self.peers()
+        moves = [c.move_day] + [self._adjusted_move(tk, states[tk]) for tk in peers if tk in states]
+        top = max((m for m in moves if m is not None), key=abs, default=None)
         return c.with_(
             kind=AlertKind.MARKET_WIDE,
             origin="market_wide",
@@ -481,6 +571,7 @@ class AlertGates:
             members=members,
             window_start=_floor_minute(now),
             direction=direction,
+            top_move=top,
         )
 
     def _join_group(
@@ -496,7 +587,8 @@ class AlertGates:
         if ticker not in group.members:
             group.members.append(ticker)
         lad = self._lad(ticker)
-        self._fire_ladder(lad, c.ladder_level or 0, direction.value, group.alert_id)
+        # joining suppresses only the first step [review #18 item 1]
+        self._fire_ladder(lad, self.first_rung, direction.value, group.alert_id)
         if alert is not None:
             alert.members = list(group.members)
             alert.tickers = list(group.members)
@@ -584,10 +676,9 @@ class AlertGates:
             members = list(alert.members or alert.tickers)
             self.groups[d] = _Group(d, alert.window_start, alert.id, members)
             if c is not None:
-                self._fire_ladder(self._lad(c.ticker), c.ladder_level or 0, d, alert.id)
+                self._fire_ladder(self._lad(c.ticker), self.first_rung, d, alert.id)
             else:  # rebuild: the leader (listed first) at its move, the others at step one
-                self._fire_ladder(self._lad(members[0]), self.rung_of(alert.move_pct), d, alert.id)
-                for tk in members[1:]:
+                for tk in members:  # a group only ever holds first steps
                     self._fire_ladder(self._lad(tk), self.first_rung, d, alert.id)
         elif alert.ladder_level is not None and d is not None:
             lad = self._lad(alert.tickers[0])
@@ -611,6 +702,10 @@ class AlertGates:
                 )
                 if st.digested_at is not None:
                     st.baseline = max(st.baseline or 0, self.rung_of(alert.move_pct))
+            if alert.deferred and alert.tier is Tier.DIGEST_PRIORITY:
+                until = self.quiet.next_work_start(alert.created_at)
+                if st.deferred_until is None or until > st.deferred_until:
+                    st.deferred_id, st.deferred_until = alert.id, until
             self.story_alerts[alert.id] = alert
         if alert.tier is Tier.INTERRUPT:
             self.interrupts.append(alert.created_at)
@@ -638,12 +733,25 @@ class AlertGates:
     async def rebuild(self, store: Store, now: datetime) -> int:
         day = self.calendar.session_day(now)
         alerts = await store.alerts_on(day)
-        self.rebuild_from_alerts(alerts, day)
+        arms = self.arms_from_record(await store.get_ingest_state(ARMS_KEY), day)
+        self.rebuild_from_alerts(alerts, day, arms=arms)
         return len(alerts)
 
-    def rebuild_from_alerts(self, alerts: Iterable[Alert], session_day: date) -> None:
+    def rebuild_from_alerts(
+        self,
+        alerts: Iterable[Alert],
+        session_day: date,
+        *,
+        arms: dict[str, int] | None = None,
+    ) -> None:
         """Restore ladder levels, arms, one-per-story, budgets and groups from stored alerts
         of ``session_day`` (ARCH 3.2 step 2) [O-38, O-41]."""
+        # arm counters are the max of: state already held for this day (restored snapshot),
+        # the persisted ``gates:arms`` record, and the stored alerts [review #18 item 3]
+        keep = dict(arms or {})
+        if self.day == session_day:
+            for tk, lad in self.ladders.items():
+                keep[tk] = max(keep.get(tk, 0), lad.arm)
         self._reset_day(session_day)
         for a in self.story_alerts.values():
             self.alerts[a.id] = a
@@ -652,6 +760,9 @@ class AlertGates:
             if a.session_day != session_day and a.story_id is None:
                 continue
             self._record(a)
+        for tk, arm in keep.items():
+            lad = self._lad(tk)
+            lad.arm = max(lad.arm, arm)
         log.info("gates.rebuilt", session_day=session_day.isoformat(), alerts=len(self.keys))
 
     # ------------------------------------------------------------ snapshot
@@ -694,6 +805,8 @@ class AlertGates:
                     _iso(st.digested_at),
                     st.digested_level,
                     st.baseline,
+                    st.deferred_id,
+                    _iso(st.deferred_until),
                 ]
                 for sid, st in self.stories.items()
             },
@@ -740,8 +853,12 @@ class AlertGates:
             a = self.alerts.get(raw["id"]) or Alert.model_validate(raw)
             self.story_alerts[a.id] = a
         self.stories = {}
-        for sid, (rank, aid, mx, up, dig, dlvl, base) in (data.get("stories") or {}).items():
-            self.stories[sid] = _StoryState(int(rank), aid, int(mx), bool(up), _dt(dig), dlvl, base)
+        for sid, raw in (data.get("stories") or {}).items():
+            rank, aid, mx, up, dig, dlvl, base = raw[:7]
+            did, duntil = (raw[7], raw[8]) if len(raw) > 7 else (None, None)
+            self.stories[sid] = _StoryState(
+                int(rank), aid, int(mx), bool(up), _dt(dig), dlvl, base, did, _dt(duntil)
+            )
 
 
 def _iso(t: datetime | None) -> str | None:

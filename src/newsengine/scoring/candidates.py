@@ -74,6 +74,7 @@ class AlertCandidate:
     tickers: tuple[str, ...] = ()
     members: tuple[str, ...] = ()
     window_start: datetime | None = None
+    top_move: float | None = None  # market_wide: largest member move, for the cap exemption
     trace: tuple[str, ...] = field(default_factory=tuple)
 
     @property
