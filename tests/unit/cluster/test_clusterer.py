@@ -305,10 +305,14 @@ async def test_sweep_closes_and_late_copy_attaches() -> None:
     closed = await cl.sweep(clock.now())
     assert [s.status for s in closed] == [StoryStatus.CLOSED]
     assert (await cl.store.get_story(closed[0].id)).status is StoryStatus.CLOSED  # type: ignore[union-attr]
-    late = make_article(EARNINGS[0] + " (Reuters)", at=T0 + 26 * H, outlet="yahoo")
-    (up,) = await feed(cl, clock, late)
+    # a copy published 2 h after the original but only seen a day later
+    late = make_article(
+        EARNINGS[0] + " (Reuters)", at=T0 + 2 * H, outlet="yahoo", seen_after=24 * H
+    )
+    (up,) = await cl.ingest([late])
     assert not up.is_new and LATE_COPY_FIELD in up.changed_fields
     assert up.story.status is StoryStatus.CLOSED and up.story.article_ids == [a.id, late.id]
+    assert up.story.last_seen == T0  # a late copy never extends the story
     # long after, the story is evicted from memory (it stays in the store)
     clock.advance(8 * 24 * 3600)
     await cl.sweep(clock.now())
@@ -379,3 +383,68 @@ async def test_classifies_and_upgrades_generic_story_type() -> None:
     )
     (fu,) = await feed(cl, clock, filing)
     assert fu.story.event_type is EventType.EARNINGS and fu.story.has_primary_source
+
+
+ALIASES = {"MSFT": ["Microsoft"], "NVDA": ["Nvidia"], "AAPL": ["Apple"]}
+
+
+async def test_deal_type_is_per_ticker() -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    art = make_article("Microsoft to acquire Nvidia for $500 billion", ("MSFT", "NVDA"))
+    await feed(cl, clock, art)
+    assert cl.stories("MSFT")[0].event_type is EventType.MA_ACQUIRER
+    assert cl.stories("NVDA")[0].event_type is EventType.TAKEOVER_TARGET
+    passive = make_article("Activision agrees to be acquired by Microsoft", "MSFT", T0 + M)
+    (up,) = await feed(cl, clock, passive)
+    assert up.story.event_type is EventType.MA_ACQUIRER  # never a critical target for MSFT
+
+
+async def test_window_is_two_sided() -> None:
+    cl, clock = make()
+    a = make_article("Nvidia CFO Colette Kress to resign", at=T0)
+    clock.advance(3600)
+    await cl.ingest([a])
+    old = make_article("Nvidia CFO Colette Kress steps down", at=T0 - 60 * H, outlet="cnbc")
+    (up,) = await cl.ingest([old])
+    assert up.is_new  # published 60 h before the story: not the same story
+    assert cl.stories()[1].first_seen == T0
+    # 10 h earlier is inside the window: it joins and first_seen moves back
+    near = make_article("Nvidia CFO Colette Kress quits", at=T0 - 10 * H, outlet="ap")
+    (up2,) = await cl.ingest([near])
+    assert not up2.is_new and up2.story.first_seen == T0 - 10 * H
+
+
+async def test_exec_exits_merge_only_for_same_role() -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    ceo = make_article("Apple CEO Tim Cook to step down", "AAPL", T0)
+    cfo = make_article("Apple CFO Luca Maestri resigns", "AAPL", T0 + 2 * H, outlet="cnbc")
+    ceo2 = make_article("Tim Cook stepping down as Apple chief executive", "AAPL", T0 + 3 * H)
+    for art in (ceo, cfo, ceo2):
+        await feed(cl, clock, art)
+    assert members(cl, "AAPL") == [[ceo.id, ceo2.id], [cfo.id]]
+
+
+async def test_same_headline_a_day_later_is_not_a_late_copy() -> None:
+    cl, clock = make()
+    day1 = make_article("Nvidia stock rises 3% in premarket trading", at=T0)
+    await feed(cl, clock, day1)
+    for i, hours in enumerate((30, 70)):
+        again = make_article(
+            "Nvidia stock rises 3% in premarket trading", at=T0 + hours * H, outlet=f"o{i}"
+        )
+        (up,) = await feed(cl, clock, again)
+        assert up.is_new
+    assert cl.stories()[0].article_ids == [day1.id]
+    assert cl.stories()[0].last_seen == T0
+
+
+async def test_guidance_raise_and_cut_do_not_merge() -> None:
+    cl, clock = make()
+    up = make_article("Microsoft raises full-year guidance", "MSFT", T0)
+    down = make_article("Microsoft cuts full-year guidance", "MSFT", T0 + H, outlet="cnbc")
+    same = make_article("Microsoft lifts its annual outlook", "MSFT", T0 + 2 * H, outlet="ap")
+    for art in (up, down, same):
+        await feed(cl, clock, art)
+    assert members(cl, "MSFT") == [[up.id, same.id], [down.id]]

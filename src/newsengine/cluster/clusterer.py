@@ -32,6 +32,7 @@ stories (D-14).
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import re
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
@@ -144,6 +145,7 @@ class Clusterer:
         self._by_ticker: dict[str, list[str]] = {}
         self._articles: dict[str, Article] = {}
         self._features: dict[str, Features] = {}
+        self._ptype: dict[tuple[str, str], EventType] = {}  # (article id, ticker) -> type
         self._vectors: dict[str, np.ndarray] = {}
         self._vec_cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self._roundups: dict[date, list[str]] = {}
@@ -224,6 +226,7 @@ class Clusterer:
         for ticker, ids in sorted(wanted.items()):
             for a in await self.store.recent_articles(ticker, first[ticker]):
                 if a.id in ids and a.id not in self._articles:
+                    self._classify(a)
                     self._articles[a.id] = a
                     self._features[a.id] = Features.of_article(a)
                     if a.embedding:
@@ -255,23 +258,39 @@ class Clusterer:
             for aid in [i for i in self._articles if i not in keep]:
                 self._articles.pop(aid, None)
                 self._features.pop(aid, None)
+                for key in [k for k in self._ptype if k[0] == aid]:
+                    del self._ptype[key]
                 self._vectors.pop(aid, None)
         for day in [d for d in self._roundups if d < ny_date(horizon)]:
             del self._roundups[day]
         return closed
 
     # ------------------------------------------------------------ batch steps
-    def _ticker_aliases(self, a: Article) -> list[str]:
-        out: list[str] = []
-        for t in a.tickers:
-            out.append(t)
-            out.extend(self.aliases.get(t.upper(), []))
-        return out
+    def _type(self, aid: str, ticker: str) -> EventType | None:
+        """Event type of one article for one ticker's story."""
+        t = self._ptype.get((aid, ticker))
+        if t is not None:
+            return t
+        a = self._articles.get(aid)
+        return a.event_type if a is not None else None
+
+    def _feat(self, aid: str, ticker: str) -> Features | None:
+        base = self._features.get(aid)
+        if base is None:
+            return None
+        return dataclasses.replace(base, event_type=self._type(aid, ticker))
 
     def _classify(self, a: Article) -> None:
+        """Type per ticker, with that ticker's aliases, so "Microsoft to acquire Nvidia" is
+        MA_ACQUIRER for MSFT and TAKEOVER_TARGET for NVDA [review #17]. The article-level
+        ``event_type`` is the one for its first ticker."""
+        tickers = list(dict.fromkeys(t.upper() for t in a.tickers))
+        per = {t: classify(a, aliases=[t, *self.aliases.get(t, [])]) for t in tickers}
+        for t, ct in per.items():
+            self._ptype[(a.id, t)] = ct.event_type
         if a.event_type is not None and a.source_kind is not SourceKind.FILING:
             return
-        c = classify(a, aliases=self._ticker_aliases(a))
+        c = per[tickers[0]] if tickers else classify(a)
         a.event_type = c.event_type
         a.type_confidence = c.confidence
         flags = [f for f in a.flags if not f.startswith(SECOND_TYPE_PREFIX) and f != RUMOUR_FLAG]
@@ -319,10 +338,13 @@ class Clusterer:
 
     # ------------------------------------------------------------ assignment
     def _window_ok(self, s: Story, t: datetime) -> bool:
+        """Two-sided [review #17]: not more than 24 h after the last member nor before the
+        first, and the story (with ``t``) still spans no more than 72 h."""
         return (
             s.status is StoryStatus.OPEN
             and t - s.last_seen <= self.idle
-            and t - s.first_seen <= self.lifespan
+            and s.first_seen - t <= self.idle
+            and max(s.last_seen, t) - min(s.first_seen, t) <= self.lifespan
         )
 
     def _ticker_stories(self, ticker: str) -> list[_Live]:
@@ -330,7 +352,7 @@ class Clusterer:
 
     def _story_conflict(self, fa: Features, s: Story) -> str | None:
         for aid in dict.fromkeys((s.seed_article_id, s.headline_article_id)):
-            fb = self._features.get(aid)
+            fb = self._feat(aid, s.ticker)
             if fb is None:
                 continue
             reason = hard_conflict(fa, fb, self.cfg.money_tolerance)
@@ -343,38 +365,51 @@ class Clusterer:
     ) -> tuple[_Live, Article] | None:
         t = a.published_at
         lookback = timedelta(hours=self.cfg.late_copy_lookback_h)
-        fa = self._features[a.id]
+        fa = self._feat(a.id, ticker)
+        assert fa is not None
         best: tuple[float, int, _Live, Article] | None = None
         for rank, lv in enumerate(stories):
-            if t - lv.story.last_seen > lookback:
+            s = lv.story
+            # late copies: only a bounded lookback after the story's last activity, never
+            # long before it [review #17]
+            if not self._window_ok(s, t) and not (
+                timedelta(0) <= t - s.last_seen <= lookback
+                or timedelta(0) <= s.first_seen - t <= self.idle
+            ):
                 continue
-            for mid in lv.story.article_ids:
+            for mid in s.article_ids:
                 m = self._articles.get(mid)
                 if m is None or m.id == a.id:
+                    continue
+                # a copy is published close to its original: the same headline a day later
+                # ("stock rises 3% in premarket") is a new event, not a copy
+                if abs(t - m.published_at) > self.idle:
                     continue
                 sim = copy_similarity(
                     a.title_norm, a.snippet, m.title_norm, m.snippet, self.cfg.shingle_n
                 )
                 if sim < self.cfg.syndicated_jaccard:
                     continue
-                if hard_conflict(fa, self._features[m.id], self.cfg.money_tolerance) is not None:
+                fm = self._feat(m.id, ticker)
+                if fm is None or hard_conflict(fa, fm, self.cfg.money_tolerance) is not None:
                     continue
                 if best is None or (sim, -rank) > (best[0], -best[1]):
                     best = (sim, rank, lv, m)
         return (best[2], best[3]) if best is not None else None
 
-    def _type_match(self, a: Article, stories: Sequence[_Live]) -> _Live | None:
-        et = a.event_type
+    def _type_match(self, a: Article, ticker: str, stories: Sequence[_Live]) -> _Live | None:
+        et = self._type(a.id, ticker)
         if et not in SINGLETON_TYPES:
             return None
-        fa = self._features[a.id]
+        fa = self._feat(a.id, ticker)
+        assert fa is not None
         active = [lv for lv in stories if self._window_ok(lv.story, a.published_at)]
         for lv in sorted(active, key=lambda lv: (lv.story.last_seen, lv.story.id), reverse=True):
             s = lv.story
             if s.event_type is not et or self._story_conflict(fa, s) is not None:
                 continue
             if et is EventType.MA_ACQUIRER:
-                seed = self._features.get(s.seed_article_id)
+                seed = self._feat(s.seed_article_id, ticker)
                 if not (fa.counterparty and seed and seed.counterparty == fa.counterparty):
                     continue
             return lv
@@ -382,16 +417,13 @@ class Clusterer:
 
     def _corroborated(self, a: Article, lv: _Live) -> bool:
         s = lv.story
-        if (
-            a.event_type is not None
-            and a.event_type not in GENERIC_TYPES
-            and a.event_type is s.event_type
-        ):
+        et = self._type(a.id, s.ticker)
+        if et is not None and et not in GENERIC_TYPES and et is s.event_type:
             return True
-        fa = self._features[a.id]
+        fa = self._feat(a.id, s.ticker)
         for mid in (s.seed_article_id, s.headline_article_id):
-            fm = self._features.get(mid)
-            if fm is None:
+            fm = self._feat(mid, s.ticker)
+            if fa is None or fm is None:
                 continue
             if fa.counterparty and fa.counterparty == fm.counterparty:
                 return True
@@ -428,7 +460,8 @@ class Clusterer:
         sid, score = max(best.items(), key=lambda kv: (kv[1], kv[0]))
         lv = active[sid]
         th = self.thresholds
-        if self._story_conflict(self._features[a.id], lv.story) is not None:
+        fa = self._feat(a.id, ticker)
+        if fa is None or self._story_conflict(fa, lv.story) is not None:
             return None
         if lv.vec_sum is None or _cos(vec, lv.vec_sum) < th.t_low - self.cfg.centroid_margin:
             return None  # anti-chaining
@@ -440,7 +473,9 @@ class Clusterer:
         """The most recent older story ``a`` would have matched, now past its window."""
         t = a.published_at
         horizon = timedelta(hours=self.cfg.follows_lookback_h)
-        fa = self._features[a.id]
+        fa = self._feat(a.id, ticker)
+        assert fa is not None
+        et = self._type(a.id, ticker)
         vec = self._vectors.get(a.id)
         older = [
             lv
@@ -452,7 +487,7 @@ class Clusterer:
             s = lv.story
             if self._story_conflict(fa, s) is not None:
                 continue
-            if a.event_type in SINGLETON_TYPES and a.event_type is s.event_type:
+            if et in SINGLETON_TYPES and et is s.event_type:
                 return s.id
             for mid in s.article_ids:
                 m = self._articles.get(mid)
@@ -482,7 +517,7 @@ class Clusterer:
                 a.syndicated_of = original.syndicated_of or original.id
             self._join(lv, a, touched, layer="copy")
             return
-        lv_t = self._type_match(a, stories)
+        lv_t = self._type_match(a, ticker, stories)
         if lv_t is not None:
             self._join(lv_t, a, touched, layer="type")
             return
@@ -510,7 +545,7 @@ class Clusterer:
         s = Story(
             id=sid,
             ticker=ticker,
-            event_type=a.event_type or EventType.OTHER,
+            event_type=self._type(a.id, ticker) or EventType.OTHER,
             first_seen=t,
             last_seen=t,
             seed_article_id=a.id,
@@ -533,20 +568,19 @@ class Clusterer:
     def _join(self, lv: _Live, a: Article, touched: dict[str, _Touched], layer: str) -> None:
         tc = self._touch(lv, touched)
         s = lv.story
-        if s.status is StoryStatus.CLOSED:
+        if self._window_ok(s, a.published_at):
+            # only an in-window member moves the window; a late copy never extends it
+            s.first_seen = min(s.first_seen, a.published_at)
+            s.last_seen = max(s.last_seen, a.published_at)
+        else:
             tc.late_copy = True
         s.article_ids = [*s.article_ids, a.id]
         s.sources = [*s.sources, self._source(a)]
-        s.first_seen = min(s.first_seen, a.published_at)
-        s.last_seen = max(s.last_seen, a.published_at)
         if "correction" in a.flags:
             s.corrected = True
-        if (
-            s.event_type in GENERIC_TYPES
-            and a.event_type is not None
-            and a.event_type not in GENERIC_TYPES
-        ):
-            s.event_type = a.event_type
+        et = self._type(a.id, s.ticker)
+        if s.event_type in GENERIC_TYPES and et is not None and et not in GENERIC_TYPES:
+            s.event_type = et
         a.story_ids = {**a.story_ids, s.ticker: s.id}
         tc.added.append(a.id)
         self._rebuild(lv)
@@ -567,8 +601,9 @@ class Clusterer:
                 continue
             s = lv.story
             conflict = None
-            if a.id not in (s.seed_article_id, s.headline_article_id):
-                conflict = self._story_conflict(self._features[a.id], s)
+            fa = self._feat(a.id, ticker)
+            if fa is not None and a.id not in (s.seed_article_id, s.headline_article_id):
+                conflict = self._story_conflict(fa, s)
             if conflict is not None and NEEDS_REVIEW_FLAG not in a.flags:
                 a.flags = [*a.flags, NEEDS_REVIEW_FLAG]
                 log.warning(
