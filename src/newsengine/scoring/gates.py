@@ -19,7 +19,8 @@ Order (each gate can stop the candidate or lower its tier)::
     window         outside UK work hours (O-47), and not in ``quiet_hours_breakthrough`` or
                    above ``quiet_breakthrough_pct`` -> DIGEST_PRIORITY, deferred [D-17, O-01]
     cooldown       an interrupt for this ticker < 60 min ago at the same or higher priority
-                   -> DIGEST_PRIORITY; ladder escalations (7%, 10%) bypass it [O-24]
+                   -> DIGEST_PRIORITY; ladder escalations (7%, 10%) and confirmed critical
+                   news (P6b) bypass it [O-24, O-49]
     budget         >= 2 interrupts in the last hour or >= 6 today -> DIGEST_PRIORITY; ladder
                    steps >= 7% and confirmed critical news are exempt from both [O-40, O-49]
     dedupe         a dedupe key already seen -> drop; ``submit`` also asks
@@ -85,6 +86,7 @@ TIER_RANK: dict[Tier, int] = {
 HOLD_MAX_GAP = timedelta(minutes=10)  # a held poll older than this does not count as "previous"
 SNAPSHOT_VERSION = 1
 ARMS_KEY = "gates:arms"  # IngestState row holding today's arm counters
+DIGEST_DELIVERED = "digest"  # Alert.delivered key the digest builder stamps (P6b)
 
 
 @dataclass
@@ -333,6 +335,9 @@ class AlertGates:
                     existing.story_id = c.story_id
                     existing.updated_at = now
                     existing.gate_trace.append(f"story attached {c.story_id}")
+                    # the story now owns this alert: its news rows update it, no second push
+                    # for the same move [O-15, P6b]
+                    self._record_rest_story(existing)
                     return GateResult(
                         "update", existing, [*trace, "ladder:level fired, story attached"]
                     )
@@ -421,6 +426,11 @@ class AlertGates:
             if last is not None and now - last[0] < self.cooldown and c.priority >= last[1]:
                 if escalation:
                     trace.append("cooldown:bypassed by ladder escalation")
+                elif c.is_critical_confirmed:
+                    # P6b choice (P6a review note 5): a second confirmed critical event on
+                    # the same ticker is a different story and must reach Danny, like a
+                    # ladder escalation; it is also cap-exempt [O-14, O-49]
+                    trace.append("cooldown:bypassed by confirmed critical news")
                 else:
                     tier = Tier.DIGEST_PRIORITY
                     trace.append("cooldown:60 min per ticker")
@@ -529,9 +539,14 @@ class AlertGates:
             existing = self.story_alerts.get(st.alert_id)
         rank = TIER_RANK[c.tier]
         if st.digested_at is not None and c.tier is Tier.INTERRUPT:
+            # carry-over rule [O-41] with O-63: the baseline is the step the digest showed,
+            # and at least the first rung (a story digested below 4% does not push for the
+            # first step after the 04:00 ET reset, ARCH 10.3 seam). A move that has climbed
+            # above it pushes, even at the first poll inside the window (O-63 replaces the
+            # O-62 "max(digested, current step)" baseline).
             lvl = self.rung_of(c.move_day)
             if st.baseline is None:
-                st.baseline = max(st.digested_level or 0, lvl)
+                st.baseline = max(st.digested_level or 0, self.first_rung)
             if lvl > st.baseline:
                 trace.append(f"story:digested, move grew to {lvl}% step")
                 return None
@@ -687,6 +702,22 @@ class AlertGates:
             self._fire_ladder(lad, alert.ladder_level, d, alert.id, alert.arm)
         self._record_rest(alert)
 
+    def _record_rest_story(self, alert: Alert) -> None:
+        """Story bookkeeping only (no budget count): used when a story attaches to an
+        alert that was already counted."""
+        if alert.story_id is None:
+            return
+        st = self.stories.setdefault(alert.story_id, _StoryState())
+        rank = TIER_RANK[alert.tier]
+        if rank >= st.rank:
+            st.rank = rank
+            st.alert_id = alert.id
+        if alert.tier is Tier.INTERRUPT:
+            st.max_ladder = max(
+                st.max_ladder, alert.ladder_level or 0, self.rung_of(alert.move_pct)
+            )
+        self.story_alerts[alert.id] = alert
+
     def _record_rest(self, alert: Alert) -> None:
         if alert.story_id is not None:
             st = self.stories.setdefault(alert.story_id, _StoryState())
@@ -702,6 +733,13 @@ class AlertGates:
                 )
                 if st.digested_at is not None:
                     st.baseline = max(st.baseline or 0, self.rung_of(alert.move_pct))
+            at = alert.delivered.get(DIGEST_DELIVERED)
+            if at is not None and (st.digested_at is None or at > st.digested_at):
+                # rebuild: the digest builder stamped this row, so the carry-over rule
+                # survives a restart [O-41, O-63]
+                st.digested_at = at
+                st.digested_level = max(alert.ladder_level or 0, self.rung_of(alert.move_pct))
+                st.baseline = None
             if alert.deferred and alert.tier is Tier.DIGEST_PRIORITY:
                 until = self.quiet.next_work_start(alert.created_at)
                 if st.deferred_until is None or until > st.deferred_until:
