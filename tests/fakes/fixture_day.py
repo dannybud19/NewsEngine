@@ -190,3 +190,15 @@ async def replay_day(until: Any = END) -> DayRun:
     events = await log_.since(0) or []
     digests = [Digest.model_validate(e.payload) for e in events if e.type == "digest"]
     return DayRun(events, await eng.store.alerts(limit=10_000), digests, eng, transport.misses)
+
+
+_CACHED: DayRun | None = None
+
+
+async def cached_day() -> DayRun:
+    """One replay shared by the tests that only read its results (data only: the engine is
+    stopped, and the in-memory store has no loop-bound state)."""
+    global _CACHED
+    if _CACHED is None:
+        _CACHED = await replay_day()
+    return _CACHED

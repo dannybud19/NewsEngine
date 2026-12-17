@@ -1,0 +1,108 @@
+"""No duplicate alerts after a restart, after a wake, or across the overnight reset (P8a)
+[O-38, O-41, ARCH 10.3 seams]."""
+
+from __future__ import annotations
+
+import shutil
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from newsengine.bus.log import MemoryEventLog
+from newsengine.clock import FakeClock
+from newsengine.models import AlertKind, Tier
+from newsengine.store.memory import InMemoryStore
+from tests.fakes import fixture_day
+from tests.fakes.market import FakeMarket, bus_events, et, make_engine, uk
+
+DAY = (2026, 12, 16)
+
+
+def _market(clock: FakeClock) -> FakeMarket:
+    m = FakeMarket(clock)
+    m.set_move("NVDA", et(*DAY, 9, 0), 0.2)
+    m.set_move("NVDA", et(*DAY, 9, 57), 4.5)  # crosses 4% just before 15:00 UK
+    return m
+
+
+@pytest.mark.parametrize("durable", ["store", "event_log"])
+async def test_restart_mid_session_no_new_interrupt(tmp_path: Path, durable: str) -> None:
+    """4% alert at 15:00 UK, crash before the next snapshot write, restart at 15:20 UK with
+    the move at 4.5%: zero new alert events. ``store``: the store survived (Mongo, P9b);
+    ``event_log``: only the SQLite event log survived (serve mode today)."""
+    clock = FakeClock(et(*DAY, 9, 50))
+    store, log = InMemoryStore(), MemoryEventLog()
+    eng = make_engine(clock, _market(clock), store=store, state_dir=tmp_path, event_log=log)
+    await eng.start()
+    await clock.run_until(et(*DAY, 9, 56, 40))  # a snapshot is written every 30 s
+    snap = tmp_path / "last_known.json"
+    shutil.copy(snap, tmp_path / "before.json")
+    await clock.run_until(uk(*DAY, 15, 3))
+    first = await bus_events(eng, "alert")
+    assert len(first) == 1 and first[0].payload["tickers"] == ["NVDA"]
+    assert uk(*DAY, 14, 59) <= first[0].ts <= uk(*DAY, 15, 1)
+    # crash: children die, nothing is saved, the snapshot on disk predates the alert
+    await eng.supervisor.stop()
+    shutil.copy(tmp_path / "before.json", snap)
+    seq_before = log.last_seq()
+
+    clock2 = FakeClock(uk(*DAY, 15, 20))
+    store2 = store if durable == "store" else InMemoryStore()
+    log2 = MemoryEventLog() if durable == "store" else log
+    eng2 = make_engine(clock2, _market(clock2), store=store2, state_dir=tmp_path, event_log=log2)
+    await eng2.start()
+    # before the first poll the gates already know the 4% step fired (rebuilt from the
+    # stored rows, or from the rows put back from the event log) [O-38]
+    key = first[0].payload["id"]
+    assert any(a.id == key for a in eng2.gates.alerts.values())
+    assert any(lvl == 4 for lvl, _, _ in eng2.gates.ladders["NVDA"].fired)
+    await clock2.run_until(uk(*DAY, 15, 35))
+    assert eng2.book.state("NVDA").move_day == pytest.approx(4.5)
+    new = [e for e in await bus_events(eng2, "alert") if e.seq > seq_before or durable == "store"]
+    assert new == []
+    rows = [a for a in await store2.alerts(limit=100) if a.tier is Tier.INTERRUPT]
+    assert len(rows) == 1
+    await eng2.stop()
+
+
+async def test_wake_with_persisting_move_no_refire() -> None:
+    """4% alert at 15:00 UK, the lid closes for an hour, wake with the move at 4.6%."""
+    clock = FakeClock(et(*DAY, 9, 50))
+    market = _market(clock)
+    market.set_move("NVDA", et(*DAY, 10, 30), 4.6)
+    eng = make_engine(clock, market)
+    await eng.start()
+    await clock.run_until(uk(*DAY, 15, 3))
+    assert len(await bus_events(eng, "alert")) == 1
+    clock.advance(3600, sleep_gap=True)
+    await clock.run_until(clock.now() + timedelta(minutes=10))
+    assert len(eng.heartbeat.wakes) == 1
+    assert eng.book.state("NVDA").move_day == pytest.approx(4.6)
+    assert len(await bus_events(eng, "alert")) == 1  # still just the one from 15:00
+    assert await bus_events(eng, "alert_deferred") == []
+    await eng.stop()
+
+
+async def test_earnings_after_hours_into_premarket() -> None:
+    """Fixture day MSFT: ``alert_deferred`` at 21:3x UK, one digest item at 09:00 UK, no
+    interrupt at 04:00 ET with +6% pre-market against the pre-earnings close [O-41]."""
+    run = await fixture_day.cached_day()
+    msft = [e for e in run.events if e.type.startswith("alert") and "MSFT" in e.payload["tickers"]]
+    deferred = [e for e in msft if e.type == "alert_deferred"]
+    assert len(deferred) == 1
+    d = deferred[0].payload
+    assert d["kind"] == AlertKind.NEWS_AND_MOVE.value and d["deferred"] is True
+    assert uk(*DAY, 21, 30) <= deferred[0].ts <= uk(*DAY, 21, 45)
+    assert d["story_id"] is not None and d["extended"] is True
+    # day 2: the digest at 09:00 UK carries the earnings once, on top
+    assert len(run.digests) == 1
+    dg = run.digests[0]
+    assert dg.created_at == uk(2026, 12, 17, 9, 0) and dg.reason.value == "work_start"
+    story_items = [i for i in dg.items if i.story_id == d["story_id"]]
+    assert len(story_items) == 1 and dg.items[0].story_id == d["story_id"]
+    # ... and nothing interrupts for MSFT afterwards, although it is +6% pre-market
+    later = [e for e in msft if e.ts >= uk(2026, 12, 17, 9, 0)]
+    assert [e.type for e in later if e.type in ("alert", "alert_deferred")] == []
+    state = run.engine.book.state("MSFT", fixture_day.END)
+    assert state.move_day == pytest.approx(6.0, abs=0.01) and state.extended

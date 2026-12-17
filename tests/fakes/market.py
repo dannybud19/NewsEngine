@@ -120,6 +120,7 @@ class FakeMarket:
         self.down = False
         self.down_windows: list[tuple[datetime, datetime]] = []
         self.calls: Counter[str] = Counter()
+        self.requests: list[httpx.Request] = []
         self.transport = httpx.MockTransport(self.handle)
 
     # ------------------------------------------------------------ script
@@ -170,6 +171,7 @@ class FakeMarket:
         now = self.clock.now()
         path = request.url.path
         self.calls[f"{request.url.host}{path}"] += 1
+        self.requests.append(request)
         if self.is_down(now):
             raise httpx.ConnectError("network is down (fake)", request=request)
         q = {k: v[-1] for k, v in parse_qs(request.url.query.decode()).items()}
