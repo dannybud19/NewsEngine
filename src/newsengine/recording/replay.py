@@ -13,6 +13,7 @@ returns the latest one whose ``ts <= clock.now()``. It never answers from the fu
 from __future__ import annotations
 
 import bisect
+import gzip
 import json
 from collections.abc import Iterable
 from datetime import datetime
@@ -39,14 +40,24 @@ _ERRORS: dict[str, type[httpx.TransportError]] = {
 }
 
 
+def _read_text(path: Path) -> str:
+    if path.suffix == ".gz":
+        return gzip.decompress(path.read_bytes()).decode("utf-8")
+    return path.read_text(encoding="utf-8")
+
+
 def load_lines(source: Path | Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Lines from a JSONL file, a directory of them (recursive), or an in-memory list."""
+    """Lines from a JSONL file (``.jsonl`` or gzipped ``.jsonl.gz``), a directory of them
+    (recursive), or an in-memory list."""
     if not isinstance(source, Path):
         return list(source)
-    files = sorted(source.rglob("*.jsonl")) if source.is_dir() else [source]
+    if source.is_dir():
+        files = sorted([*source.rglob("*.jsonl"), *source.rglob("*.jsonl.gz")])
+    else:
+        files = [source]
     out: list[dict[str, Any]] = []
     for path in files:
-        for raw in path.read_text(encoding="utf-8").splitlines():
+        for raw in _read_text(path).splitlines():
             if raw.strip():
                 out.append(json.loads(raw))
     return out

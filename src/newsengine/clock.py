@@ -70,6 +70,41 @@ class SystemClock:
         return await asyncio.wait_for(aw, timeout)
 
 
+class ScaledClock:
+    """A live clock that starts at ``start`` and runs ``speed`` times faster than real time.
+
+    For demos only (``newsengine serve --demo``): replaying a recorded day at 60x lets the
+    whole pipeline run against recordings in minutes. ``now()`` = ``start`` + real elapsed x
+    ``speed``; sleeps and timeouts are divided by ``speed``. Wall and monotonic readings are
+    scaled the same way, so the wake detector sees no gap."""
+
+    def __init__(self, start: datetime, speed: float = 1.0) -> None:
+        _require_aware(start, "start")
+        if speed <= 0:
+            raise ValueError("speed must be positive")
+        self.start = start.astimezone(UTC)
+        self.speed = speed
+        self._mono0 = time.monotonic()
+
+    def _elapsed(self) -> float:
+        return (time.monotonic() - self._mono0) * self.speed
+
+    def now(self) -> datetime:
+        return self.start + timedelta(seconds=self._elapsed())
+
+    def wall(self) -> float:
+        return self.start.timestamp() + self._elapsed()
+
+    def mono(self) -> float:
+        return self._elapsed()
+
+    async def sleep(self, seconds: float) -> None:
+        await asyncio.sleep(max(0.0, seconds) / self.speed)
+
+    async def wait_for[T](self, aw: Awaitable[T], timeout: float) -> T:
+        return await asyncio.wait_for(aw, timeout / self.speed)
+
+
 @dataclass(order=True)
 class _Sleeper:
     due_mono: float
@@ -174,20 +209,23 @@ class FakeClock:
             if quiet >= quiet_rounds:
                 return
 
-    async def run_until(self, t: datetime) -> None:
-        """Run the loop as a discrete-event simulation up to and including time ``t``."""
+    async def run_until(self, t: datetime, *, quiet_rounds: int = 8) -> None:
+        """Run the loop as a discrete-event simulation up to and including time ``t``.
+
+        ``quiet_rounds``: how many idle yields count as "every task is waiting" before time
+        jumps to the next sleeper (raise it when tasks do long chains of real awaits)."""
         _require_aware(t, "t")
         target_mono = self._mono + (t - self._now).total_seconds()
         if target_mono < self._mono:
             raise ValueError("cannot run backwards")
-        await self.settle()
+        await self.settle(quiet_rounds=quiet_rounds)
         while (head := self._pop_live()) is not None and head.due_mono <= target_mono:
             heapq.heappop(self._heap)
             self._move(head.due_mono - self._mono)
             head.future.set_result(None)
-            await self.settle()
+            await self.settle(quiet_rounds=quiet_rounds)
         self._move(target_mono - self._mono)
-        await self.settle()
+        await self.settle(quiet_rounds=quiet_rounds)
 
 
 async def _race[T](aw: Awaitable[T], timer: asyncio.Future[None], timeout: float) -> T:

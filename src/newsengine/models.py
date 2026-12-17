@@ -158,6 +158,7 @@ class DigestReason(StrEnum):
     WORK_START = "work_start"
     WAKE = "wake"
     RESTART = "restart"
+    ON_DEMAND = "on_demand"  # GET /digest?since= preview, never delivered (P8a)
 
 
 class BreakerState(StrEnum):

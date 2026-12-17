@@ -1,0 +1,288 @@
+"""Gap backfill after a wake or a restart (ARCH 3.2 steps 4 to 6) [D-10, O-09, O-41].
+
+``Backfiller.run(since, until)``:
+
+1. The window is capped at ``cap_h`` (72 h); older gaps are not fetched.
+2. Prices: 5-minute bars per ticker from the first provider with ``Capability.BARS``
+   (Alpaca, yfinance), through the price chain with ``reserve_ok`` so a backfill may use the
+   10% daily quota reserve. Each bar becomes a quote stamped at the bar's end.
+3. News: every primary plus the media fan-in, from each provider's watermark (minus its
+   overlap), up to ``until``; items are timed as seen when they were published.
+4. Bars and articles are replayed through the engine in time order, every candidate marked
+   ``is_backfill``: the gates send them to the digest, never to a live push.
+5. A price move that is still on at the end of the window is not filed in the digest: it is
+   left to the live evaluation right after (it may push if it was not alerted before the
+   sleep; the dedupe key and the rebuilt gate state stop a re-fire). A move that ended inside
+   the gap (fell back under the re-arm level) is filed when it ends.
+
+Nothing here publishes: backfilled rows reach Danny through the wake digest.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Any
+
+from newsengine.logging import get_logger
+from newsengine.market.calendar import MarketCalendar
+from newsengine.market.sessions import is_extended
+from newsengine.models import (
+    Article,
+    IngestState,
+    NewsItem,
+    PriceBar,
+    PriceQuote,
+    PriceTick,
+    Tier,
+)
+from newsengine.news.poller import state_key
+from newsengine.providers.base import Capability, NewsProvider, PriceProvider
+from newsengine.reliability.chain import FailoverChain
+from newsengine.reliability.errors import AllProvidersFailed, Offline
+from newsengine.scoring.candidates import DIGEST_ROW_LEVEL, AlertCandidate, direction_of
+from newsengine.store.base import Store
+
+if TYPE_CHECKING:
+    from newsengine.engine.pipeline import Engine
+
+log = get_logger(__name__)
+
+BAR_RES = "5m"
+BAR_STEP = timedelta(minutes=5)
+
+
+@dataclass
+class BackfillReport:
+    since: datetime
+    until: datetime
+    capped: bool = False
+    bars: int = 0
+    articles: int = 0
+    rows: int = 0  # digest rows created by the backfill
+    left_live: int = 0  # moves still on at the end, left to the live evaluation
+    providers: dict[str, str] = field(default_factory=dict)  # ticker or news -> provider
+    errors: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "since": self.since.isoformat(),
+            "until": self.until.isoformat(),
+            "capped": self.capped,
+            "bars": self.bars,
+            "articles": self.articles,
+            "rows": self.rows,
+            "left_live": self.left_live,
+            "errors": list(self.errors),
+        }
+
+
+class Backfiller:
+    def __init__(
+        self,
+        engine: Engine,
+        chains: Mapping[str, FailoverChain[Any]],
+        store: Store,
+        calendar: MarketCalendar,
+        cap_h: float = 72.0,
+    ) -> None:
+        self.engine = engine
+        self.chains = dict(chains)
+        self.store = store
+        self.calendar = calendar
+        self.cap = timedelta(hours=cap_h)
+        self._pending: dict[str, dict[int, tuple[AlertCandidate, datetime]]] = {}
+        self._report: BackfillReport | None = None
+
+    # ------------------------------------------------------------ fetch
+    async def _bars(self, start: datetime, until: datetime, rep: BackfillReport) -> list[PriceBar]:
+        chain = self.chains.get("price")
+        if chain is None:
+            return []
+        out: list[PriceBar] = []
+        for sym in self.engine.symbols:
+
+            async def op(p: PriceProvider, sym: str = sym) -> list[PriceBar]:
+                return await p.get_bars(sym, start, until, BAR_RES)
+
+            try:
+                bars, provider = await chain.call(op, Capability.BARS, reserve_ok=True)
+            except (AllProvidersFailed, Offline) as exc:
+                rep.errors.append(f"bars:{sym}:{type(exc).__name__}")
+                log.warning("backfill.bars_failed", ticker=sym, error=type(exc).__name__)
+                continue
+            rep.providers[sym] = provider
+            out.extend(bars)
+        return out
+
+    async def _since_for(self, name: str, start: datetime) -> datetime:
+        st = await self.store.get_ingest_state(state_key(name))
+        if st is None or st.watermark is None:
+            return start
+        return max(start, st.watermark - self.engine.news_poller.overlap(name))
+
+    async def _mark(self, name: str, until: datetime) -> None:
+        old = await self.store.get_ingest_state(state_key(name))
+        await self.store.set_ingest_state(
+            IngestState(
+                key=state_key(name),
+                last_success=until,
+                watermark=until,
+                cursor=old.cursor if old else None,
+            )
+        )
+
+    async def _news(self, start: datetime, until: datetime, rep: BackfillReport) -> list[NewsItem]:
+        poller = self.engine.news_poller
+        tickers = self.engine.symbols
+        items: list[NewsItem] = []
+        for p in poller.primaries:
+            if not p.capabilities:
+                continue
+            try:
+                got = await p.get_news(tickers, await self._since_for(p.name, start), until)
+            except Exception as exc:
+                rep.errors.append(f"news:{p.name}:{type(exc).__name__}")
+                continue
+            items.extend(got)
+            await self._mark(p.name, until)
+        chain = self.chains.get("news")
+        if chain is not None and chain.providers:
+
+            async def op(p: NewsProvider) -> list[NewsItem]:
+                return await p.get_news(tickers, await self._since_for(p.name, start), until)
+
+            try:
+                answers = await chain.fan_in(op, Capability.NEWS, n=poller.fan_in, reserve_ok=True)
+            except (AllProvidersFailed, Offline) as exc:
+                rep.errors.append(f"news:media:{type(exc).__name__}")
+                answers = []
+            for got, name in answers:
+                items.extend(got)
+                await self._mark(name, until)
+        # a backfilled item would have been seen when it was published (outlet pickup
+        # windows measure from there), never before the gap started
+        return [
+            i.model_copy(update={"first_seen_at": max(start, min(i.published_at, until))})
+            for i in items
+        ]
+
+    # ------------------------------------------------------------ replay through the engine
+    def _divert(self, c: AlertCandidate) -> bool:
+        """Hold a ladder step back while its move is still on (filed when it ends)."""
+        if c.origin != "ladder" or c.tier is not Tier.INTERRUPT:
+            return False
+        if c.ladder_level is None or c.ladder_level == DIGEST_ROW_LEVEL:
+            return False
+        held = self._pending.setdefault(c.ticker, {})
+        at = c.observed_at or self.engine.clock.now()
+        if c.ladder_level not in held:
+            held[c.ladder_level] = (c, at)
+        return True
+
+    async def _file(self, ticker: str) -> None:
+        held = self._pending.pop(ticker, {})
+        for level in sorted(held):
+            c, at = held[level]
+            self._count([await self.engine.submit(c, at)])
+
+    async def _bar_step(self, t: datetime, quotes: Sequence[PriceQuote]) -> None:
+        eng = self.engine
+        for q in quotes:
+            eng.book.update(q)
+        states = eng.observe_all(t)
+        rearm = eng.gates.rearm
+        for sym in eng.symbols:
+            st = states[sym]
+            if self._pending.get(sym) and (st.move_day is None or abs(st.move_day) < rearm):
+                await self._file(sym)  # the move ended inside the gap: file it now
+            await eng.gates.observe_persist(sym, st, t, self.store)
+        for sym in sorted({q.ticker for q in quotes}):
+            results = await eng.evaluate(sym, t, is_backfill=True, divert=self._divert)
+            self._count(results)
+
+    def _count(self, results: Sequence[Any]) -> None:
+        if self._report is not None:
+            self._report.rows += sum(1 for r in results if r.action == "new")
+
+    async def run(self, since: datetime, until: datetime) -> BackfillReport:
+        start = max(since, until - self.cap)
+        rep = BackfillReport(since=start, until=until, capped=until - since > self.cap)
+        self._report = rep
+        self._pending = {}
+        bars = await self._bars(start, until, rep)
+        items = await self._news(start, until, rep)
+        articles = await self.engine.news_poller.ingest(items)
+        rep.bars, rep.articles = len(bars), len(articles)
+
+        by_t: dict[datetime, list[PriceQuote]] = {}
+        for b in bars:
+            t = min(b.t + BAR_STEP, until)
+            if t <= start:
+                continue
+            session = self.calendar.session_at(t)
+            by_t.setdefault(t, []).append(
+                PriceQuote(
+                    ticker=b.symbol,
+                    price=b.c,
+                    observed_at=t,
+                    fetched_at=t,
+                    source="bars",
+                    session=session,
+                    is_extended=is_extended(session),
+                    is_backfill=True,
+                )
+            )
+        news_at: dict[datetime, list[Article]] = {}
+        for a in articles:
+            news_at.setdefault(max(start, a.published_at), []).append(a)
+        last_t: datetime | None = None
+        for t in sorted({*by_t, *news_at}):
+            if t in news_at:
+                self._count(
+                    await self.engine.on_news(news_at[t], t, is_backfill=True, divert=self._divert)
+                )
+            if t in by_t:
+                quotes = sorted(by_t[t], key=lambda q: q.ticker)
+                await self._bar_step(t, quotes)
+                await self._ticks(quotes)
+                last_t = t
+        # moves still on at the end: left to the live evaluation [O-09, O-41]
+        for sym in sorted(self._pending):
+            end = self.engine.book.state(sym, last_t or until)
+            keep: dict[int, tuple[AlertCandidate, datetime]] = {}
+            for level, (c, at) in self._pending[sym].items():
+                ongoing = (
+                    end.move_day is not None
+                    and end.session_day == c.session_day
+                    and direction_of(end.move_day) == c.direction
+                    and abs(end.move_day) >= level
+                )
+                if ongoing:
+                    rep.left_live += 1
+                else:
+                    keep[level] = (c, at)
+            self._pending[sym] = keep
+            await self._file(sym)
+        self._pending = {}
+        self._report = None
+        log.info("backfill.done", **rep.as_dict())
+        return rep
+
+    async def _ticks(self, quotes: Sequence[PriceQuote]) -> None:
+        try:
+            await self.store.add_ticks(
+                [
+                    PriceTick(
+                        ts=q.observed_at,
+                        symbol=q.ticker,
+                        source=q.source,
+                        price=q.price,
+                        session=q.session,
+                    )
+                    for q in quotes
+                ]
+            )
+        except Exception as exc:  # the store never stops a backfill
+            log.warning("backfill.ticks_failed", error=type(exc).__name__)
