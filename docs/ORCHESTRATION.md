@@ -7,7 +7,7 @@
 | Orchestrator | No direct feature code | Plans phases, dispatches agents, makes and logs decisions (docs/DECISIONS.md), merges approved PRs |
 | Consultant | No | Read-only cross-check of the orchestrator's decisions and plans. Posts objections; the orchestrator must answer each in writing before moving on |
 | Researchers | Notes only | Write findings to `research/` and research issues |
-| Planner (per phase) | Plan doc only | Writes `docs/plans/phase-N.md`: tasks, files, interfaces, acceptance tests |
+| Planner | Plan docs only | Writes docs/ARCHITECTURE.md and docs/BUILD_PLAN.md (the per-phase plans, O-36); a separate docs/plans/phase-N.md only when a phase is split or changed |
 | Builder (per phase) | Yes | Implements the plan on a branch, opens a PR with a plain what/why/how explanation |
 | Reviewer (per phase) | No | Runs the full test suite, reviews the diff against the plan, approves or requests changes as a PR comment |
 
@@ -15,7 +15,7 @@ Planner, builder and reviewer are always different agents.
 
 ## Phase gate
 
-1. Plan written and committed
+1. Phase plan exists in docs/BUILD_PLAN.md (O-36)
 2. Builder PR opened, CI-equivalent tests run locally (`pytest`)
 3. Reviewer runs tests, reviews, verdict posted on the PR
 4. Fix loop until APPROVE
