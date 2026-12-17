@@ -1,0 +1,48 @@
+# Handoff: where the build is paused
+
+Paused by Danny on Thu 17 Dec 2026, 11:40 UK. Read this first when resuming.
+
+## State
+
+| Area | Status |
+|---|---|
+| Core MVP (P1 to P9b) | Merged into main. 1,048 passed, 43 skipped (40 need real Mongo, 3 need MiniLM) |
+| H1 alert quality | Branch `hardening-h1-alert-quality`, paused at a clean checkpoint. See its PR for the done / not-done list |
+| H2 runtime and ops | Branch `hardening-h2-runtime-ops`, paused at a clean checkpoint. See its PR for the done / not-done list |
+| Scheduled check-ins | Stopped (none pending) |
+| Consultant reviews | #10, #11 answered; #24 (full system) open, items fed into H1/H2 |
+
+## How to resume
+
+1. `gh api repos/dannybud19/NewsEngine/pulls` to see open PRs (H1, H2).
+2. For each: finish the NOT STARTED items listed in its PR comment, then independent review (separate agent, `make check` + `make secrets` + merge-tree), fix loop, merge only on `VERDICT: APPROVE`.
+3. Rules are unchanged: docs/ORCHESTRATION.md. Decisions: docs/DECISIONS.md (later rows win). Progress log: docs/PROGRESS.md.
+4. If running overnight again: chain 30-minute check-ins with send_later.
+
+## H1 scope (alert quality)
+
+O-71(f) market-wide member double alert; O-76 after-hours measured from today's close; O-64(c) active/passive deal headlines merge; O-64(d) EPS vs revenue not split; O-60(a) remember future-dated rejects; O-60(b) EDGAR limiter per request; dedupe keys survive restart; O-74 T3 rule only if no forever field is dropped.
+
+## H2 scope (runtime and ops)
+
+API serves immediately while Mongo connects in background; `make check` back under 60 s (was 6m40s); O-72 (h) to (n); O-64(e) `make install`; O-71(g) `summaries.jsonl`; `/health` shows embedder, summariser breaker and fallback count, spend; Docker `ML=1` or loud warning; `host.docker.internal` docs; prune old recordings; EDGAR blocked with a clear message if `SEC_USER_AGENT` is the placeholder.
+
+## Waiting on Danny (yes/no)
+
+1. O-47 + O-01: interrupts only Mon to Fri 09:00 to 18:00 UK; 18:00 to 21:00 UK US trading and after-hours earnings wait for the 09:00 digest (settings `quiet_breakthrough_pct`, `quiet_hours_breakthrough` exist)
+2. O-33: confirmed critical news interrupts before the price moves
+3. O-13/O-40/O-49: 1 per stock per hour, 2/hour, 6/day; 7%+ and critical always get through
+4. O-46: Twelve Data cut, extended-hours prices may be yfinance only
+5. O-16: earnings with a small move go to the digest only
+6. O-40: no-news moves wait one confirm poll (2 to 3 min)
+7. O-22: Mongo vector search used for dedupe (D-11)
+8. O-74: summaries kept 6 months, not 3
+
+## Danny's go-live steps (laptop)
+
+1. Keys in `.env` (Finnhub, Alpaca, Anthropic, Massive), real `SEC_USER_AGENT` (name + email), `MONGODB_URI`
+2. `python -m newsengine db init` once with a dbAdmin user; `pytest tests/contract -m mongo`
+3. `scripts/gen_embedding_fixtures.py` then `pytest -m needs_model`
+4. `docker compose up -d --build` (Compose 2.24+; `host.docker.internal` in the Mongo URI inside Docker)
+5. Live checks: Finnhub during US pre-market (10:00 to 14:00 UK), first alert shows a real Claude one-liner, `/state` reference close dated yesterday, `/health` all providers healthy after 30 min, 2-minute Wi-Fi-off test
+6. Try it offline any time: `make demo`, `python -m newsengine feed`, `make replay-demo`, `make compare-demo`

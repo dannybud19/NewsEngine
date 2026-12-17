@@ -28,3 +28,4 @@ Resume point for every check-in. Newest status at the top of the log.
 - 10:45 UK: P8b (#21) approved first time (stress-tested stream: 450 resumes under load, no gaps or duplicates) and merged. P9a fixing metrics bug. P9b started.
 - 11:10 UK: P9a (#22) approved after 3 rounds (metrics credit fix, strict labels, env isolation) and merged. Only P9b remains in the core build.
 - 11:55 UK: P9b (#23) approved after 2 rounds and merged. Core MVP complete. Hardening started: H1 alert quality and H2 runtime/ops in parallel; consultant full-system review.
+- 11:40 UK: Danny paused the run. Check-ins stopped; H1 and H2 told to stop at a clean checkpoint. Resume from docs/HANDOFF.md.

@@ -6,6 +6,7 @@ Status: being built overnight by an orchestrated set of agents. Start here:
 
 - [docs/VISION.md](docs/VISION.md): what we're building
 - [docs/DECISIONS.md](docs/DECISIONS.md): every decision and why
+- [docs/HANDOFF.md](docs/HANDOFF.md): paused state and how to resume
 - [docs/PROGRESS.md](docs/PROGRESS.md): where the build is
 - [docs/ORCHESTRATION.md](docs/ORCHESTRATION.md): how the agents work
 - [research/](research/): research notes
