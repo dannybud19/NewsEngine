@@ -241,3 +241,28 @@ def test_compare_markdown_warns_on_misses() -> None:
     md = table.markdown()
     assert "replay misses" in md and "trial=7" in md and "WARNING" in md
     assert "| n/a |" in table.render()  # no labels: recall/precision n/a
+
+
+def test_replay_configs_never_open_dotenv(clean_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+    import io
+
+    (clean_env / ".env").write_text("x\n")
+    (clean_env / "base.toml").write_text("[price]\ntrigger_pct = 4.0\n")
+    real_open = builtins.open
+    opened: list[str] = []
+
+    def spy(file: Any, *a: Any, **k: Any) -> Any:
+        if str(file).endswith(".env"):
+            opened.append(str(file))
+        return real_open(file, *a, **k)
+
+    monkeypatch.setattr(builtins, "open", spy)
+    monkeypatch.setattr(io, "open", spy)
+    cfg = load_config(clean_env / "base.toml")
+    with_overrides(cfg, ["price.trigger_pct=3"])
+    from newsengine.replay.runner import replay_settings, settings_from_toml
+
+    replay_settings(cfg, {"finnhub"})
+    settings_from_toml(None)
+    assert opened == []

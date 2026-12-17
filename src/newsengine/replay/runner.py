@@ -40,7 +40,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 from newsengine.bus.log import MemoryEventLog
 from newsengine.clock import FakeClock
@@ -83,7 +83,10 @@ class ReplayError(RuntimeError):
 class ReplaySettings(Settings):
     """Settings from init values only: no environment, no ``.env``, no implicit TOML. A
     replay's config is exactly what its TOML file says, so a stray ``NE_PRICE__TRIGGER_PCT``
-    or an exported key can never change a run or make base and trial identical."""
+    or an exported key can never change a run or make base and trial identical. ``.env``
+    is not even opened (``env_file=None``)."""
+
+    model_config = SettingsConfigDict(env_file=None)
 
     @classmethod
     def settings_customise_sources(
