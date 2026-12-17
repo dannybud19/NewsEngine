@@ -79,3 +79,19 @@ Where a revision conflicts with an earlier row, the revision wins.
 | O-35 | Early 1.5% bar | Measured from the price when the story was first seen (`move_since_news`), so it catches the twitch after the news; the 4% ladder and market-wide alerts use the previous official close (O-24). Both values stored on the alert | D-07/D-08 intent: heavy news plus the price starting to move |
 | O-36 | Per-phase plans | The planner's BUILD_PLAN.md phase sections are detailed enough to be the per-phase plans; a separate docs/plans/phase-N.md is written only if a phase is split or changed. Planner, builder and reviewer remain separate agents | Saves a step without merging roles |
 | O-37 | Phase 1 in parallel with consultant review 2 | Phase 1 (skeleton) starts while the consultant reviews the architecture; any objection touching P1 is fixed in the P1 PR before merge | P1 is foundation-only and low risk |
+
+## Revisions after consultant review 2 (issue #11)
+
+| ID | Revises | Decision |
+|---|---|---|
+| O-38 | P1 | Accept P1-A..P1-G: clock-driven timeouts (`Clock.wait_for`), defined `Alert.dedupe_key` with gate state rebuilt from stored alerts on start, O-35 fields on Alert, `corroboration` label (single source = "unconfirmed"), retention moved to `engine/`, `Store.alerts(tiers=...)` + `Store.stories()`, digest items stored as Alert rows, config tests isolated from real `.env` |
+| O-39 | O-24 | Reference close is fixed once per session day from the first provider that returns it, its date checked against the NYSE calendar, cross-checked with a second source; a failover never changes the day's reference. Tests: stale prior-day close at 04:00 ET; failover mid-session |
+| O-40 | O-24 | Price-only moves are held for one confirm poll and checked against the other watched tickers; 3+ moving together = one grouped alert counted once against the budget. Ladder steps >=7% and confirmed critical news are exempt from the hourly cap |
+| O-41 | dedupe | Tests for no duplicate alerts after restart, after wake while a move persists, and for earnings spanning after-hours into pre-market |
+| O-42 | O-13 | Enrichment (outlet count lookup) also triggers when severity >= 7 and N >= 40, so aggregator-only heavy news is not missed |
+| O-43 | O-26 | Network gate: if all providers fail at once, treat it as "offline", do not trip per-provider breakers, resume immediately when connectivity returns; test it |
+| O-44 | plan | Re-sequence: P6a price gates runs in parallel with P4/P5; P8 split into P8a (engine runtime + REST) and P8b (SSE, feed, Docker); replay harness before Mongo in P9 |
+| O-45 | O-32 | Recorder scrubs all secrets including the `SEC_USER_AGENT` header (Danny's name/email) |
+| O-46 | cuts | Cut from MVP: Twelve Data, GDELT (Google News RSS stays for outlet counts), earnings-calendar adapter, potion embedder, story-source cap special case, hypothesis bus state machine, re-summarising on move buckets, launchd script. Kept: aiolimiter (quotas), pandas_market_calendars (holiday correctness), a minimal replay compare script (D-14 "change 4% to 3%, replay, compare"). D-05 still met: prices Finnhub -> Alpaca -> yfinance; news Finnhub + EDGAR + RSS |
+| O-47 | D-17 reading | Interrupt window = UK work hours (default Mon-Fri 09:00-18:00 London), whatever the US session; anything outside goes to the digest, delivered at the start of the next work window and on wake. Flagged for Danny |
+| O-48 | docs | Fix ARCH/plan text still using `move_day` for the early bar (O-35) and drop the per-phase plan requirement (O-36) |
