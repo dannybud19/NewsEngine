@@ -14,6 +14,10 @@ dependencies = [
     "structlog>=24.1",
     "numpy>=1.26",
     "tzdata>=2024.1",  # ARCH 2.2; New York dates on any OS
+    "aiolimiter>=1.1,<2",  # P2: per-provider rate limits, live only [O-08, O-46]
+    "tenacity>=9.0",  # P2: retries on the injected Clock [O-38]
+    "pandas_market_calendars>=5.0",  # P2: NYSE holidays and early closes [O-10, O-46]
+    "httpx>=0.27",  # P2 recorder/replay transport (ARCH lists it for P3; needed one phase early)
 ]
 
 [project.optional-dependencies]
@@ -107,3 +111,8 @@ branch = true
 show_missing = true
 skip_covered = true
 exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "\\.\\.\\.$"]
+
+# Untyped third-party libraries
+[[tool.mypy.overrides]]
+module = ["pandas_market_calendars"]
+ignore_missing_imports = true
