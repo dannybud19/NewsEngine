@@ -208,3 +208,10 @@ def test_percent_encoding_preserved_for_reserved_chars() -> None:
     assert canonical_url("https://x.com/a%2fb") == "https://x.com/a%2Fb"
     assert canonical_url("https://x.com/%7Euser/n%76da") == "https://x.com/~user/nvda"
     assert canonical_url("https://x.com/a b") == "https://x.com/a%20b"
+
+
+def test_fractional_unix_strings() -> None:
+    want = datetime(2026, 12, 17, 21, 5, 30, 500000, tzinfo=UTC)
+    assert parse_ts("1797541530.5") == want
+    assert parse_ts("1797541530.5", "unix") == want
+    assert parse_ts(1797541530.5) == want
