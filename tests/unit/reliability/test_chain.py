@@ -296,3 +296,10 @@ async def test_offline_cycle_refunds_quota(fake_clock: FakeClock) -> None:
     await c2.call(fetch, "quote")
     assert quotas["A"].used == 1 and quotas["B"].used == 1
     db.close()
+
+
+async def test_fan_in_exclude_skips_named_providers(fake_clock: FakeClock) -> None:
+    a, b, c = (ScriptedProvider.of(n, ok(n.lower())) for n in "ABC")
+    ch = chain(fake_clock, a, b, c)
+    assert await ch.fan_in(fetch, "quote", n=1, exclude={"A"}) == [("b", "B")]
+    assert a.calls == 0

@@ -16,7 +16,15 @@ from newsengine.providers.price import make_price_providers
 from newsengine.providers.price.yfinance import YFinancePrice
 from newsengine.recording.recorder import Recorder
 from newsengine.reliability.errors import BadData, ProviderError, RateLimited
-from tests.fakes.prices import CAL, et, load, settings
+from tests.fakes.prices import (
+    CAL,
+    FAKE_ALPACA_ID,
+    FAKE_ALPACA_SEC,
+    FAKE_FINNHUB,
+    et,
+    load,
+    settings,
+)
 
 PRE = et(2026, 12, 17, 6, 0)  # 06:00 ET
 
@@ -93,12 +101,9 @@ async def test_calls_are_recorded(tmp_path: Path) -> None:
 
 
 async def test_factory_builds_chain_in_config_order(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name, value in {
-        "FINNHUB_API_KEY": "fake-finnhub-value-0002",
-        "ALPACA_API_KEY_ID": "fake-alpaca-id-0002",
-        "ALPACA_API_SECRET_KEY": "fake-alpaca-sec-0002",
-    }.items():
-        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("FINNHUB_API_KEY", FAKE_FINNHUB)
+    monkeypatch.setenv("ALPACA_API_KEY_ID", FAKE_ALPACA_ID)
+    monkeypatch.setenv("ALPACA_API_SECRET_KEY", FAKE_ALPACA_SEC)
     providers = make_price_providers(
         settings(), FakeClock(PRE), CAL, yf_fetch=fixture_fetch, yf_history=lambda *a: []
     )
