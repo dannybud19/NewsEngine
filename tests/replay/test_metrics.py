@@ -238,3 +238,31 @@ def test_fixture_day_labels_load() -> None:
 
     labels = load_labels(REPO_ROOT / "tests" / "fixtures" / "labels" / "fixture-day.yaml")
     assert sum(lb.must_alert for lb in labels) == 4 and len(labels) == 6
+
+
+@pytest.mark.parametrize(
+    ("body", "msg"),
+    [
+        ("  must_alert: ture\n", r"line 2: must_alert must be true or false, got 'ture'"),
+        ('  must_alert: "true"\n', r"line 2: must_alert must be true or false"),
+        ("  mustalert: true\n", r"line 2: unknown key 'mustalert'"),
+        ("  date: 2026-13-45\n", r"line 2: date: not an ISO date"),
+        ('  end: "nope"\n', r"line 2: end: not an ISO time"),
+    ],
+)
+def test_strict_labels_name_field_and_line(tmp_path: Path, body: str, msg: str) -> None:
+    p = tmp_path / "labels.yaml"
+    p.write_text("- symbol: NVDA\n" + body + '  start: "2026-12-16T15:00:00Z"\n')
+    with pytest.raises(LabelError, match=msg) as err:
+        load_labels(p)
+    assert str(p) in str(err.value)
+
+
+def test_strict_labels_json_names_the_label(tmp_path: Path) -> None:
+    p = tmp_path / "l.json"
+    p.write_text('[{"symbol": "NVDA", "start": "2026-12-16T15:00:00Z", "must_alert": "yes"}]')
+    with pytest.raises(LabelError, match=r"label #1: must_alert must be true or false"):
+        load_labels(p)
+    p.write_text("[not json")
+    with pytest.raises(LabelError, match=r"l\.json"):
+        load_labels(p)

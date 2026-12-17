@@ -29,6 +29,7 @@ from typing import Any
 
 from newsengine.models import Alert
 
+KNOWN_KEYS = frozenset({"date", "symbol", "start", "end", "what", "must_alert"})
 BEFORE = timedelta(minutes=15)
 AFTER = timedelta(minutes=60)
 
@@ -92,18 +93,23 @@ def _scalar(raw: str) -> Any:
     return s
 
 
-def parse_yaml_list(text: str) -> list[dict[str, Any]]:
-    """A YAML list of flat mappings (the labels shape). Anything else raises LabelError."""
-    items: list[dict[str, Any]] = []
+YamlItem = tuple[int, dict[str, Any], dict[str, int]]
+
+
+def parse_yaml_items(text: str) -> list[YamlItem]:
+    """(line of the ``-``, mapping, line of each key) for each item of a YAML list of flat
+    mappings. Anything else raises LabelError naming the line."""
+    items: list[YamlItem] = []
     current: dict[str, Any] | None = None
+    lines: dict[str, int] = {}
     for n, line in enumerate(text.splitlines(), 1):
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or stripped == "---":
             continue
         body = stripped
         if stripped.startswith("- ") or stripped == "-":
-            current = {}
-            items.append(current)
+            current, lines = {}, {}
+            items.append((n, current, lines))
             body = stripped[1:].strip()
             if not body:
                 continue
@@ -112,6 +118,9 @@ def parse_yaml_list(text: str) -> list[dict[str, Any]]:
         key, sep, value = body.partition(":")
         if not sep or not key.strip():
             raise LabelError(f"line {n}: expected 'key: value', got {stripped!r}")
+        if key.strip() in current:
+            raise LabelError(f"line {n}: {key.strip()!r} given twice in one label")
+        lines[key.strip()] = n
         try:
             current[key.strip()] = _scalar(value)
         except ValueError as exc:
@@ -119,43 +128,69 @@ def parse_yaml_list(text: str) -> list[dict[str, Any]]:
     return items
 
 
-def _dt(value: Any, field: str) -> datetime:
+def parse_yaml_list(text: str) -> list[dict[str, Any]]:
+    """A YAML list of flat mappings (the labels shape)."""
+    return [d for _, d, _ in parse_yaml_items(text)]
+
+
+def _dt(value: Any, field: str, where: str) -> datetime:
     if isinstance(value, datetime):
         dt = value
     else:
         try:
             dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         except ValueError:
-            raise LabelError(f"{field}: not an ISO time: {value!r}") from None
+            raise LabelError(f"{where}: {field}: not an ISO time: {value!r}") from None
     if dt.tzinfo is None:
-        raise LabelError(f"{field}: needs a timezone (use Z for UTC): {value!r}")
+        raise LabelError(f"{where}: {field}: needs a timezone (use Z for UTC): {value!r}")
     return dt.astimezone(UTC)
 
 
-def _date(value: Any) -> date | None:
+def _date(value: Any, where: str) -> date | None:
     if value is None or (isinstance(value, date) and not isinstance(value, datetime)):
         return value
-    return date.fromisoformat(str(value))
+    try:
+        return date.fromisoformat(str(value))
+    except ValueError:
+        raise LabelError(f"{where}: date: not an ISO date (YYYY-MM-DD): {value!r}") from None
 
 
-def label_from_dict(d: dict[str, Any]) -> Label:
+def label_from_dict(
+    d: dict[str, Any], where: str = "label", lines: dict[str, int] | None = None
+) -> Label:
+    """One label. Strict: unknown keys and anything but a real boolean for ``must_alert``
+    are errors (a typo must never turn a must-alert label into a negative)."""
+    item_where = where
+
+    def at(key: str) -> str:
+        """``<file> line N`` of that key when known (YAML), else the label's location."""
+        if lines and key in lines and " line " in item_where:
+            return item_where.rsplit(" line ", 1)[0] + f" line {lines[key]}"
+        return item_where
+
+    unknown = sorted(set(d) - KNOWN_KEYS)
+    if unknown:
+        raise LabelError(
+            f"{at(unknown[0])}: unknown key {unknown[0]!r} "
+            f"(allowed: {', '.join(sorted(KNOWN_KEYS))})"
+        )
     missing = [k for k in ("symbol", "start") if not d.get(k)]
     if missing:
-        raise LabelError(f"label {d!r} is missing {', '.join(missing)}")
-    start = _dt(d["start"], "start")
-    end = _dt(d["end"], "end") if d.get("end") else start
+        raise LabelError(f"{where}: missing {', '.join(missing)}")
+    start = _dt(d["start"], "start", at("start"))
+    end = _dt(d["end"], "end", at("end")) if d.get("end") else start
     if end < start:
-        raise LabelError(f"label {d['symbol']} ends before it starts")
+        raise LabelError(f"{at('end')}: end is before start (the label ends before it starts)")
     must = d.get("must_alert", True)
-    if isinstance(must, str):
-        must = must.strip().lower() in ("true", "yes", "1")
+    if not isinstance(must, bool):
+        raise LabelError(f"{at('must_alert')}: must_alert must be true or false, got {must!r}")
     return Label(
         symbol=str(d["symbol"]).strip().upper(),
         start=start,
         end=end,
         what=str(d.get("what") or ""),
-        must_alert=bool(must),
-        date=_date(d.get("date")),
+        must_alert=must,
+        date=_date(d.get("date"), at("date")),
     )
 
 
@@ -164,14 +199,25 @@ def load_labels(path: Path) -> list[Label]:
     (``[[labels]]``), sorted by (start, symbol)."""
     text = Path(path).read_text(encoding="utf-8")
     suffix = Path(path).suffix.lower()
-    raw: Any
-    if suffix == ".json":
-        raw = json.loads(text)
-    elif suffix == ".toml":
-        raw = tomllib.loads(text).get("labels", [])
-    else:
-        raw = parse_yaml_list(text)
-    if not isinstance(raw, list):
-        raise LabelError(f"{path}: expected a list of labels")
-    labels = [label_from_dict(d) for d in raw]
+    items: list[tuple[str, Any, dict[str, int] | None]]
+    try:
+        if suffix == ".json":
+            raw: Any = json.loads(text)
+        elif suffix == ".toml":
+            raw = tomllib.loads(text).get("labels", [])
+        else:
+            items = [(f"{path} line {n}", d, ln) for n, d, ln in parse_yaml_items(text)]
+            raw = None
+    except LabelError as exc:
+        raise LabelError(f"{path} {exc}") from None
+    except ValueError as exc:  # JSON / TOML syntax
+        raise LabelError(f"{path}: {exc}") from None
+    if raw is not None:
+        if not isinstance(raw, list):
+            raise LabelError(f"{path}: expected a list of labels")
+        items = [(f"{path} label #{i}", d, None) for i, d in enumerate(raw, 1)]
+    for where, d, _ in items:
+        if not isinstance(d, dict):
+            raise LabelError(f"{where}: expected a mapping, got {d!r}")
+    labels = [label_from_dict(d, where, ln) for where, d, ln in items]
     return sorted(labels, key=lambda lb: (lb.start, lb.symbol))
