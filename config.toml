@@ -66,6 +66,8 @@ disagreement_pp = 0.5
 split_guard_pct = 40.0
 market_wide_min_tickers = 3
 market_wide_window_min = 10
+market_wide_peer_frac = 0.75   # O-50
+price_only_hold_polls = 1      # O-40
 
 [scoring]              # O-13, O-23
 heavy_news = 55.0
@@ -83,6 +85,7 @@ max_interrupts_per_hour = 2
 max_interrupts_per_day = 6
 critical_news_interrupts = true
 quiet_hours_breakthrough = []
+hourly_cap_exempt_ladder_pct = 7.0   # O-40, O-49: also exempt from the daily cap
 
 [providers.price]      # O-20 (Twelve Data cut in consultant review 2)
 chain = ["finnhub", "alpaca", "yfinance"]

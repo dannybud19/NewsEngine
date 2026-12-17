@@ -411,7 +411,9 @@ class Alert(_Mutable):
     score: float | None = None
     ladder_level: int | None = None
     arm: int = Field(default=0, ge=0)  # bumps each time the ladder re-arms below 3% [O-51]
+    members: list[str] = Field(default_factory=list)  # market_wide: tickers in the group [O-24]
     deferred: bool = False
+    hourly_cap_exempt: bool = False  # passed a spent budget as a >=7% step or critical [O-40]
     gate_trace: list[str] = Field(default_factory=list)
     delivered: dict[str, UtcDatetime] = Field(default_factory=dict)
     created_at: UtcDatetime
@@ -427,10 +429,10 @@ class Alert(_Mutable):
             self.direction is None or self.window_start is None
         ):
             raise ValueError("market_wide alerts need direction and window_start [O-24]")
-        if self.kind is not AlertKind.MARKET_WIDE and self.story_id is None:
-            if self.ladder_level is None:
+        if self.kind is not AlertKind.MARKET_WIDE:
+            if self.story_id is None and self.ladder_level is None:
                 raise ValueError("an alert needs a story_id or a ladder_level for its dedupe key")
-            if self.direction is None:
+            if self.ladder_level is not None and self.direction is None:
                 raise ValueError("ladder alerts need a direction for their dedupe key [O-51]")
         return self
 
@@ -442,12 +444,15 @@ class Alert(_Mutable):
     def dedupe_key(self) -> str:
         """Same key = same alert; ``Store.add_alert`` refuses a second one [consultant P1-B].
 
-        - story alerts [O-52]: ``{kind}|{story_id}|{tier}``. No day: a story that runs from
-          after-hours into the next pre-market is still one story. A DIGEST row can later be
-          upgraded to an INTERRUPT row; the P6 gates decide whether that is allowed.
+        - story alerts with no ladder level [O-52]: ``{kind}|{story_id}|{tier}``. No day: a
+          story that runs from after-hours into the next pre-market is still one story. A
+          DIGEST row can later be upgraded to an INTERRUPT row; the P6 gates decide whether
+          that is allowed.
         - price ladder [O-51]: ``{kind}|{tickers}|ladder:{level}|{direction}|arm:{n}|{day}``,
           where ``arm`` counts re-arms (move fell back under 3%), so a second 4% move the same
-          day after a re-arm is a new alert.
+          day after a re-arm is a new alert. Any alert with a ``ladder_level`` uses this
+          family, a ``news_and_move`` ladder row with a story attached included (ARCH 4.3
+          table), so a story that alerted at 4% can still push its 7% step.
         - market-wide:   ``market_wide|mw|{direction}|{window_start}|{session_day}``
 
         Gate state (one-per-story, ladder steps, budgets) is rebuilt at start-up from
@@ -459,7 +464,7 @@ class Alert(_Mutable):
             assert self.direction is not None and self.window_start is not None
             start = self.window_start.strftime("%Y-%m-%dT%H:%MZ")
             return f"market_wide|mw|{self.direction.value}|{start}|{day}"
-        if self.story_id is not None:
+        if self.story_id is not None and self.ladder_level is None:
             return f"{self.kind.value}|{self.story_id}|{self.tier.value}"
         assert self.direction is not None
         tickers = "+".join(sorted(t.upper() for t in self.tickers))
