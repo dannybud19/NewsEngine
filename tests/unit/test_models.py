@@ -135,9 +135,7 @@ def test_dedupe_key_shapes() -> None:
     assert Alert(**alert_kwargs(ladder_level=7)).dedupe_key != price.dedupe_key
     assert Alert(**alert_kwargs(session_day=date(2026, 12, 18))).dedupe_key != price.dedupe_key
 
-    story = Alert(
-        **alert_kwargs(kind=AlertKind.NEWS_AND_MOVE, story_id="s9", ladder_level=None)
-    )
+    story = Alert(**alert_kwargs(kind=AlertKind.NEWS_AND_MOVE, story_id="s9", ladder_level=None))
     assert story.dedupe_key == "news_and_move|NVDA|story:s9|interrupt|2026-12-17"
     digest_row = Alert(
         **alert_kwargs(

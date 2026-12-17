@@ -31,7 +31,9 @@ class SecretMasker:
                 value = value.replace(secret, MASK)
             return value
         if isinstance(value, dict):
-            return {k: MASK if _SECRET_KEY.search(str(k)) else self._scrub(v) for k, v in value.items()}
+            return {
+                k: MASK if _SECRET_KEY.search(str(k)) else self._scrub(v) for k, v in value.items()
+            }
         if isinstance(value, list | tuple):
             return type(value)(self._scrub(v) for v in value)
         return value

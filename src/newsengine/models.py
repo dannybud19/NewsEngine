@@ -393,8 +393,10 @@ class Alert(_Mutable):
             self.direction is None or self.window_start is None
         ):
             raise ValueError("market_wide alerts need direction and window_start [O-24]")
-        if self.kind is not AlertKind.MARKET_WIDE and self.story_id is None and (
-            self.ladder_level is None
+        if (
+            self.kind is not AlertKind.MARKET_WIDE
+            and self.story_id is None
+            and (self.ladder_level is None)
         ):
             raise ValueError("an alert needs a story_id or a ladder_level for its dedupe key")
         return self

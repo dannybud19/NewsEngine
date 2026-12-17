@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Sequence
 from datetime import date, datetime, timedelta
-from typing import Any, TypeVar
+from typing import Any
 
 import numpy as np
 from pydantic import BaseModel
@@ -28,10 +28,8 @@ from newsengine.models import (
 )
 from newsengine.store.base import AGE_FIELD, FOREVER_FIELDS, TICK_TTL_DAYS, TIER_FIELD
 
-M = TypeVar("M", bound=BaseModel)
 
-
-def _copy(m: M) -> M:
+def _copy[M: BaseModel](m: M) -> M:
     return m.model_copy(deep=True)
 
 
@@ -263,7 +261,12 @@ class InMemoryStore:
         """Like Mongo ``update_many({tier: from, age < older_than}, {$unset, $set: {tier}})``.
         Unset fields go back to their model default. Forever fields are refused [D-12]."""
         coll: dict[str, Any] = self._collection(kind)
-        model: type[BaseModel] = {"articles": Article, "stories": Story, "alerts": Alert}[kind]
+        models: dict[str, type[BaseModel]] = {
+            "articles": Article,
+            "stories": Story,
+            "alerts": Alert,
+        }
+        model = models[kind]
         forbidden = FOREVER_FIELDS[kind].intersection(unset_fields)
         if forbidden:
             raise ValueError(f"{kind}: {sorted(forbidden)} are kept forever and cannot be unset")
@@ -286,11 +289,11 @@ class InMemoryStore:
 
     def _collection(self, kind: str) -> dict[str, Any]:
         if kind == "articles":
-            return self._articles  # type: ignore[return-value]
+            return self._articles
         if kind == "stories":
-            return self._stories  # type: ignore[return-value]
+            return self._stories
         if kind == "alerts":
-            return self._alerts  # type: ignore[return-value]
+            return self._alerts
         raise ValueError(f"unknown kind {kind!r}; expected articles, stories or alerts")
 
     async def expire(self, now: datetime) -> int:

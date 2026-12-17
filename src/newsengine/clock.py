@@ -21,9 +21,7 @@ import time
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Protocol, TypeVar, runtime_checkable
-
-T = TypeVar("T")
+from typing import Any, Protocol, runtime_checkable
 
 MAX_SLEEP_CHUNK_S = 5.0
 
@@ -46,7 +44,7 @@ class Clock(Protocol):
         """Primitive sleep. Callers go through :func:`sleep_until` and never pass more than 5 s."""
         ...
 
-    async def wait_for(self, aw: Awaitable[T], timeout: float) -> T:
+    async def wait_for[T](self, aw: Awaitable[T], timeout: float) -> T:
         """Await ``aw`` but give up after ``timeout`` seconds of THIS clock's time, raising
         ``TimeoutError`` and cancelling ``aw``. The only timeout primitive in the engine
         (``asyncio.wait_for`` / ``asyncio.timeout`` are banned outside this module) [P1-A]."""
@@ -68,7 +66,7 @@ class SystemClock:
     async def sleep(self, seconds: float) -> None:
         await asyncio.sleep(max(0.0, seconds))
 
-    async def wait_for(self, aw: Awaitable[T], timeout: float) -> T:
+    async def wait_for[T](self, aw: Awaitable[T], timeout: float) -> T:
         return await asyncio.wait_for(aw, timeout)
 
 
@@ -121,7 +119,7 @@ class FakeClock:
         heapq.heappush(self._heap, _Sleeper(self._mono + seconds, next(self._counter), fut))
         await fut
 
-    async def wait_for(self, aw: Awaitable[T], timeout: float) -> T:
+    async def wait_for[T](self, aw: Awaitable[T], timeout: float) -> T:
         """Timeout driven by this clock's sleepers, so tests control it with ``advance``."""
         return await _race_with_clock(self, aw, timeout)
 
@@ -183,11 +181,12 @@ class FakeClock:
         await self.settle()
 
 
-async def _race_with_clock(clock: Clock, aw: Awaitable[T], timeout: float) -> T:
+async def _race_with_clock[T](clock: Clock, aw: Awaitable[T], timeout: float) -> T:
     task: asyncio.Future[T] = asyncio.ensure_future(aw)
-    timer = asyncio.ensure_future(clock.sleep(timeout))
+    timer: asyncio.Future[None] = asyncio.ensure_future(clock.sleep(timeout))
+    pending: set[asyncio.Future[Any]] = {task, timer}
     try:
-        await asyncio.wait({task, timer}, return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
     except asyncio.CancelledError:
         task.cancel()
         timer.cancel()

@@ -116,8 +116,13 @@ async def test_latest_roundtrip(store: Store) -> None:
 
 async def test_ticks_and_bars_roundtrip(store: Store) -> None:
     ticks = [
-        PriceTick(ts=NOW + timedelta(seconds=s), symbol="NVDA", source="f", price=100 + s,
-                  session=Session.REGULAR)
+        PriceTick(
+            ts=NOW + timedelta(seconds=s),
+            symbol="NVDA",
+            source="f",
+            price=100 + s,
+            session=Session.REGULAR,
+        )
         for s in (60, 0, 30)
     ]
     await store.add_ticks(ticks)
@@ -298,9 +303,7 @@ async def test_compact_unsets_fields_keeps_forever_fields(store: Store) -> None:
     fresh = article(2, age_h=1, embedding=[1.0, 0.0])
     await store.upsert_article(old)
     await store.upsert_article(fresh)
-    n = await store.compact(
-        "articles", 0, 1, NOW - timedelta(days=14), ["snippet", "embedding"]
-    )
+    n = await store.compact("articles", 0, 1, NOW - timedelta(days=14), ["snippet", "embedding"])
     assert n == 1
     got = await store.find_exact(None, old.url_key, "")
     assert got is not None
@@ -343,21 +346,47 @@ async def test_compact_rejects_bad_input(store: Store) -> None:
 
 
 async def test_expire_emulates_ttl(store: Store) -> None:
-    old_tick = PriceTick(ts=NOW - timedelta(days=15), symbol="NVDA", source="f", price=1,
-                         session=Session.REGULAR)
-    new_tick = PriceTick(ts=NOW - timedelta(days=13), symbol="NVDA", source="f", price=2,
-                         session=Session.REGULAR)
+    old_tick = PriceTick(
+        ts=NOW - timedelta(days=15), symbol="NVDA", source="f", price=1, session=Session.REGULAR
+    )
+    new_tick = PriceTick(
+        ts=NOW - timedelta(days=13), symbol="NVDA", source="f", price=2, session=Session.REGULAR
+    )
     await store.add_ticks([old_tick, new_tick])
-    expired_bar = PriceBar(symbol="NVDA", res=BarRes.M1, t=NOW - timedelta(days=15), o=1, h=1,
-                           l=1, c=1, expire_at=NOW - timedelta(days=1))
-    live_bar = PriceBar(symbol="NVDA", res=BarRes.M5, t=NOW - timedelta(days=15), o=1, h=1,
-                        l=1, c=1, expire_at=NOW + timedelta(days=16))
-    daily_bar = PriceBar(symbol="NVDA", res=BarRes.D1, t=NOW - timedelta(days=900), o=1, h=1,
-                         l=1, c=1)
+    expired_bar = PriceBar(
+        symbol="NVDA",
+        res=BarRes.M1,
+        t=NOW - timedelta(days=15),
+        o=1,
+        h=1,
+        l=1,
+        c=1,
+        expire_at=NOW - timedelta(days=1),
+    )
+    live_bar = PriceBar(
+        symbol="NVDA",
+        res=BarRes.M5,
+        t=NOW - timedelta(days=15),
+        o=1,
+        h=1,
+        l=1,
+        c=1,
+        expire_at=NOW + timedelta(days=16),
+    )
+    daily_bar = PriceBar(
+        symbol="NVDA", res=BarRes.D1, t=NOW - timedelta(days=900), o=1, h=1, l=1, c=1
+    )
     await store.upsert_bars([expired_bar, live_bar, daily_bar])
-    await store.add_digest(Digest(id="old", created_at=NOW - timedelta(days=400), window_from=NOW,
-                                  window_to=NOW, reason=DigestReason.WAKE,
-                                  expire_at=NOW - timedelta(days=35)))
+    await store.add_digest(
+        Digest(
+            id="old",
+            created_at=NOW - timedelta(days=400),
+            window_from=NOW,
+            window_to=NOW,
+            reason=DigestReason.WAKE,
+            expire_at=NOW - timedelta(days=35),
+        )
+    )
     removed = await store.expire(NOW)
     assert removed == 3
     span = (NOW - timedelta(days=1000), NOW)
