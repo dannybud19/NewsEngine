@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import SecretStr
 
 from newsengine import cli
 from newsengine.config import Settings
@@ -19,6 +20,7 @@ from newsengine.replay.compare import (
     with_overrides,
 )
 from newsengine.replay.labels import load_labels
+from newsengine.replay.runner import config_hash
 from tests.fakes import fixture_day
 from tests.replay.shared import FIXTURE_DIR, LABELS
 
@@ -35,8 +37,9 @@ async def test_trigger_4_vs_3(tmp_path: Path) -> None:
     assert b.recall == 1.0 and b.precision == 1.0 and b.duplicate_rate == 0.0
     assert table.changed == {"price.trigger_pct": (4.0, 3.0)}
     text = table.render()
-    for col in ("recall", "precision", "alerts/day", "dup rate", "Claude calls"):
+    for col in ("recall", "precision", "alerts/day", "dup rate", "Claude calls", "replay misses"):
         assert col in text
+    assert all(line.endswith("| 0 |") for line in text.splitlines()[2:])  # no misses
     lines = text.splitlines()
     assert (
         len(lines) == 4
@@ -159,6 +162,7 @@ def test_cli_replay_missing_day_fails_cleanly(
     ],
 )
 def test_cli_bad_inputs_one_line_no_traceback(
+    clean_env: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -176,9 +180,64 @@ def test_cli_bad_inputs_one_line_no_traceback(
 
 
 def test_cli_compare_bad_set_is_one_line(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    clean_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
     code = cli.main(["compare", "--dir", str(FIXTURE_DIR), "--set", "price.nope=3"])
     err = capsys.readouterr().err
     assert code == 2 and "unknown config key" in err and len(err.strip().splitlines()) == 1
+
+
+def test_env_never_changes_a_replay_config_or_its_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = tmp_path / "base.toml"
+    p.write_text("[price]\ntrigger_pct = 4.0\n")
+    before = load_config(p)
+    h_before = config_hash(before)
+    monkeypatch.setenv("NE_PRICE__TRIGGER_PCT", "1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+    monkeypatch.setenv("MONGODB_URI", "x")
+    after = load_config(p)
+    assert after.price.trigger_pct == 4.0
+    assert not after.has_secret("anthropic_api_key") and not after.has_secret("mongodb_uri")
+    assert config_hash(after) == h_before
+    trial = with_overrides(after, ["price.trigger_pct=3"])
+    assert trial.price.trigger_pct == 3.0 and not trial.has_secret("anthropic_api_key")
+    # a secret set directly still never reaches the hash
+    keyed = after.model_copy(update={"anthropic_api_key": SecretStr("x")})
+    assert config_hash(keyed) == h_before
+
+
+def test_cli_warns_about_ignored_env_overrides(
+    clean_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: dict[str, Any] = {}
+
+    async def fake_compare(days: Any, base: Any, trial: Any, labels: Any, **kw: Any) -> Any:
+        seen.update(base=base, trial=trial)
+        return _fake_table()
+
+    monkeypatch.setattr(compare_mod, "compare", fake_compare)
+    monkeypatch.setenv("NE_PRICE__TRIGGER_PCT", "1")
+    code = cli.main(["compare", "--dir", str(FIXTURE_DIR), "--set", "price.trigger_pct=3"])
+    assert code == 0
+    err = capsys.readouterr().err
+    assert "ignoring environment overrides NE_PRICE__TRIGGER_PCT" in err
+    assert seen["base"].price.trigger_pct == 4.0 and seen["trial"].price.trigger_pct == 3.0
+
+
+def test_compare_markdown_warns_on_misses() -> None:
+    from newsengine.replay.compare import CompareRow
+    from newsengine.replay.metrics import compute
+
+    m = compute([], None)
+    table = CompareTable(
+        rows=[CompareRow("base", "h1", m, ["d"], 0), CompareRow("trial", "h2", m, ["d"], 7)]
+    )
+    md = table.markdown()
+    assert "replay misses" in md and "trial=7" in md and "WARNING" in md
+    assert "| n/a |" in table.render()  # no labels: recall/precision n/a

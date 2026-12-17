@@ -22,10 +22,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from newsengine.config import SECRET_FIELDS, Settings, load_settings
+from newsengine.config import SECRET_FIELDS, Settings
 from newsengine.replay.labels import Label
 from newsengine.replay.metrics import Metrics, fmt
-from newsengine.replay.runner import MultiRun, config_hash, run_days
+from newsengine.replay.runner import (
+    MultiRun,
+    ReplaySettings,
+    config_hash,
+    run_days,
+    settings_from_toml,
+)
 
 COLUMNS: tuple[tuple[str, str], ...] = (
     ("alerts_per_day", "alerts/day"),
@@ -56,7 +62,7 @@ class CompareTable:
 
     def render(self) -> str:
         keys = list(self.changed)
-        head = ["config", *keys, *(label for _, label in COLUMNS)]
+        head = ["config", *keys, *(label for _, label in COLUMNS), "replay misses"]
         lines = [
             "| " + " | ".join(head) + " |",
             "|" + "|".join("---" for _ in head) + "|",
@@ -64,7 +70,7 @@ class CompareTable:
         for i, row in enumerate(self.rows):
             vals = [self.changed[k][min(i, 1)] for k in keys]
             mets = [getattr(row.metrics, attr) for attr, _ in COLUMNS]
-            cells = [row.name, *(fmt(v) for v in vals), *(fmt(v) for v in mets)]
+            cells = [row.name, *(fmt(v) for v in vals), *(fmt(v) for v in mets), str(row.misses)]
             lines.append("| " + " | ".join(cells) + " |")
         return "\n".join(lines)
 
@@ -78,6 +84,14 @@ class CompareTable:
         if self.skipped:
             out.append(f"Skipped (no recordings): {', '.join(self.skipped)}")
         out += ["", self.render(), ""]
+        missing = [f"{r.name}={r.misses}" for r in self.rows if r.misses]
+        if missing:
+            out += [
+                "WARNING: requests with no recording yet (replay misses): "
+                + ", ".join(missing)
+                + ". Those polls saw a 503, so the days have gaps.",
+                "",
+            ]
         if self.changed:
             out += ["## What changed", "", "| key | base | trial |", "|---|---|---|"]
             out += [f"| {k} | {fmt(a)} | {fmt(b)} |" for k, (a, b) in self.changed.items()]
@@ -104,11 +118,11 @@ class CompareTable:
 
 # ------------------------------------------------------------------ configs
 def load_config(path: Path) -> Settings:
-    """A config file as the replay sees it: defaults < TOML (no ``.env``: replays never need
-    keys, and a developer's ``.env`` must not change a comparison)."""
+    """A config file as the replay sees it: defaults < TOML, nothing from ``.env`` or the
+    environment (``NE_*`` overrides are ignored), so base and trial are what the files say."""
     if not Path(path).is_file():
         raise FileNotFoundError(f"config not found: {path}")
-    return load_settings(Path(path), _env_file=None)
+    return settings_from_toml(Path(path))
 
 
 def _coerce(raw: str) -> Any:
@@ -149,7 +163,7 @@ def with_overrides(base: Settings, overrides: Mapping[str, Any] | Sequence[str])
         if parts[-1] not in node:
             raise ValueError(f"unknown config key {dotted!r}")
         node[parts[-1]] = value
-    return Settings(_env_file=None, **data)
+    return ReplaySettings(**data)
 
 
 def _flat(d: Mapping[str, Any], prefix: str = "") -> dict[str, Any]:
