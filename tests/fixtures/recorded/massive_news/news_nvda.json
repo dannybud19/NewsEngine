@@ -1,0 +1,57 @@
+{
+  "results": [
+    {
+      "id": "a1b2c3",
+      "publisher": {
+        "name": "The Motley Fool",
+        "homepage_url": "https://www.fool.com/",
+        "logo_url": "https://x/logo.svg",
+        "favicon_url": "https://x/fav.ico"
+      },
+      "title": "3 AI Stocks to Buy Before 2027",
+      "author": "A Writer",
+      "published_utc": "2026-12-17T14:05:00Z",
+      "article_url": "https://www.fool.com/investing/2026/12/17/3-ai-stocks-to-buy/",
+      "tickers": [
+        "NVDA",
+        "MSFT",
+        "AMZN",
+        "AVGO"
+      ],
+      "image_url": "https://x/img.png",
+      "description": "Nvidia, Microsoft and Amazon look cheap.",
+      "keywords": [
+        "AI",
+        "stocks"
+      ],
+      "insights": [
+        {
+          "ticker": "NVDA",
+          "sentiment": "positive",
+          "sentiment_reasoning": "..."
+        }
+      ]
+    },
+    {
+      "id": "d4e5f6",
+      "publisher": {
+        "name": "Investing.com",
+        "homepage_url": "https://www.investing.com/"
+      },
+      "title": "Nvidia shares climb on new export licence",
+      "author": "B Writer",
+      "published_utc": "2026-12-17T14:20:00Z",
+      "article_url": "https://www.investing.com/news/stock-market-news/nvidia-export-licence-123",
+      "tickers": [
+        "NVDA"
+      ],
+      "description": "Nvidia got a US licence to ship chips.",
+      "keywords": [
+        "Nvidia"
+      ]
+    }
+  ],
+  "status": "OK",
+  "request_id": "req-1",
+  "count": 2
+}

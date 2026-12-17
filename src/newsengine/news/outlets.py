@@ -93,8 +93,25 @@ def registrable_domain(host: str) -> str:
     return ".".join(labels[-2:])
 
 
+# Labels seen in feeds that taxonomy's alias table does not spell out yet.
+EXTRA_ALIASES: dict[str, str] = {
+    "yahoo finance": "yahoo",
+    "yahoo news": "yahoo",
+    "yahoo finance video": "yahoo",
+    "msn money": "msn",
+    "ap news": "ap",
+    "the associated press": "ap",
+    "bloomberg.com": "bloomberg",
+    "bloomberg news": "bloomberg",
+    "reuters.com": "reuters",
+    "cnbc.com": "cnbc",
+    "the motley fool": "fool",
+}
+
+
 def _alias(text: str) -> str | None:
-    return OUTLET_ALIASES.get(text.strip().lower())
+    key = text.strip().lower()
+    return OUTLET_ALIASES.get(key) or EXTRA_ALIASES.get(key)
 
 
 def _is_aggregator_id(outlet: str) -> bool:
@@ -129,9 +146,8 @@ def outlet_key(item: NewsItem) -> str | None:
             return alias
     source_url = item.extra.get("source_url")
     if isinstance(source_url, str) and source_url.strip():
-        found = domain_outlet(source_url)
-        if found is not None:
-            return found
+        # the publisher's own homepage is authoritative: an aggregator here means no outlet
+        return domain_outlet(source_url)
     found = domain_outlet(item.url)
     if found is not None:
         return found
