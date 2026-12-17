@@ -198,3 +198,13 @@ async def test_probe_exception_counts_as_offline(fake_clock: FakeClock) -> None:
     gate = NetworkGate(fake_clock, probe=bad_probe)
     assert await gate.probe_once() is False
     await gate.wait_online()  # not offline: returns at once
+
+
+def test_probe_interval_comes_from_config(clean_env) -> None:  # type: ignore[no-untyped-def]
+    from newsengine.config import Settings
+
+    settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    assert settings.network.offline_probe_interval_s == 10.0
+    clock = FakeClock(datetime(2026, 12, 17, 15, 0, tzinfo=UTC))
+    gate = NetworkGate(clock, probe_interval_s=settings.network.offline_probe_interval_s)
+    assert gate.probe_interval_s == 10.0
