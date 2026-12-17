@@ -1,0 +1,149 @@
+"""Two-config compare: "change 4% to 3%, replay, compare" (P9a) [D-14, O-46]."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from newsengine import cli
+from newsengine.config import Settings
+from newsengine.replay import compare as compare_mod
+from newsengine.replay.compare import (
+    CompareTable,
+    compare,
+    config_diff,
+    load_config,
+    with_overrides,
+)
+from newsengine.replay.labels import load_labels
+from tests.fakes import fixture_day
+from tests.replay.shared import FIXTURE_DIR, LABELS
+
+
+async def test_trigger_4_vs_3(tmp_path: Path) -> None:
+    base = fixture_day.settings()
+    trial = with_overrides(base, ["price.trigger_pct=3"])
+    table = await compare(
+        [("fixture-day", FIXTURE_DIR)], base, trial, load_labels(LABELS), out_dir=tmp_path
+    )
+    assert [r.name for r in table.rows] == ["base", "trial"]
+    b, t = table.rows[0].metrics, table.rows[1].metrics
+    assert t.interrupts >= b.interrupts
+    assert b.recall == 1.0 and b.precision == 1.0 and b.duplicate_rate == 0.0
+    assert table.changed == {"price.trigger_pct": (4.0, 3.0)}
+    text = table.render()
+    for col in ("recall", "precision", "alerts/day", "dup rate", "Claude calls"):
+        assert col in text
+    lines = text.splitlines()
+    assert (
+        len(lines) == 4
+        and lines[2].startswith("| base | 4.00")
+        and lines[3].startswith("| trial | 3.00")
+    )
+    assert table.rows[0].config_hash != table.rows[1].config_hash
+    md = (tmp_path / "compare.md").read_text()
+    assert "## What changed" in md and "| price.trigger_pct | 4.00 | 3.00 |" in md
+    data = json.loads((tmp_path / "compare.json").read_text())
+    assert [r["name"] for r in data["rows"]] == ["base", "trial"]
+    assert (tmp_path / "base" / "fixture-day" / "alerts.jsonl").is_file()
+    assert (tmp_path / "trial" / "fixture-day" / "report.md").is_file()
+
+
+def test_with_overrides_and_diff() -> None:
+    base = Settings(_env_file=None)
+    trial = with_overrides(base, {"price.trigger_pct": 3.0, "alerts.max_interrupts_per_day": 4})
+    assert trial.price.trigger_pct == 3.0
+    assert set(config_diff(base, trial)) == {"price.trigger_pct", "alerts.max_interrupts_per_day"}
+    assert with_overrides(base, ["price.ladder=[3, 6, 9]"]).price.ladder == [3.0, 6.0, 9.0]
+    assert with_overrides(base, ["app.log_json=false"]).app.log_json is False
+    with pytest.raises(ValueError, match="unknown config key"):
+        with_overrides(base, ["price.nope=1"])
+    with pytest.raises(ValueError, match="unknown config section"):
+        with_overrides(base, ["nope.trigger_pct=1"])
+    with pytest.raises(ValueError, match=r"section\.key=value"):
+        with_overrides(base, ["price.trigger_pct"])
+
+
+def test_load_config_reads_toml_without_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("FINNHUB_API_KEY=from-dotenv\n")
+    monkeypatch.chdir(tmp_path)
+    p = tmp_path / "trial.toml"
+    p.write_text("[price]\ntrigger_pct = 3.0\n")
+    cfg = load_config(p)
+    assert cfg.price.trigger_pct == 3.0 and not cfg.has_secret("finnhub_api_key")
+    with pytest.raises(FileNotFoundError):
+        load_config(tmp_path / "missing.toml")
+
+
+# ------------------------------------------------------------------ CLI wiring
+def _fake_table() -> CompareTable:
+    return CompareTable(rows=[], changed={})
+
+
+def test_cli_compare_with_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: dict[str, Any] = {}
+
+    async def fake_compare(days: Any, base: Any, trial: Any, labels: Any, **kw: Any) -> Any:
+        seen.update(days=days, base=base, trial=trial, labels=labels, out=kw["out_dir"])
+        return _fake_table()
+
+    monkeypatch.setattr(compare_mod, "compare", fake_compare)
+    monkeypatch.chdir(tmp_path)
+    code = cli.main(
+        [
+            "compare",
+            "--dir",
+            str(FIXTURE_DIR),
+            "--labels",
+            str(LABELS),
+            "--set",
+            "price.trigger_pct=3",
+            "--out",
+            str(tmp_path / "o"),
+        ]
+    )
+    assert code == 0
+    assert seen["days"] == [("fixture-day", FIXTURE_DIR)]
+    assert isinstance(seen["trial"], Settings) and seen["trial"].price.trigger_pct == 3.0
+    assert len(seen["labels"]) == 6 and seen["out"] == tmp_path / "o"
+    assert "Config compare" in capsys.readouterr().out
+
+
+def test_cli_replay_compare_alias_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: dict[str, Any] = {}
+
+    async def fake_compare(days: Any, base: Any, trial: Any, labels: Any, **kw: Any) -> Any:
+        seen.update(days=days, base=base, trial=trial, labels=labels)
+        return _fake_table()
+
+    monkeypatch.setattr(compare_mod, "compare", fake_compare)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "base.toml").write_text("[price]\ntrigger_pct = 4.0\n")
+    (tmp_path / "trial.toml").write_text("[price]\ntrigger_pct = 3.0\n")
+    argv = ["replay", "--days", "2026-12-15..2026-12-16", "--recordings", str(tmp_path)]
+    code = cli.main([*argv, "--compare", "base.toml", "trial.toml"])
+    assert code == 0
+    assert seen["base"] == Path("base.toml") and seen["trial"] == Path("trial.toml")
+    assert [d for d, _ in seen["days"]] == ["2026-12-15", "2026-12-16"]
+    assert seen["labels"] is None
+    # no trial at all
+    assert cli.main(["compare", "--dir", str(FIXTURE_DIR)]) == 2
+    assert "give a trial config" in capsys.readouterr().err
+
+
+def test_cli_replay_missing_day_fails_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    code = cli.main(["replay", "--day", "2026-12-01", "--recordings", str(tmp_path)])
+    assert code == 1
+    assert "no recorded days" in capsys.readouterr().err
