@@ -117,6 +117,7 @@ class QuietHoursSettings(_Section):
 class PriceSettings(_Section):
     trigger_pct: float = 4.0  # D-06
     early_bar_pct: float = 1.5  # D-08, O-35
+    move_since_news_window_min: int = 60  # O-35: the early bar only counts this long after news
     digest_pct: float = 2.5
     ladder: list[float] = Field(default_factory=lambda: [4.0, 7.0, 10.0])  # O-13, O-24
     rearm_below_pct: float = 3.0
@@ -139,6 +140,9 @@ class ScoringSettings(_Section):
     velocity_k: float = 2.0
     relevance_min: float = 60.0
     roundup_min_tickers: int = 3  # O-23
+    enrich_min_severity: int = 7  # O-42: candidate heavy stories (S >= 7 and N >= 40)
+    enrich_min_score: float = 40.0
+    enrich_recheck_min: int = 15  # one re-check, never more (ARCH 10.4)
 
 
 class AlertSettings(_Section):

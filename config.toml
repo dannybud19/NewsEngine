@@ -57,6 +57,7 @@ end = "18:00"
 [price]
 trigger_pct = 4.0      # D-06
 early_bar_pct = 1.5    # D-08, measured since the news was first seen (O-35)
+move_since_news_window_min = 60   # O-35: early bar counts within 60 min of first seen
 digest_pct = 2.5
 ladder = [4.0, 7.0, 10.0]
 rearm_below_pct = 3.0
@@ -78,6 +79,9 @@ velocity_window_min = 30
 velocity_k = 2.0
 relevance_min = 60.0
 roundup_min_tickers = 3
+enrich_min_severity = 7    # O-42
+enrich_min_score = 40.0
+enrich_recheck_min = 15
 
 [alerts]               # O-01, O-13, O-33
 ticker_cooldown_min = 60

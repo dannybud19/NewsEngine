@@ -343,6 +343,9 @@ class Story(_Mutable):
     event_type: EventType
     status: StoryStatus = StoryStatus.OPEN
     first_seen: UtcDatetime
+    # last price at or before ``first_seen``: the base of ``move_since_news`` and the 1.5%
+    # early bar [O-35, O-62]. Filled from ``PriceBook.price_at`` (scoring.score helper)
+    first_seen_price: Price | None = None
     last_seen: UtcDatetime
     seed_article_id: str
     headline_article_id: str
@@ -357,6 +360,9 @@ class Story(_Mutable):
     has_primary_source: bool = False
     corroboration: Corroboration = Corroboration.SINGLE_SOURCE
     novelty: float = Field(default=1.0, ge=0, le=1)
+    # classifier confidence for the story's event type (best member of that type); the
+    # scorer floors it at 0.95 when a primary source is present (research 03 s5.1)
+    confidence: float | None = Field(default=None, ge=0, le=1)
     corrected: bool = False
     follows: str | None = None
     alerted_tier: Tier | None = None
@@ -479,6 +485,9 @@ class DigestItem(_Frozen):
     headline: str
     one_line: str
     url: str | None = None
+    unconfirmed: bool = False  # single-source story, printed "unconfirmed" [O-38]
+    score: float | None = None
+    deferred: bool = False
     story_id: str | None = None
     alert_id: str | None = None
     event_type: EventType | None = None
@@ -493,6 +502,7 @@ class Digest(_Mutable):
     window_from: UtcDatetime
     window_to: UtcDatetime
     reason: DigestReason
+    alert_ids: list[str] = Field(default_factory=list)
     items: list[DigestItem] = Field(default_factory=list)
     tickers: list[str] = Field(default_factory=list)
     expire_at: UtcDatetime | None = None  # 12 months (ARCH 14.4)

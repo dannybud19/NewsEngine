@@ -210,6 +210,25 @@ class Clusterer:
             await self.store.upsert_article(a)
         return await self._finish(touched)
 
+    async def attach(self, story_id: str, articles: Iterable[Article]) -> list[StoryUpdate]:
+        """Add enrichment articles (P6b, ARCH 10.4) to a known story as members, skipping
+        the matching layers: the enricher searched for this story, so its results belong to
+        it. Outlet stats are rebuilt through ``count_outlets()`` as for any member [O-23].
+        Articles already known are ignored. Returns the story update (empty if unknown)."""
+        lv = self._stories.get(story_id)
+        if lv is None:
+            return []
+        touched: dict[str, _Touched] = {}
+        for a in sorted(articles, key=lambda x: (x.published_at, x.id)):
+            if a.id in self._articles:
+                continue
+            a = a.model_copy(deep=True)
+            self._articles[a.id] = a
+            self._features[a.id] = Features.of_article(a)
+            self._join(lv, a, touched, layer="enrich")
+            await self.store.upsert_article(a)
+        return await self._finish(touched)
+
     async def load_active(self, now: datetime) -> int:
         """Rebuild in-memory state from the store after a restart. Returns stories loaded."""
         since = now - timedelta(hours=self.cfg.follows_lookback_h)
@@ -638,6 +657,12 @@ class Clusterer:
         s.tier1_outlets_30m = count.tier1_in_window
         s.has_primary_source = count.has_primary_source
         s.corroboration = corroboration(count)
+        same = [
+            m.type_confidence
+            for m in members
+            if m.type_confidence is not None and self._type(m.id, s.ticker) is s.event_type
+        ]
+        s.confidence = max(same) if same else None
 
     @staticmethod
     def _headline_rank(m: Article) -> tuple[int, int, datetime, str]:
