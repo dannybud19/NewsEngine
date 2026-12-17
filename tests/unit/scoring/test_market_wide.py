@@ -219,3 +219,23 @@ def test_three_percent_trigger_member_climbing_to_four_stays_grouped() -> None:
         (AlertKind.PRICE_ONLY, 7),
     ]
     assert pushes[1].tickers == ["AAPL"]
+
+
+def test_default_trigger_same_poll_no_double_alert_any_order() -> None:
+    """O-71(f) at the default 4% trigger: three tickers past 4% in the same poll give one
+    market-wide push whichever ticker the poll evaluates first (no member pushes alone)."""
+    paths = {"AAPL": [-4.3] * 6, "MSFT": [-4.1] * 6, "GOOGL": [-4.2] * 6, "NVDA": [0.1] * 6}
+    for order in (list(paths), list(reversed(paths))):
+        rig = run_scenario({tk: paths[tk] for tk in order}, T)
+        pushes = [p.alert for p in rig.pushes() if p.alert]
+        assert [a.kind for a in pushes] == [AlertKind.MARKET_WIDE]
+        assert set(pushes[0].members) == {"AAPL", "MSFT", "GOOGL"}
+
+
+def test_default_trigger_seven_percent_member_keeps_its_own_step() -> None:
+    """At 4%, a ticker already at 7% in the same poll pushes its own 7% step (an escalation,
+    O-49) and is listed in the group for the 4% step; it never gets a second 4% alert."""
+    rig = run_scenario({"AAPL": [-7.5] * 6, "MSFT": [-4.2] * 6, "GOOGL": [-4.2] * 6}, T)
+    pushes = [p.alert for p in rig.pushes() if p.alert]
+    kinds = sorted((a.kind.value, a.ladder_level) for a in pushes)
+    assert kinds == [("market_wide", None), ("price_only", 7)]
