@@ -36,6 +36,7 @@ dev = [
     "detect-secrets>=1.5",
 ]
 yahoo = ["yfinance>=0.2.50"]  # P3: extended-hours price filler (ARCH 2.2 extra)
+ml = ["sentence-transformers>=3.0"]  # P5: MiniLM embedder (ARCH 2.2 extra) [O-19]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/newsengine"]
@@ -102,7 +103,7 @@ strict = true
 
 # P3: optional extra, untyped
 [[tool.mypy.overrides]]
-module = ["yfinance"]
+module = ["yfinance", "sentence_transformers"]
 ignore_missing_imports = true
 
 [tool.pydantic-mypy]
