@@ -18,6 +18,7 @@ dependencies = [
     "tenacity>=9.0",  # P2: retries on the injected Clock [O-38]
     "pandas_market_calendars>=5.0",  # P2: NYSE holidays and early closes [O-10, O-46]
     "httpx>=0.27",  # P2 recorder/replay transport (ARCH lists it for P3; needed one phase early)
+    "feedparser>=6.0",  # P4: RSS/Atom for IR, Yahoo, EDGAR, Google News (ARCH 2.2)
 ]
 
 [project.optional-dependencies]
@@ -114,5 +115,5 @@ exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "\\.\\.\\.$"]
 
 # Untyped third-party libraries
 [[tool.mypy.overrides]]
-module = ["pandas_market_calendars"]
+module = ["pandas_market_calendars", "feedparser"]
 ignore_missing_imports = true

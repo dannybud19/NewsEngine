@@ -1,0 +1,51 @@
+{
+  "cik": "1045810",
+  "entityType": "operating",
+  "name": "NVIDIA CORP",
+  "tickers": [
+    "NVDA"
+  ],
+  "exchanges": [
+    "Nasdaq"
+  ],
+  "filings": {
+    "recent": {
+      "accessionNumber": [
+        "0001045810-26-000201",
+        "0001045810-26-000199",
+        "0001045810-26-000150"
+      ],
+      "filingDate": [
+        "2026-12-17",
+        "2026-12-16",
+        "2026-11-19"
+      ],
+      "acceptanceDateTime": [
+        "2026-12-17T21:05:12.000Z",
+        "2026-12-16T22:10:00.000Z",
+        "2026-11-19T21:20:11.000Z"
+      ],
+      "form": [
+        "8-K",
+        "4",
+        "8-K"
+      ],
+      "items": [
+        "5.02,9.01",
+        "",
+        "2.02,9.01"
+      ],
+      "primaryDocument": [
+        "nvda-20261217.htm",
+        "xslF345X05/wk-form4.xml",
+        "nvda-20261119.htm"
+      ],
+      "primaryDocDescription": [
+        "8-K",
+        "FORM 4",
+        "8-K"
+      ]
+    },
+    "files": []
+  }
+}

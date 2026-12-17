@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<rss version="2.0">
+<channel>
+<title>Yahoo! Finance: AMZN News</title>
+<link>http://finance.yahoo.com/q/h?s=AMZN</link>
+<description>Latest Financial News for AMZN</description>
+<item>
+<description>Amazon to buy a robotics company.</description>
+<guid isPermaLink="false">cnbc-amzn-robotics</guid>
+<link>https://www.cnbc.com/2026/12/17/amazon-robotics-deal.html</link>
+<pubDate>Thu, 17 Dec 2026 19:10:00 +0000</pubDate>
+<title>Amazon agrees to buy robotics company</title>
+</item>
+</channel>
+</rss>
