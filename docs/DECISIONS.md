@@ -36,3 +36,6 @@ Every decision, who made it, and why. `D-xx` = decided by Danny in the planning 
 | ID | Area | Decision | Why |
 |---|---|---|---|
 | O-01 | Quiet hours vs earnings | Default: nothing breaks through quiet hours; earnings/halts go to the top of the digest. A configurable `quiet_hours_breakthrough` list (empty by default) lets Danny opt event types in | D-17 says outside work hours items roll into the digest; Big Tech earnings land ~21:00 UK. Flagged for Danny to confirm (research #8) |
+| O-02 | Summariser model | `claude-sonnet-5-5` with thinking off (`thinking={"type":"between_tools"}`), structured output via `output_config.format`; numbers in alerts come from code, Claude only explains | Verified in research #7; matches D-13 |
+| O-03 | Claude spend guard | In-app cap $0.50/day and $8/month; template fallback (top headline, marked unsummarised) when capped or API down | ~$3/month expected; protects Danny's $100 credits |
+| O-04 | Borderline classification | Optional Haiku 5.5 classifier for unclear news, behind a flag OFF by default | Extends beyond D-13, so off unless Danny enables it |
