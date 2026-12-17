@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import io
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
+import pytest
 from rich.console import Console
 
 from newsengine.api.app import create_app
 from newsengine.clock import FakeClock
+from newsengine.engine.pipeline import Engine
 from newsengine.feed import digest_url, run
 from newsengine.feed.render import FeedState, render
 from newsengine.models import (
@@ -28,6 +31,14 @@ from newsengine.models import (
 from tests.fakes.market import FakeMarket, et, make_engine
 
 T = datetime(2026, 12, 16, 14, 31, 5, tzinfo=UTC)
+
+
+@pytest.fixture
+def eng() -> Iterator[Engine]:
+    clock = FakeClock(et(2026, 12, 16, 10, 0))
+    engine = make_engine(clock, FakeMarket(clock))
+    yield engine
+    engine.localdb.close()
 
 
 def _alert(**kw: Any) -> dict[str, Any]:
@@ -210,9 +221,7 @@ async def _no_sleep(_s: float) -> None:
     await asyncio.sleep(0)
 
 
-async def test_run_down_prints_one_loud_line_then_recovers() -> None:
-    clock = FakeClock(et(2026, 12, 16, 10, 0))
-    eng = make_engine(clock, FakeMarket(clock))
+async def test_run_down_prints_one_loud_line_then_recovers(eng: Engine) -> None:
     app_transport = httpx.ASGITransport(app=create_app(eng.settings, engine=eng))
     fails = {"left": 3}
 
@@ -251,9 +260,7 @@ async def test_run_down_prints_one_loud_line_then_recovers() -> None:
     assert "US widens chip export curbs" in out
 
 
-async def test_run_resumes_with_last_event_id_and_fetches_digest_on_resync() -> None:
-    clock = FakeClock(et(2026, 12, 16, 10, 0))
-    eng = make_engine(clock, FakeMarket(clock))
+async def test_run_resumes_with_last_event_id_and_fetches_digest_on_resync(eng: Engine) -> None:
     for i in range(3):
         await eng.bus.publish("status", {"kind": "test", "n": i})
     app_transport = httpx.ASGITransport(app=create_app(eng.settings, engine=eng))
@@ -297,9 +304,7 @@ async def test_run_resumes_with_last_event_id_and_fetches_digest_on_resync() -> 
     assert "n=3" in out and "n=4" in out and "n=5" in out
 
 
-async def test_run_fetches_digest_on_resync() -> None:
-    clock = FakeClock(et(2026, 12, 16, 10, 0))
-    eng = make_engine(clock, FakeMarket(clock))
+async def test_run_fetches_digest_on_resync(eng: Engine) -> None:
     await eng.bus.publish("status", {"kind": "test"})
     app_transport = httpx.ASGITransport(app=create_app(eng.settings, engine=eng))
     paths: list[str] = []

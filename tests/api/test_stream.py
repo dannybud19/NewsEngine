@@ -8,7 +8,7 @@ uvicorn server in tests/integration/test_sse_reconnect.py.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -35,9 +35,11 @@ START = et(2026, 12, 16, 10, 0)
 
 
 @pytest.fixture
-def engine() -> Engine:
+def engine() -> Iterator[Engine]:
     clock = FakeClock(START)
-    return make_engine(clock, FakeMarket(clock))
+    eng = make_engine(clock, FakeMarket(clock))
+    yield eng
+    eng.localdb.close()
 
 
 def _client(eng: Engine) -> httpx.AsyncClient:

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
@@ -68,9 +69,11 @@ class LiveServer:
 
 
 @pytest.fixture
-def engine() -> Engine:
+def engine() -> Iterator[Engine]:
     clock = FakeClock(et(2026, 12, 16, 10, 0))
-    return make_engine(clock, FakeMarket(clock))
+    eng = make_engine(clock, FakeMarket(clock))
+    yield eng
+    eng.localdb.close()
 
 
 async def _publisher(engine: Engine, n: int, start: int, pause: float = 0.004) -> None:
