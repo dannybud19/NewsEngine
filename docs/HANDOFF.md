@@ -8,7 +8,7 @@ Paused by Danny on Thu 17 Dec 2026, 11:40 UK. Read this first when resuming.
 |---|---|
 | Core MVP (P1 to P9b) | Merged into main. 1,048 passed, 43 skipped (40 need real Mongo, 3 need MiniLM) |
 | H1 alert quality | Branch `hardening-h1-alert-quality`, paused at a clean checkpoint. See its PR for the done / not-done list |
-| H2 runtime and ops | Branch `hardening-h2-runtime-ops`, paused at a clean checkpoint. See its PR for the done / not-done list |
+| H2 runtime and ops | Draft PR #25 (`hardening-h2-runtime-ops`), green (1,048 passed). Done: faster fake-Mongo dedupe (outage test 98 s to 26 s). Not started: rest of test speed (`slow` marker, `make check-all`; `make check` still 6m22s), API before Mongo, O-72, O-64(e), O-71(g), review-3 items 1 to 5 |
 | Scheduled check-ins | Stopped (none pending) |
 | Consultant reviews | #10, #11 answered; #24 (full system) open, items fed into H1/H2 |
 
