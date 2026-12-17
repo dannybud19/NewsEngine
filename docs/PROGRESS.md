@@ -9,7 +9,7 @@ Resume point for every check-in. Newest status at the top of the log.
 | 0 | Repo bootstrap and decision log | done |
 | 1 | Research swarm | done (9/9) + consultant review 1 answered (#10) |
 | 2 | Research synthesis + architecture + phased build plan (consultant-checked) | done (reviews #10, #11 answered) |
-| 3+ | Build phases P1, P2, P3/P4/P6a/P7, P5, P6b, P8a, P8b/P9a, P9b (docs/BUILD_PLAN.md) | P1 #12, P2 #13, P3 #16, P4 #15 merged (375 tests on main); P7 #14 in re-review; P5 and P6a building |
+| 3+ | Build phases P1, P2, P3/P4/P6a/P7, P5, P6b, P8a, P8b/P9a, P9b (docs/BUILD_PLAN.md) | P1 #12, P2 #13, P3 #16, P4 #15, P7 #14, P6a #18, P5 #17 merged (662 tests on main); P6b building |
 | last | Hardening and tests until Saturday | pending |
 
 ## Log
@@ -21,3 +21,4 @@ Resume point for every check-in. Newest status at the top of the log.
 - 03:25 UK: P1 approved on re-review and merged (PR #12). P2 (market time, reliability kit, recording) started.
 - 04:00 UK: P2 approved on re-review (2 blocking reliability bugs fixed) and merged (#13). P3 prices, P4 news, P7 summariser started in parallel worktrees.
 - 04:25 UK: P4 (#15) and P3 (#16) approved after fix rounds and merged; main verified (make check: 375 passed). P5 classify+cluster and P6a price gates started in parallel.
+- 05:10 UK: P7 (#14), P6a (#18), P5 (#17) approved after fix rounds and merged. main verified: 662 passed, 3 skipped (need the real MiniLM model). P6b news scoring started.
