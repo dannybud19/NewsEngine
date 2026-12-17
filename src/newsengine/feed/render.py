@@ -176,8 +176,8 @@ def render(event: str, data: Any, *, tz: tzinfo | None = None) -> str | None:
 
 # ---------------------------------------------------------------- loud lines
 DOWN = (
-    "[bold white on red] STREAM DOWN [/] [red]{reason}. Retrying every {delay:.0f}s; "
-    "the last lines above may be out of date.[/]"
+    "[bold white on red] STREAM DOWN [/] [red]{reason}. Retrying in {delay:.0f}s (backing off "
+    "to 30s); the lines above may be out of date.[/]"
 )
 BACK = "[bold white on green] STREAM BACK [/] reconnected"
 ALL_STALE = (
