@@ -21,7 +21,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-yahoo = ["yfinance>=0.2.50"]  # P3: extended-hours price filler (ARCH 2.2 extra)
 dev = [
     "pytest>=8.3",
     "pytest-asyncio>=1.0",
@@ -34,6 +33,7 @@ dev = [
     "mypy>=1.13",
     "detect-secrets>=1.5",
 ]
+yahoo = ["yfinance>=0.2.50"]  # P3: extended-hours price filler (ARCH 2.2 extra)
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/newsengine"]
@@ -98,6 +98,11 @@ module = [
 ]
 strict = true
 
+# P3: optional extra, untyped
+[[tool.mypy.overrides]]
+module = ["yfinance"]
+ignore_missing_imports = true
+
 [tool.pydantic-mypy]
 init_forbid_extra = true
 init_typed = true
@@ -115,5 +120,5 @@ exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "\\.\\.\\.$"]
 
 # Untyped third-party libraries
 [[tool.mypy.overrides]]
-module = ["pandas_market_calendars", "yfinance"]
+module = ["pandas_market_calendars"]
 ignore_missing_imports = true
