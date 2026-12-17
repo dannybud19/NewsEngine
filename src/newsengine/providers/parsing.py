@@ -34,6 +34,7 @@ def trim_snippet(text: str | None, limit: int = SNIPPET_MAX) -> str | None:
 
 # ------------------------------------------------------------------ timestamps
 
+_UNIX = re.compile(r"^\d+(?:\.\d+)?$")  # "1797541530" or "1797541530.5"
 _AV = re.compile(r"^\d{8}T\d{4}(\d{2})?$")
 
 
@@ -61,8 +62,8 @@ def parse_ts(value: str | int | float | datetime, fmt_hint: str | None = None) -
     if fmt_hint == "av" or _AV.match(text):
         fmt = "%Y%m%dT%H%M%S" if len(text) == 15 else "%Y%m%dT%H%M"
         return datetime.strptime(text, fmt).replace(tzinfo=UTC)
-    if text.isdigit():
-        return parse_ts(int(text), "unix")
+    if _UNIX.match(text):
+        return parse_ts(float(text), "unix")
     if fmt_hint == "rfc822" or (text[:3].isalpha() and "," in text[:5]):
         try:
             return _aware(parsedate_to_datetime(text))
