@@ -435,9 +435,9 @@ All datetimes are tz-aware UTC; a validator rejects naive datetimes. Provider ti
 
 | Candidate comes from | `dedupe_key` |
 |---|---|
-| a ladder row (P2 price row: `price_only`, or `news_and_move` with a story attached) | `price:{ticker}\|{session_day}\|ladder{level}` |
-| a news row (P1 `news_and_move` / `early_move`, `critical_news`, story-based DIGEST / DIGEST_PRIORITY) | `story:{ticker}\|{story_id}\|{tier}` |
-| market-wide grouping | `mw\|{session_day}\|{direction}\|{window_start}` |
+| a ladder row (P2 price row: `price_only`, or `news_and_move` with a story attached) | `{kind}\|{tickers}\|ladder:{level}\|{direction}\|arm:{n}\|{session_day}` (O-51: `arm` counts re-arms below 3%, so a re-armed level can alert again) |
+| a news row (P1 `news_and_move` / `early_move`, `critical_news`, story-based DIGEST / DIGEST_PRIORITY) | `{kind}\|{story_id}\|{tier}` (O-52: no day, so a story spanning after-hours into pre-market alerts once) |
+| market-wide grouping | `market_wide\|mw\|{direction}\|{window_start}\|{session_day}` |
 
 `session_day` is the NY trading date whose day starts at 04:00 ET (`MarketCalendar.session_day`). A story that already alerted through a news row and later crosses a ladder level is handled by the one-per-story gate (update, or a new push only for a higher ladder step), so the two key families cannot push the same event twice. `Store.add_alert` returns False when the key exists; the caller then does nothing (or sends `alert_updated` for an allowed update).
 
