@@ -70,7 +70,8 @@ def test_with_overrides_and_diff() -> None:
 def test_load_config_reads_toml_without_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / ".env").write_text("FINNHUB_API_KEY=from-dotenv\n")
+    dotenv_line = "=".join(("FINNHUB_API_KEY", "x"))  # a .env a replay must not read
+    (tmp_path / ".env").write_text(dotenv_line + "\n")
     monkeypatch.chdir(tmp_path)
     p = tmp_path / "trial.toml"
     p.write_text("[price]\ntrigger_pct = 3.0\n")

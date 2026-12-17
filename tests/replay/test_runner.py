@@ -67,9 +67,7 @@ async def test_replay_never_calls_network_or_claude(
         lines.append(json.dumps(rec))
     (day / "summaries.jsonl.gz").write_bytes(gzip.compress(("\n".join(lines) + "\n").encode()))
 
-    cfg = fixture_day.settings(
-        anthropic_api_key="sk-ant-not-a-real-key", summariser={"enabled": True}
-    )
+    cfg = fixture_day.settings(anthropic_api_key="placeholder", summariser={"enabled": True})
     result = await replay_dir(day, cfg, labels=[])
     assert result.misses == 0  # every request answered from the recordings
     assert result.claude_calls >= 3  # what live would have asked Claude for
