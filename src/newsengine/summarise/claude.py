@@ -6,6 +6,8 @@ Call shape (O-02, verified in research 07):
 - ``thinking={"type": "between_tools"}`` (``{"type": "disabled"}`` is a 400 on this model)
 - ``output_config={"effort": "low", "format": {"type": "json_schema", "schema": ...}}``
 - no ``tools`` and never ``tool_choice`` (forced tool use is a 400 on Sonnet 5.5)
+- the SDK's own retries are off (``max_retries=0``); :meth:`_create_with_retry` retries only
+  transient errors, never ``enforced_spend_limit_reached`` or auth errors
 - ``messages.create`` + our own Pydantic validation (:mod:`.guard`), so the fake and real
   paths share one validator
 
@@ -22,6 +24,7 @@ from typing import Any
 
 import anthropic
 
+from newsengine.clock import Clock
 from newsengine.config import SummariserSettings
 from newsengine.summarise.base import (
     SpendCapReached,
@@ -38,6 +41,7 @@ from newsengine.summarise.budget import cost_usd
 from newsengine.summarise.guard import validate_and_build
 from newsengine.summarise.prompt import SUMMARY_SCHEMA, SYSTEM_PROMPT, render_user_prompt
 
+MAX_BACKOFF_S = 8.0
 THINKING_OFF: dict[str, str] = {"type": "between_tools"}
 CONSOLE_LIMIT_TEXT = "reached your specified api usage limits"
 
@@ -94,11 +98,14 @@ class ClaudeSummariser:
         client: Any | None = None,
         *,
         api_key: str | None = None,
+        clock: Clock | None = None,
     ) -> None:
         self.cfg = cfg
         self._client = client
         self._api_key = api_key or None
-        self.calls = 0
+        self._clock = clock
+        self.calls = 0  # logical summarise() calls
+        self.attempts = 0  # HTTP requests sent (our retries included)
 
     @property
     def available(self) -> bool:
@@ -109,8 +116,10 @@ class ClaudeSummariser:
         if self._client is None:
             if self._api_key is None:
                 raise SummariserAuthError("missing ANTHROPIC_API_KEY")
+            # max_retries=0: the SDK would otherwise retry a 429 enforced_spend_limit_reached
+            # (a RateLimitError subclass). We retry transient errors ourselves (PR #14 review).
             self._client = anthropic.AsyncAnthropic(
-                api_key=self._api_key, max_retries=2, timeout=self.cfg.timeout_s
+                api_key=self._api_key, max_retries=0, timeout=self.cfg.timeout_s
             )
         return self._client
 
@@ -141,10 +150,7 @@ class ClaudeSummariser:
     async def summarise(self, req: SummaryRequest) -> SummaryResult:
         client = self._get_client()
         self.calls += 1
-        try:
-            msg = await client.messages.create(**self.request_kwargs(req))
-        except anthropic.APIError as exc:
-            raise map_sdk_error(exc) from exc
+        msg = await self._create_with_retry(client, self.request_kwargs(req))
         usage = self._usage(msg)
         if _attr(msg, "stop_reason") == "refusal":
             raise SummariserRefused(str(_attr(msg, "stop_details") or "refusal"), usage=usage)
@@ -161,3 +167,34 @@ class ClaudeSummariser:
             created_at=req.as_of,
             max_words=self.cfg.max_words,
         )
+
+    async def _create_with_retry(self, client: Any, kwargs: dict[str, Any]) -> Any:
+        """Up to ``retry_attempts`` requests, retrying only transient errors (429 rate limit,
+        5xx, 529, timeouts, connection errors). Spend cap, auth and bad requests are raised
+        after exactly one request. Backoff runs on the injected clock (0.5 s doubling, max 8 s,
+        or ``retry-after`` when the server sends one, capped at 8 s)."""
+        attempts = max(1, self.cfg.retry_attempts)
+        backoff = self.cfg.retry_backoff_s
+        for attempt in range(1, attempts + 1):
+            self.attempts += 1
+            try:
+                return await client.messages.create(**kwargs)
+            except anthropic.APIError as exc:
+                err = map_sdk_error(exc)
+                if not isinstance(err, SummariserTransient) or attempt == attempts:
+                    raise err from exc
+                delay = min(_retry_after(exc, backoff), MAX_BACKOFF_S)
+                if self._clock is not None and delay > 0:
+                    await self._clock.sleep(delay)
+                backoff = min(backoff * 2, MAX_BACKOFF_S)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _retry_after(exc: BaseException, default: float) -> float:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    value = headers.get("retry-after") if headers is not None else None
+    try:
+        return float(value) if value is not None else default
+    except (TypeError, ValueError):
+        return default

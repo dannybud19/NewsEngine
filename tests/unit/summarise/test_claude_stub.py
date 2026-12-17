@@ -71,6 +71,7 @@ class StubClient:
         self.messages = StubMessages(list(responses))
 
 
+DUMMY = "-".join(["not", "a", "real", "value"])  # never sent anywhere
 REQUEST = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
 
 
@@ -85,7 +86,7 @@ def status_error(cls: type[anthropic.APIStatusError], status: int, msg: str = "x
 
 
 def service(clock: FakeClock, client: StubClient, db: LocalDB | None = None) -> SummaryService:
-    settings = Settings(_env_file=None)
+    settings = Settings(_env_file=None, summariser={"retry_backoff_s": 0.0})
     return build_summary_service(settings, clock, db or LocalDB(), client=client)
 
 
@@ -212,7 +213,8 @@ def test_error_mapping(exc: Exception, expected: type[Exception]) -> None:
 async def test_three_transient_failures_open_breaker_for_five_minutes(
     fake_clock: FakeClock,
 ) -> None:
-    errs = [status_error(anthropic.OverloadedError, 529) for _ in range(3)]
+    # each summarise() makes 3 HTTP attempts (our own retry) before giving up
+    errs = [status_error(anthropic.OverloadedError, 529) for _ in range(9)]
     client = StubClient(*errs)
     svc = service(fake_clock, client)
     for i in range(3):
@@ -220,7 +222,7 @@ async def test_three_transient_failures_open_breaker_for_five_minutes(
     assert svc.breaker.state is BreakerState.OPEN
     res = await svc.summarise(request(article(9, "Later"), story_id="s9"))
     assert "breaker_open" in res.errors
-    assert len(client.messages.calls) == 3
+    assert len(client.messages.calls) == 9
     fake_clock.advance(300)
     later = request(article(9, "Nvidia takes $4 billion charge"), story_id="s9")
     res = await svc.summarise(later)
@@ -261,10 +263,10 @@ def test_lazy_client_built_only_with_key(monkeypatch: pytest.MonkeyPatch) -> Non
             built.append(kwargs)
 
     monkeypatch.setattr(anthropic, "AsyncAnthropic", FakeAsync)
-    s = ClaudeSummariser(SummariserSettings(), api_key="placeholder")
+    s = ClaudeSummariser(SummariserSettings(), api_key=DUMMY)
     assert built == []  # lazy
     s._get_client()
-    assert built[0]["max_retries"] == 2 and built[0]["timeout"] == 30.0
+    assert built[0]["max_retries"] == 0 and built[0]["timeout"] == 30.0
     with pytest.raises(SummariserAuthError):
         ClaudeSummariser(SummariserSettings())._get_client()
 
@@ -283,3 +285,103 @@ async def test_hard_timeout_counts_as_transient(fake_clock: FakeClock) -> None:
     await fake_clock.run_until(T0 + timedelta(seconds=46))
     assert await svc.late_result(REQ) is None
     assert svc.breaker.failures == 1
+
+
+# ------------------------------------------------------------------ real SDK, mock transport
+
+
+def _sdk_with_transport(
+    monkeypatch: pytest.MonkeyPatch, handler: Any
+) -> tuple[ClaudeSummariser, list[dict[str, Any]]]:
+    """A ClaudeSummariser whose lazily built AsyncAnthropic talks to an httpx MockTransport."""
+    built: list[dict[str, Any]] = []
+    real = anthropic.AsyncAnthropic
+
+    def factory(**kwargs: Any) -> Any:
+        built.append(kwargs)
+        transport = httpx2.MockTransport(handler)
+        return real(**kwargs, http_client=httpx2.AsyncClient(transport=transport))
+
+    monkeypatch.setattr(anthropic, "AsyncAnthropic", factory)
+    cfg = SummariserSettings(retry_backoff_s=0.0)
+    return ClaudeSummariser(cfg, api_key=DUMMY), built
+
+
+async def test_spend_limit_is_never_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal attempts
+        attempts += 1
+        body = {
+            "type": "error",
+            "error": {
+                "type": "rate_limit_error",
+                "message": "spend limit reached",
+                "details": {"error_code": "enforced_spend_limit_reached"},
+            },
+        }
+        return httpx2.Response(429, json=body)
+
+    summariser, built = _sdk_with_transport(monkeypatch, handler)
+    with pytest.raises(SpendCapReached):
+        await summariser.summarise(REQ)
+    assert attempts == 1
+    assert built[0]["max_retries"] == 0
+
+
+async def test_auth_error_is_never_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal attempts
+        attempts += 1
+        body = {"type": "error", "error": {"type": "authentication_error", "message": "bad"}}
+        return httpx2.Response(401, json=body)
+
+    summariser, _ = _sdk_with_transport(monkeypatch, handler)
+    with pytest.raises(SummariserAuthError):
+        await summariser.summarise(REQ)
+    assert attempts == 1
+
+
+async def test_transient_errors_retried_by_us_then_succeed(monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            body = {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}
+            return httpx2.Response(529, json=body)
+        return httpx2.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": json.dumps(GOOD)}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1750, "output_tokens": 120},
+            },
+        )
+
+    summariser, _ = _sdk_with_transport(monkeypatch, handler)
+    res = await summariser.summarise(REQ)
+    assert res.status is ReasonStatus.SUMMARISED
+    assert attempts == 3 and summariser.attempts == 3
+
+
+async def test_retry_backoff_runs_on_the_clock(fake_clock: FakeClock) -> None:
+    import asyncio
+
+    client = StubClient(status_error(anthropic.OverloadedError, 529), message())
+    summariser = ClaudeSummariser(SummariserSettings(), client, clock=fake_clock)
+    task = asyncio.ensure_future(summariser.summarise(REQ))
+    await fake_clock.settle()
+    assert not task.done() and len(client.messages.calls) == 1
+    await fake_clock.run_until(fake_clock.now() + timedelta(seconds=0.5))
+    assert (await task).status is ReasonStatus.SUMMARISED
+    assert len(client.messages.calls) == 2
