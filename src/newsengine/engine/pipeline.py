@@ -923,6 +923,8 @@ class Engine:
         patched = await self.composer.late_patch(composed)
         if patched is None:
             return
+        # A deferred upgrade may have replaced the row while the summary was in flight.
+        alert = self.gates.alerts.get(alert.id, alert)
         alert.reason, alert.reason_status = patched.reason, patched.reason_status
         alert.updated_at = self.clock.now()
         await self._updated(alert)

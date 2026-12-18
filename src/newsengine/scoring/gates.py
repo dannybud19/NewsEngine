@@ -387,19 +387,13 @@ class AlertGates:
         if res.action == "new" and res.alert is not None:
             self._record(res.alert, c)
         elif res.deferred_update and res.alert is not None:
-            # The upgrade is durable. Update the live object (also used by late summaries)
-            # and mark the covered step only now, so a failed write can be retried.
-            row = self.story_alerts[res.alert.id]
-            self.keys.discard(row.dedupe_key)
-            row.ladder_level = res.alert.ladder_level
-            row.move_pct = res.alert.move_pct
-            row.price = res.alert.price
-            row.updated_at = res.alert.updated_at
-            row.gate_trace = res.alert.gate_trace
+            # Install the exact observation persisted by the store, only after acceptance.
+            row = res.alert
+            self.keys.discard(self.story_alerts[row.id].dedupe_key)
+            self.alerts[row.id] = self.story_alerts[row.id] = row
             self.keys.add(row.dedupe_key)
             if c.origin == "ladder" and c.ladder_level is not None and c.direction is not None:
                 self._fire_ladder(self._lad(c.ticker), c.ladder_level, c.direction.value, row.id)
-            res.alert = row
         if c.story_id is not None and c.tier is Tier.INTERRUPT and c.kind in NEWS_CONDITIONS:
             # remembered whatever the outcome, so a condition true before the digest is never
             # treated as new information after it [O-66]
@@ -602,8 +596,27 @@ class AlertGates:
             return None
         row = row.model_copy(deep=True)
         if c.move_day is not None and abs(c.move_day) > abs(row.move_pct or 0.0):
-            row.move_pct = c.move_day
-            row.price = c.price
+            # The price and its comparisons are one observation. Update the paired news
+            # reference together, including when it first becomes available [O-35, O-76].
+            row = row.model_copy(
+                update={
+                    "price": c.price,
+                    "move_pct": c.move_day,
+                    "ref_price": c.ref_price,
+                    "ref_time": c.ref_time,
+                    "reference_type": c.reference_type,
+                    "prev_close_price": c.prev_close_price,
+                    "move_prev_close_pct": c.move_prev_close,
+                    "move_since_news_pct": c.move_since_news,
+                    "news_ref_price": c.news_ref_price,
+                    "news_ref_time": c.news_ref_time,
+                    "session": c.session,
+                    "extended": c.extended,
+                    "confidence": c.confidence,
+                    "direction": direction_of(c.move_day),
+                    "arm": c.arm if c.origin == "ladder" else row.arm,
+                }
+            )
         if (
             row.ladder_level is not None
             and c.ladder_level is not None

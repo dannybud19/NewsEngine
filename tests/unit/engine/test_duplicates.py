@@ -14,7 +14,15 @@ import pytest
 from newsengine.bus.log import MemoryEventLog
 from newsengine.clock import FakeClock
 from newsengine.localdb import LocalDB
-from newsengine.models import AlertKind, Corroboration, NewsItem, ReferenceType, Tier, url_key_for
+from newsengine.models import (
+    AlertKind,
+    Corroboration,
+    NewsItem,
+    ReferenceType,
+    Session,
+    Tier,
+    url_key_for,
+)
 from newsengine.store.durable import DurableStore, StoreMode
 from newsengine.store.ingest import FUTURE_REJECTS_KEY, parse_rejects
 from newsengine.store.memory import InMemoryStore
@@ -24,6 +32,7 @@ from tests.fakes.fake_mongo import FakeMongo
 from tests.fakes.market import FakeMarket, bus_events, et, make_engine, uk
 from tests.fakes.prices import quote
 from tests.fakes.scenarios import cand
+from tests.unit.cluster.helpers import make_article
 
 DAY = (2026, 12, 16)
 
@@ -447,6 +456,41 @@ async def _poll_group(engine, clock, prices, minutes):
             engine.book.update(q)
         await engine.on_price_quotes(quotes, now)
         clock.advance(60)
+
+
+@pytest.mark.parametrize("move", [8.0, -8.0, 5.5])
+async def test_deferred_observation_across_bell(tmp_path: Path, move: float) -> None:
+    clock = FakeClock(et(*DAY, 15, 55))
+    fake = FakeMongo()
+    after = round(105 * (1 + move / 100), 3)
+    async with _restart(tmp_path, fake, clock, "bell") as (engine, store):
+        await engine.on_news(
+            [make_article("Microsoft plans new product line", "MSFT", clock.now())]
+        )
+        await _poll_group(engine, clock, {"MSFT": 104.5}, 5)
+        [first] = await store.hot.alerts()
+        assert first.ladder_level == 4 and first.ref_price == 100 and first.deferred
+        await _poll_group(engine, clock, {"MSFT": 105}, 1)
+        await _poll_group(engine, clock, {"MSFT": after}, 8)
+        assert await store.flush()
+        [hot] = await store.hot.alerts()
+        [remote] = await store.remote.alerts()
+        for row in (engine.gates.alerts[first.id], hot, remote):
+            assert row.id == first.id
+            assert row.ladder_level == (7 if abs(move) >= 7 else 4)
+            assert row.price == after and row.move_pct == pytest.approx(move)
+            assert row.ref_price == 105 and row.ref_time == et(*DAY, 16, 0)
+            assert row.reference_type is ReferenceType.SESSION_CLOSE
+            assert row.session is Session.POST and row.extended
+            assert row.prev_close_price == 100 and row.move_prev_close_pct == pytest.approx(
+                after - 100
+            )
+            assert row.direction.value == ("up" if move > 0 else "down")
+    async with _restart(tmp_path, fake, clock, "bell") as (engine, store):
+        await _poll_group(engine, clock, {"MSFT": after}, 8)
+        assert await bus_events(engine, "alert_deferred", "alert") == []
+        [saved] = await store.hot.alerts()
+        assert saved.ref_price == 105 and saved.id == first.id
 
 
 @pytest.mark.parametrize("down", [False, True])

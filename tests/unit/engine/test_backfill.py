@@ -5,8 +5,10 @@ from __future__ import annotations
 from datetime import timedelta
 from urllib.parse import parse_qs
 
+import pytest
+
 from newsengine.clock import FakeClock
-from newsengine.models import AlertKind, BreakerState, Tier
+from newsengine.models import AlertKind, BreakerState, ReferenceType, Tier
 from tests.fakes.market import FakeMarket, FakeNews, bus_events, engine_settings, et, make_engine
 
 START = et(2026, 12, 16, 9, 30)  # 14:30 UK, inside the work window
@@ -29,6 +31,30 @@ async def _run_with_sleep(
     clock.advance(sleep_h * 3600, sleep_gap=True)  # lid closed
     await clock.run_until(clock.now() + timedelta(minutes=after_wake_min))
     return clock, market, eng
+
+
+@pytest.mark.parametrize("day", [(2026, 3, 18), (2026, 10, 28), (2026, 12, 16)])
+@pytest.mark.parametrize("second", [4.5, -4.5, 8.0])
+async def test_wake_preserves_both_sides_of_bell(day, second: float) -> None:
+    clock = FakeClock(et(*day, 15, 20))
+    market = FakeMarket(clock)
+    market.set_move("NVDA", et(*day, 15, 30), 4.5)
+    market.set_move("NVDA", et(*day, 16, 1), 4.5 + second * 1.045)
+    eng = make_engine(clock, market)
+    await eng.start()
+    await clock.run_until(et(*day, 15, 25))
+    clock.advance(3600, sleep_gap=True)
+    await clock.run_until(et(*day, 16, 33))
+    assert eng.last_backfill.rows == 1 and eng.last_backfill.left_live == 1
+    early, late = sorted(await eng.store.alerts(), key=lambda a: a.created_at)
+    assert early.is_backfill and early.reference_type is ReferenceType.PREV_REGULAR_CLOSE
+    assert early.move_pct == pytest.approx(4.5)
+    assert not late.is_backfill and late.reference_type is ReferenceType.SESSION_CLOSE
+    assert late.move_pct == pytest.approx(second)
+    [digest] = await bus_events(eng, "digest")
+    assert [i["alert_id"] for i in digest.payload["items"]] == [early.id]
+    assert await bus_events(eng, "alert") == []
+    await eng.stop()
 
 
 async def test_three_hour_sleep_backfills_to_digest_no_live_alerts() -> None:
