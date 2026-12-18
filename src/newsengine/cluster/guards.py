@@ -65,15 +65,17 @@ _METRICS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
 _CLAUSE_END = re.compile(r"[;|,]")
 _METRIC_BEFORE: Final[int] = 40  # characters searched before the amount
 _METRIC_AFTER: Final[int] = 20  # and after it ("$0.81 a share")
+_DIRECT_SUFFIX = re.compile(
+    r"\s*(?:(?:in|of)\s+)?(?:(?:adjusted|diluted|basic|non-gaap|gaap|net|total)\s+)*",
+    re.IGNORECASE,
+)
 
 
-def _metric(text: str, start: int, end: int) -> str:
+def _metric(text: str, start: int, end: int, previous_end: int) -> str:
     """Use the nearest introductory metric or a direct suffix such as "$1 a share".
     An incidental phrase like "on sales growth" does not label the preceding number.
     """
-    before = _CLAUSE_END.split(text[max(0, start - _METRIC_BEFORE) : start])[-1]
-    previous_end = max((m.end() for m in _MONEY.finditer(before)), default=0)
-    before = before[previous_end:]
+    before = _CLAUSE_END.split(text[max(previous_end, start - _METRIC_BEFORE) : start])[-1]
     after = _CLAUSE_END.split(text[end : end + _METRIC_AFTER])[0]
     best, best_gap = "", _METRIC_BEFORE + _METRIC_AFTER
     for name, pattern in _METRICS:
@@ -83,7 +85,7 @@ def _metric(text: str, start: int, end: int) -> str:
         nxt = pattern.search(after)
         if (
             nxt is not None
-            and after[: nxt.start()].strip().lower() in {"", "in", "of"}
+            and _DIRECT_SUFFIX.fullmatch(after[: nxt.start()])
             and nxt.start() < best_gap
         ):
             best, best_gap = name, nxt.start()
@@ -93,10 +95,19 @@ def _metric(text: str, start: int, end: int) -> str:
 def parse_money_metrics(text: str) -> list[tuple[float, str]]:
     """Dollar amounts in ``text`` with what each measures ("eps", "revenue" or "")."""
     out: list[tuple[float, str]] = []
+    previous_end = 0
     for m in _MONEY.finditer(text):
         value = float(m.group("num").replace(",", ""))
         unit = (m.group("unit") or "").lower()
-        out.append((round(value * _UNITS.get(unit, 1.0), 2), _metric(text, m.start(), m.end())))
+        metric = _metric(text, m.start(), m.end(), previous_end)
+        if out and text[previous_end : m.start()].strip().lower() in {"to", "-", "vs", "vs."}:
+            # A comparison shares one metric, whether it precedes or follows the range.
+            first_value, first_metric = out[-1]
+            if not first_metric:
+                out[-1] = first_value, metric
+            metric = metric or first_metric
+        out.append((round(value * _UNITS.get(unit, 1.0), 2), metric))
+        previous_end = m.end()
     return out
 
 
@@ -229,6 +240,10 @@ _SKIP: Final[frozenset[str]] = frozenset(
 _LEAD_TAGS: Final[frozenset[str]] = frozenset(
     {"exclusive", "update", "breaking", "corrected", "report", "sources", "wrapup", "alert"}
 )
+_PARTY_BOUNDARY = re.compile(
+    r"in|for|to|from|as|at|on|after|before|by|amid|with|and|or|of|over|under|"
+    r"following|through|during|via|says|agrees|agreed|set|plans|seeks"
+)
 
 
 def _cap_key(raw: str) -> str | None:
@@ -244,7 +259,10 @@ def _party_name(words: list[str], index: int, key: str) -> str | None:
     An unnamed rival provides no positive evidence of a match.
     """
     if index + 1 < len(words) and words[index + 1].lower() in {"rival", "competitor", "challenger"}:
-        return _cap_key(words[index + 2]) if index + 2 < len(words) else None
+        target = _cap_key(words[index + 2]) if index + 2 < len(words) else None
+        if target is None or target in _SKIP or _PARTY_BOUNDARY.fullmatch(target):
+            return None
+        return target
     return key
 
 

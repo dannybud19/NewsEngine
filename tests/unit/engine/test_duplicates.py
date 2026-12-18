@@ -500,6 +500,20 @@ async def test_news_during_confirmation_keeps_one_group(trigger, price, news_pol
     await engine.stop()
 
 
+async def test_news_group_respects_opted_in_quiet_hours_exception() -> None:
+    clock = FakeClock(et(*DAY, 14, 0))
+    cfg = engine_settings(alerts={"quiet_hours_breakthrough": ["other"]})
+    engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    await engine.start(run_children=False)
+    prices = dict.fromkeys(["AAPL", "MSFT", "GOOGL"], 104.5)
+    await _poll_group(engine, clock, prices, 2)
+    await engine.on_news([make_article("Apple plans new product line", "AAPL", clock.now())])
+    await _poll_group(engine, clock, prices, 3)
+    [push] = await bus_events(engine, "alert")
+    assert push.payload["kind"] == "market_wide" and push.payload["story_id"] is None
+    await engine.stop()
+
+
 def _fail_updates(db: LocalDB) -> None:
     db.execute_sync(
         "CREATE TEMP TRIGGER fail_update BEFORE INSERT ON outbox WHEN NEW.op='update_alert' "

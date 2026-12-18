@@ -529,7 +529,7 @@ class AlertGates:
                             return res
                     c = self._market_wide(c, direction, peers, now)
                     trace.append(f"market_wide:{'+'.join(c.members)}")
-                else:
+                elif is_price_interrupt:
                     trace.append("peers:calm")
 
         # ---- one alert per story [O-41]
@@ -756,7 +756,6 @@ class AlertGates:
             origin="market_wide",
             story_id=None,
             corroboration=None,
-            event_type=None,
             score=None,
             move_since_news=None,
             news_ref_price=None,

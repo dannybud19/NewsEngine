@@ -493,6 +493,20 @@ async def test_passive_headline_for_another_target_stays_split() -> None:
     assert up.is_new and len(cl.stories("MSFT")) == 2
 
 
+@pytest.mark.parametrize("connector", ["In", "For", "After"])
+async def test_unnamed_title_case_rivals_do_not_match(connector: str) -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    for i, headline in enumerate(
+        [
+            f"Microsoft To Acquire TikTok Rival {connector} Expansion Push",
+            f"Microsoft To Acquire Slack Competitor {connector} Enterprise Deal",
+        ]
+    ):
+        (up,) = await feed(cl, clock, make_article(headline, "MSFT", T0 + i * M))
+        assert up.is_new and up.story.event_type is EventType.MA_ACQUIRER
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
     "headline",
@@ -523,6 +537,9 @@ async def test_rival_is_not_the_target(headline: str, reverse: bool) -> None:
         "earnings per share rose to $0.81 as revenue grew",
         "revenue rises to $35 billion on EPS beat",
         "$0.81 a share on sales growth",
+        "$0.81 adjusted EPS",
+        "EPS rose from $0.52 to $0.81",
+        "revenue climbed from $28 billion to $35 billion",
     ],
 )
 @pytest.mark.parametrize("conflict", [False, True])
