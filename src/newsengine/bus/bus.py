@@ -99,6 +99,14 @@ class EventBus:
         """Assign the next seq, log it locally, fan out without waiting on any reader."""
         async with self._lock:
             ev = BusEvent(seq=self.last_seq + 1, type=type_, ts=self._clock.now(), payload=payload)
+            # Fill the alert's initial cursor under the same lock as the durable
+            # append. Later reason updates keep the original alert cursor.
+            if (
+                type_ in ("alert", "alert_deferred", "alert_updated")
+                and "seq" in ev.payload
+                and ev.payload["seq"] is None
+            ):
+                ev.payload["seq"] = ev.seq
             await self._log.append(ev)
             self.last_seq = ev.seq
             self._ring.append(ev)

@@ -150,12 +150,14 @@ async def test_summary_sweeper_patches_unsummarised() -> None:
     alerts = await bus_events(eng, "alert")
     assert len(alerts) == 1
     first = alerts[0].payload
+    assert first["seq"] == alerts[0].seq
     assert first["reason_status"] == ReasonStatus.UNSUMMARISED.value  # headline fallback
     summariser.mode = "ok"  # the API is back
     await clock.run_until(et(*D1, 10, 10))  # breaker cooldown (5 min) + sweeper period
     updated = await bus_events(eng, "alert_updated")
     assert len(updated) == 1
     u = updated[0].payload
+    assert u["seq"] == first["seq"]  # the alert cursor survives reason updates
     assert u["id"] == first["id"] and u["reason_status"] == ReasonStatus.SUMMARISED.value
     stored = next(a for a in await eng.store.alerts(limit=10) if a.id == first["id"])
     assert stored.reason_status is ReasonStatus.SUMMARISED and stored.seq == alerts[0].seq
