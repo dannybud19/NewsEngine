@@ -499,15 +499,25 @@ class AlertGates:
             if res is not None:
                 return res
             trace.append("hold:released")
-        # News can attach before or during confirmation. The ladder step still belongs
-        # to the group, independent news conditions still take their own path [O-71(f)].
-        news_ladder = (
+        # News owns its step unless the ticker is already named in a group
+        # or an explicitly enabled quiet-hours breakthrough applies.
+        current_group = self.groups.get(direction.value) if direction is not None else None
+        news_in_group = (
             c.kind is AlertKind.NEWS_AND_MOVE
             and c.origin == "ladder"
             and c.tier is Tier.INTERRUPT
             and c.ladder_level in self.group_rungs
+            and (
+                (self.quiet.is_quiet(now) and self._breaks_through(c))
+                or (
+                    current_group is not None
+                    and ticker in current_group.members
+                    and now - current_group.window_start <= self.mw_window
+                    and self._same_reference(current_group, c)
+                )
+            )
         )
-        if (is_price_interrupt or news_ladder) and direction is not None:
+        if (is_price_interrupt or news_in_group) and direction is not None:
             # only steps below the escalation step can be grouped: 7% and 10% steps always
             # push on their own (O-24 escalation, O-49 never silenced) [review #18 item 1,
             # O-71(f)]
@@ -523,7 +533,7 @@ class AlertGates:
                     return self._join_group(group, c, now, trace)
                 peers = self._peers_with(ticker, direction, now, c.reference_type)
                 if len(peers) + 1 >= self.mw_min:
-                    if news_ladder and ticker in self.holds and not c.is_backfill:
+                    if news_in_group and ticker in self.holds and not c.is_backfill:
                         res = self._hold(ticker, c, direction, trace)
                         if res is not None:
                             return res

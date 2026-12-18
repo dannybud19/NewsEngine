@@ -479,24 +479,34 @@ async def test_group_still_in_wake_digest_after_company_news(symbol: str) -> Non
     await engine.stop()
 
 
-@pytest.mark.parametrize("trigger,price", [(3, 96.6), (4, 104.5)])
-@pytest.mark.parametrize("news_poll", [1, 2])
-async def test_news_during_confirmation_keeps_one_group(trigger, price, news_poll) -> None:
+@pytest.mark.parametrize(
+    "trigger,price,peer_price", [(3, 96.6, 96.6), (4, 104.5, 104.5), (4, 94.5, 96.8)]
+)
+@pytest.mark.parametrize("news_poll", [0, 1, 2])
+@pytest.mark.parametrize("ticker", ["AAPL", "GOOGL"])
+async def test_news_wins_its_own_step(trigger, price, peer_price, news_poll, ticker) -> None:
     clock = FakeClock(et(*DAY, 10, 0))
     cfg = engine_settings(price={"trigger_pct": trigger})
     engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
     await engine.start(run_children=False)
-    prices = dict.fromkeys(["AAPL", "MSFT", "GOOGL"], price)
+    prices = dict.fromkeys(["AAPL", "MSFT", "GOOGL"], peer_price)
+    prices[ticker] = price
+    headline = (
+        "Apple CEO Tim Cook resigns" if ticker == "AAPL" else "Alphabet plans new product line"
+    )
     await _poll_group(engine, clock, prices, news_poll)
-    await engine.on_news([make_article("Apple plans new product line", "AAPL", clock.now())])
+    await engine.on_news([make_article(headline, ticker, clock.now())])
     await _poll_group(engine, clock, prices, 4)
-    [push] = await bus_events(engine, "alert")
-    assert push.payload["kind"] == "market_wide" and set(push.payload["members"]) == set(prices)
-    assert push.payload["story_id"] is None
-    assert len(engine.gates.interrupts) == 1
-    await _poll_group(engine, clock, {**prices, "AAPL": 92 if price < 100 else 108}, 4)
-    _, higher = await bus_events(engine, "alert")
-    assert higher.payload["ladder_level"] == 7 and higher.payload["tickers"] == ["AAPL"]
+    pushes = await bus_events(engine, "alert")
+    [own] = [p.payload for p in pushes if ticker in p.payload["tickers"]]
+    assert own["kind"] == "news_and_move" and own["tickers"] == [ticker]
+    assert own["story_id"] and headline in own["reason"]
+    assert all(ticker not in p.payload["members"] for p in pushes)
+    if peer_price == 96.8:
+        assert len(pushes) == len(engine.gates.interrupts) == 1
+    await _poll_group(engine, clock, {**prices, ticker: 92 if price < 100 else 108}, 4)
+    higher = (await bus_events(engine, "alert"))[-1]
+    assert higher.payload["ladder_level"] == 7 and higher.payload["tickers"] == [ticker]
     await engine.stop()
 
 
