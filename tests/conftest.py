@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
@@ -49,6 +49,34 @@ def _reset_structlog() -> Iterator[None]:
     that capture, later log calls would hit a closed file. Reset after every test."""
     yield
     structlog.reset_defaults()
+
+
+def inside_repo_data(root: Path, cwd: Path | None = None) -> bool:
+    """True for a path inside the checkout that is not test data."""
+    full = ((cwd or Path.cwd()) / root).resolve()
+    return full.is_relative_to(REPO_ROOT) and not full.is_relative_to(REPO_ROOT / "tests")
+
+
+@pytest.fixture(autouse=True)
+def _never_prune_repo_recordings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """No test may prune the owner's recordings, wherever it runs from. An engine whose
+    recordings root is inside the repository (outside tests/) skips the prune and fails."""
+    from newsengine.engine.pipeline import Engine
+
+    real = Engine._prune_recordings
+    refused: list[Path] = []
+
+    def guarded(self: Engine, today: date) -> None:
+        root = Path(self.settings.app.recordings_dir)
+        if inside_repo_data(root):
+            refused.append(root.resolve())
+            return
+        real(self, today)
+
+    monkeypatch.setattr(Engine, "_prune_recordings", guarded)
+    yield
+    if refused:
+        pytest.fail(f"a test tried to prune repository recordings: {sorted(set(refused))}")
 
 
 EMBEDDING_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "embeddings" / "minilm_merge_cases.json"

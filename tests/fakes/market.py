@@ -276,9 +276,11 @@ def make_engine(
     from newsengine.summarise import FakeSummariser
 
     cfg = cfg or engine_settings()
-    # Serve-mode retention runs even with capture off. Keep the default directory
-    # inside the test's temporary state tree, preserving explicit retention fixtures.
-    if state_dir is not None and "recordings_dir" not in cfg.app.model_fields_set:
+    # Serve-mode retention runs even with capture off. A relative directory (the default,
+    # or the one config.toml sets when tests run from the repo root) would resolve to the
+    # owner's real recordings, so it moves inside the test's temporary state tree.
+    # Retention fixtures pass an absolute temporary path, which is kept.
+    if state_dir is not None and not Path(cfg.app.recordings_dir).is_absolute():
         app = cfg.app.model_copy(update={"recordings_dir": str(Path(state_dir) / "recordings")})
         cfg = cfg.model_copy(update={"app": app})
     return Engine.build(
