@@ -135,7 +135,12 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   recent SQLite alert rows and pending writes. Check the store and pollers in `/health`.
 - With no local price history, the first dated move may already have alerted. While
   Mongo is down, the engine holds that price-only step until a reset, reversal or
-  reconciliation. New crossings, higher steps and news use the usual gates. The outbox
+  reconciliation. `/health` lists it under `held_moves` (ticker and signed ladder step)
+  and the log has `engine.initial_move_held`. The hold is saved in `state/local.sqlite3`,
+  so restarts during the outage keep it. New crossings, higher steps and news use the
+  usual gates. An alert made before Mongo history is read gets its own key (a raised
+  re-arm counter), so it is stored next to any earlier alert, never over it. A failed
+  or timed-out seed query does not extend the startup budget. The outbox
   retries with backoff. On recovery it merges prices, watermarks and alert history,
   rebuilds the gates and checks pending digest items before draining queued writes.
 - A missing or failing vector index is checked again every 10 minutes, so creating it

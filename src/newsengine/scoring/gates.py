@@ -40,7 +40,7 @@ re-alert [O-38, O-41].
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Literal
@@ -85,6 +85,9 @@ TIER_RANK: dict[Tier, int] = {
 }
 HOLD_MAX_GAP = timedelta(minutes=10)  # a held poll older than this does not count as "previous"
 SNAPSHOT_VERSION = 1
+# Arms count re-arms (a handful a day). A ticker started without its stored history is
+# raised above this, so its new alerts cannot take the key of an alert Mongo already holds.
+UNRECONCILED_ARM_BASE = 1000
 ARMS_KEY = "gates:arms"  # IngestState row holding today's arm counters
 STORY_REBUILD_LOOKBACK = timedelta(hours=24)
 NEWS_CONDITIONS = frozenset({AlertKind.EARLY_MOVE, AlertKind.CRITICAL_NEWS})  # O-66
@@ -96,6 +99,12 @@ class GateResult:
     action: GateAction
     alert: Alert | None
     trace: list[str]
+
+
+def _unused_floor(lad: _Ladder) -> bool:
+    return lad.arm >= UNRECONCILED_ARM_BASE and not any(
+        f[2] >= UNRECONCILED_ARM_BASE for f in lad.fired
+    )
 
 
 @dataclass
@@ -255,6 +264,20 @@ class AlertGates:
             self.split_holds.discard(ticker)
         return rearmed
 
+    def raise_arm(self, ticker: str, floor: int, now: datetime) -> None:
+        """Start a ticker with unknown stored history on an arm no stored alert can hold."""
+        self._roll(now)
+        lad = self._lad(ticker)
+        if lad.arm < UNRECONCILED_ARM_BASE:  # an arm raised earlier in this outage stays
+            lad.arm = floor
+
+    def drop_unused_floors(self, keep: Collection[str] = ()) -> None:
+        """Stored history is known again: a raised arm that never fired goes back, so the
+        stored alerts and arm record decide (and still block their own ladder steps)."""
+        for tk, lad in self.ladders.items():
+            if tk not in keep and _unused_floor(lad):
+                lad.arm = max((f[2] for f in lad.fired), default=0)
+
     async def observe_persist(
         self, ticker: str, state: PriceState, now: datetime, store: Store
     ) -> bool:
@@ -266,7 +289,9 @@ class AlertGates:
 
     def arm_record(self, now: datetime) -> IngestState:
         """Today's arm counters as a small key-value record (``gates:arms``)."""
-        arms = {tk: lad.arm for tk, lad in self.ladders.items() if lad.arm}
+        arms = {
+            tk: lad.arm for tk, lad in self.ladders.items() if lad.arm and not _unused_floor(lad)
+        }
         day = None if self.day is None else self.day.isoformat()
         return IngestState(
             key=ARMS_KEY, last_success=now, cursor=json.dumps({"day": day, "arms": arms})

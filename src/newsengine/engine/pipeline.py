@@ -34,10 +34,11 @@ backfill and evaluation hold one lock, so a backfill never interleaves with a li
 from __future__ import annotations
 
 import asyncio
+import json
 import random
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -97,7 +98,7 @@ from newsengine.scheduling import Cadence
 from newsengine.scoring.candidates import AlertCandidate
 from newsengine.scoring.decide import Decider
 from newsengine.scoring.enrich import EnrichmentTrigger
-from newsengine.scoring.gates import AlertGates, GateResult
+from newsengine.scoring.gates import UNRECONCILED_ARM_BASE, AlertGates, GateResult
 from newsengine.scoring.score import judge
 from newsengine.scoring.split_guard import SplitGuard
 from newsengine.store.base import Store
@@ -109,6 +110,7 @@ from newsengine.summarise.service import SummaryService, build_summary_service
 
 log = get_logger(__name__)
 
+INITIAL_MOVES_KEY = "engine:initial_moves"  # SQLite kv: holds awaiting Mongo history
 PRICE_WATERMARK_KEY = "price:poll"
 NAP_CHUNK_S = 5.0  # O-30: sleeps never longer than 5 s
 NEWS_MAX_NAP = timedelta(seconds=60)
@@ -304,6 +306,9 @@ class Engine:
         self._stale: dict[str, bool] = {}
         # Unknown at cold start, then the signed rung already in progress [O-41].
         self._initial_moves: dict[str, int | None] = {}
+        self._initial_day: date | None = None
+        self._unreconciled: set[str] = set()  # tickers started without stored history
+        self._startup_deadline: datetime | None = None
         self._summary_tried: dict[str, datetime] = {}  # alert id -> last sweeper attempt
         self.started_at: datetime | None = None
         self.last_price_poll: datetime | None = None
@@ -430,6 +435,8 @@ class Engine:
         if run_children:
             self.supervisor.add("heartbeat", self.heartbeat.run)
         if isinstance(self.store, DurableStore) and run_children:
+            # One budget for the whole startup, however often the drainer restarts [D-02].
+            self._startup_deadline = self.started_at + timedelta(seconds=self.store.init_timeout_s)
             self.supervisor.add("outbox", lambda: self._run_outbox(data))
         else:
             await self._resume(data)
@@ -442,16 +449,76 @@ class Engine:
         """The drainer owns Mongo startup. A drainer restart skips reconciliation."""
         assert isinstance(self.store, DurableStore)
         if not self.running:
-            deadline = self.clock.now() + timedelta(seconds=self.store.init_timeout_s)
+            deadline = self._startup_deadline or self.clock.now()
             await self.store.wait_until_warm(deadline)
             if not await self.store.ping():
                 self.store.on_warm = self._reconcile_after_outage
-                self._initial_moves = {
-                    sym: None for sym in self.symbols if self.book.state(sym).price is None
-                }
+                self._hold_unknown_history()
+            else:
+                self._save_initial_moves()  # history is known: drop any saved holds
+            self.gates.drop_unused_floors(keep=self._unreconciled)
             await self._resume(data, deadline=deadline)
+            self._floor_unknown_arms()
             self._add_children()
         await self.store.run()
+
+    def _hold_unknown_history(self) -> None:
+        """Mongo is out of reach: mark what local history cannot vouch for [O-41].
+
+        Holds saved by an earlier start of this outage come back from SQLite, so a second
+        restart (even after a crash) still knows the first move might already have
+        alerted. A ticker with no local price has no local history and starts unknown."""
+        day = self.calendar.session_day(self.clock.now())
+        moves: dict[str, int | None] = {}
+        unknown: set[str] = set()
+        try:
+            saved = json.loads(self.localdb.kv_get(INITIAL_MOVES_KEY) or "{}")
+            if saved.get("day") == day.isoformat():
+                for sym, rung in saved["moves"].items():
+                    if sym in self.symbols:
+                        moves[sym] = None if rung is None else int(rung)
+                unknown = {str(sym) for sym in saved["unreconciled"]} & set(self.symbols)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            log.warning("engine.initial_moves_unreadable")
+        fresh = [
+            sym for sym in self.symbols if sym not in unknown and self.book.state(sym).price is None
+        ]
+        moves.update(dict.fromkeys(fresh))
+        self._initial_moves = moves
+        self._unreconciled = unknown | set(moves)
+        self._initial_day = day
+        self._save_initial_moves()
+        held = {sym: rung for sym, rung in moves.items() if rung}
+        if held:
+            log.warning("engine.initial_moves_still_held", held=held)
+
+    def _save_initial_moves(self) -> None:
+        """Write the holds through to SQLite at once: a crash must not forget them."""
+        value = ""
+        if self._unreconciled and self._initial_day is not None:
+            value = json.dumps(
+                {
+                    "day": self._initial_day.isoformat(),
+                    "moves": self._initial_moves,
+                    "unreconciled": sorted(self._unreconciled),
+                }
+            )
+        if (self.localdb.kv_get(INITIAL_MOVES_KEY) or "") != value:
+            self.localdb.kv_set(INITIAL_MOVES_KEY, value)
+
+    def _floor_unknown_arms(self) -> None:
+        """Alerts made before Mongo history is read must not reuse a stored alert's key.
+
+        The stored arm counter is unknown, so these tickers start on an arm that no
+        earlier run of this session day can have reached [O-51]. An alert made on that
+        arm carries it, so the local alert cache restores it after a restart or crash."""
+        now = self.clock.now()
+        if not self._unreconciled or self._initial_day != self.calendar.session_day(now):
+            return
+        midnight = datetime.combine(self._initial_day, time.min, tzinfo=UTC)
+        floor = UNRECONCILED_ARM_BASE + max(0, int((now - midnight).total_seconds()))
+        for sym in self._unreconciled:
+            self.gates.raise_arm(sym, floor, now)
 
     @property
     def read_store(self) -> Store:
@@ -469,10 +536,13 @@ class Engine:
         if deadline is None:
             await self._seed_closes(now)
         elif deadline > now:
+            # Seeding is optional: any Mongo failure here starts from local closes [D-02].
             try:
                 await self.clock.wait_for(self._seed_closes(now), (deadline - now).total_seconds())
             except TimeoutError:
                 log.warning("engine.close_seed_timeout")
+            except Exception as exc:
+                log.warning("engine.close_seed_failed", error=type(exc).__name__)
         await self._reconcile(self.read_store)
         self._request_catch_up(CatchUp(DigestReason.RESTART, self.clock.now()))
         self.running = True
@@ -482,8 +552,13 @@ class Engine:
         """Join remote and local history between polls, before the first drain."""
         assert isinstance(self.store, DurableStore)
         async with self._lock:
+            self._unreconciled.clear()
+            self.gates.drop_unused_floors()
             await self._reconcile(self.store.hot)
+            if self._initial_moves:
+                log.info("engine.initial_moves_reconciled", tickers=sorted(self._initial_moves))
             self._initial_moves.clear()
+            self._save_initial_moves()
             if self._catchup is None:
                 await self.digest_if_due(self.clock.now(), restarted=True)
             self.store.on_warm = None
@@ -642,6 +717,9 @@ class Engine:
                 if row is not None:
                     row.delivered["digest"] = stamp
                     await store.restore_alert(row)
+        if isinstance(self.store, DurableStore) and store is self.store.hot:
+            # A database from before the local alert cache starts with it empty.
+            self.store.cache_alerts(a.id for a in [*found.values(), *self.gates.alerts.values()])
         if added:
             log.info("engine.alerts_rehydrated", added=added)
 
@@ -839,15 +917,17 @@ class Engine:
             await self.evaluate(sym, now)
 
     def _observe_initial_moves(self) -> None:
+        if self._initial_moves or self._unreconciled:
+            self._update_initial_moves()
+            self._save_initial_moves()
+
+    def _update_initial_moves(self) -> None:
         """Without history a move on the first quote could already have alerted.
         Wait for history only for that rung. A reset or reversal ends the ambiguity.
         """
-        if not self._initial_moves:
-            return
-        if self.started_at and self.calendar.session_day(
-            self.started_at
-        ) != self.calendar.session_day(self.clock.now()):
+        if self._initial_day != self.calendar.session_day(self.clock.now()):
             self._initial_moves.clear()
+            self._unreconciled.clear()  # a new session day starts every ladder afresh
             return
         for sym, baseline in list(self._initial_moves.items()):
             state = self._states[sym]
@@ -858,9 +938,19 @@ class Engine:
                 rung = self.gates.rung_of(move)
                 if rung:
                     self._initial_moves[sym] = rung if move > 0 else -rung
+                    log.warning(
+                        "engine.initial_move_held",
+                        ticker=sym,
+                        step=rung,
+                        move=round(move, 3),
+                        reason="no local or Mongo history; may already have alerted",
+                        until="Mongo returns, or the move resets or reverses",
+                    )
                     continue
             elif abs(move) >= self.gates.rearm and move * baseline > 0:
                 continue
+            else:
+                log.info("engine.initial_move_released", ticker=sym, move=round(move, 3))
             del self._initial_moves[sym]
 
     def observe_all(self, now: datetime) -> dict[str, PriceState]:
@@ -1312,6 +1402,8 @@ class Engine:
             "providers": providers,
             "tickers": tickers,
             "store": self._store_status(store_ok),
+            # Price-only steps waiting for Mongo history, as the signed ladder level.
+            "held_moves": {sym: rung for sym, rung in self._initial_moves.items() if rung},
             "embedder": self.clusterer.embedder.name,
             "summariser": {
                 "enabled": svc.primary is not None and svc.disabled_reason is None,

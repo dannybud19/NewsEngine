@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Final, TypeVar
@@ -291,6 +291,11 @@ class DurableStore:
             "INSERT OR REPLACE INTO recent_alerts (id, created, doc) VALUES (?, ?, ?)",
             (row.id, row.created_at.isoformat(), row.model_dump_json()),
         )
+
+    def cache_alerts(self, alert_ids: Iterable[str]) -> None:
+        """Keep alerts found in other local evidence (event log, snapshot) in the cache."""
+        for alert_id in alert_ids:
+            self._cache_alert(alert_id)
 
     def _trim_alert_cache(self, now: datetime) -> None:
         cutoff = now - self.hot_window - EVICT_SLACK
@@ -590,6 +595,13 @@ class DurableStore:
             return await self._call(aw)
         except OUTAGE_ERRORS as exc:
             self._degrade(exc)
+            return None
+        except PyMongoError as exc:
+            # A refused or timed-out query (code 50, 13) is answered from the hot window.
+            if is_systemic(exc):
+                self._degrade(exc)
+            else:
+                log.warning("store.remote_read_failed", error=type(exc).__name__)
             return None
 
     @staticmethod
