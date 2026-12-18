@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+from newsengine.alerts.presentation import present_group
 from newsengine.models import AlertKind, Direction, Tier
 from newsengine.prices.book import PriceState
 from tests.fakes.prices import et
@@ -177,7 +178,10 @@ def test_individual_step_still_counts_for_group_exemption_and_cooldown() -> None
     group = push(gates, "NVDA", T, move=-4.2).alert
     assert group and group.kind is AlertKind.MARKET_WIDE
     assert group.hourly_cap_exempt and group.tier is Tier.INTERRUPT
-    assert group.members == ["NVDA", "MSFT"]
+    from tests.fakes.scenarios import settings
+
+    assert group.members == ["NVDA", "AAPL", "MSFT"]
+    assert present_group(group, [apple.alert], settings()).members == ["NVDA", "MSFT"]
     rebuilt = bare_gates()
     rebuilt.rebuild_from_alerts(gates.alerts.values(), group.session_day)
     for state_after in (gates, rebuilt):
@@ -213,7 +217,8 @@ def test_three_percent_trigger_same_poll_keeps_both_pushes() -> None:
     pushes = [p.alert for p in rig.pushes() if p.alert]
     own, group = pushes
     assert own.kind is AlertKind.PRICE_ONLY and own.tickers == ["AAPL"] and own.ladder_level == 4
-    assert group.kind is AlertKind.MARKET_WIDE and group.members == ["MSFT", "GOOGL"]
+    assert group.kind is AlertKind.MARKET_WIDE and group.members == ["MSFT", "AAPL", "GOOGL"]
+    assert present_group(group, pushes, cfg).members == ["MSFT", "GOOGL"]
     assert len(rig.gates.interrupts) == 2
 
 

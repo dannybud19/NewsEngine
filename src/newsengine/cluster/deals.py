@@ -16,6 +16,24 @@ _DEAL = re.compile(
 )
 
 
+# Price evidence may have any currency prefix or suffix, or none. Keep
+# digits even in an otherwise unrecognised format: a mismatch is enough
+# to decline an optional deal join.
+_NUMBER = re.compile(
+    r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*"
+    r"(?:(thousand|million|billion|trillion|mn|bn|tn|[kmbt])\b)?",
+    re.I,
+)
+
+
+def deal_numbers(title: str, snippet: str | None) -> set[tuple[str, str]]:
+    return {
+        (digits.replace(",", ""), magnitude.lower())
+        for text in (title, snippet or "")
+        for digits, magnitude in _NUMBER.findall(text)
+    }
+
+
 def company_ids(aliases: dict[str, list[str]]) -> dict[str, str]:
     """The first alias is the configured company. Others can be products or people."""
     names = {}

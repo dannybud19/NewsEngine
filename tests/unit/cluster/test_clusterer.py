@@ -569,7 +569,13 @@ ALIASES = {"MSFT": ["Microsoft"], "NVDA": ["Nvidia"], "AAPL": ["Apple"]}
             "ABOUT YOU to be bought by Amazon",
             False,
         ),
-        ("AMZN", "Amazon to buy Next for $15 a share", "Next to be acquired by AMZN", True),
+        ("AMZN", "Amazon to buy Next for $15 a share", "Next to be acquired by AMZN", False),
+        (
+            "AMZN",
+            "Amazon to buy Next for $15 a share",
+            "Next to be acquired by AMZN for $15 a share",
+            True,
+        ),
         ("AMZN", "Amazon to acquire One Medical", "One Equity to be acquired by Amazon", False),
         (
             "AMZN",
@@ -688,26 +694,39 @@ PASSIVE = "Activision agrees to be acquired by Microsoft"
 
 
 @pytest.mark.parametrize("order", [(ACTIVE, PASSIVE), (PASSIVE, ACTIVE)], ids=["active", "passive"])
-async def test_active_and_passive_deal_headlines_merge(order: tuple[str, str]) -> None:
+@pytest.mark.parametrize("priced", [False, True])
+async def test_active_and_passive_deal_headlines_merge(order: tuple[str, str], priced) -> None:
+    if priced:
+        order = tuple(title + " for $69 billion" if title == PASSIVE else title for title in order)
     clock = FakeClock(T0)
     cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
     await feed(cl, clock, make_article(order[0], "MSFT"))
     (up,) = await feed(cl, clock, make_article(order[1], "MSFT", T0 + M, outlet="cnbc"))
+    if not priced:
+        assert up.is_new and len(cl.stories("MSFT")) == 2
+        return
     assert not up.is_new, "the passive and the active headline are one deal"
     (story,) = cl.stories("MSFT")
     assert len(story.article_ids) == 2
     assert story.event_type is EventType.MA_ACQUIRER  # never a critical target for MSFT
 
 
-async def test_active_and_passive_merge_keeps_per_ticker_roles() -> None:
+@pytest.mark.parametrize("priced", [False, True])
+async def test_active_and_passive_merge_keeps_per_ticker_roles(priced) -> None:
     clock = FakeClock(T0)
     cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
     active = make_article("Microsoft to acquire Nvidia for $500 billion", ("MSFT", "NVDA"))
     passive = make_article(
-        "Nvidia agrees to be acquired by Microsoft", ("MSFT", "NVDA"), T0 + M, outlet="cnbc"
+        "Nvidia agrees to be acquired by Microsoft" + (" for $500 billion" if priced else ""),
+        ("MSFT", "NVDA"),
+        T0 + M,
+        outlet="cnbc",
     )
     await feed(cl, clock, active)
     ups = await feed(cl, clock, passive)
+    if not priced:
+        assert [u.is_new for u in ups] == [True, True]
+        return
     assert [u.is_new for u in ups] == [False, False]
     (msft,), (nvda,) = cl.stories("MSFT"), cl.stories("NVDA")
     assert msft.event_type is EventType.MA_ACQUIRER and len(msft.article_ids) == 2
@@ -1068,14 +1087,16 @@ async def test_configured_company_as_bid_subject(subject, expected, action) -> N
     assert update.story.event_type is expected
 
 
-async def test_updated_headline_refreshes_the_per_ticker_counterparty() -> None:
+@pytest.mark.parametrize("priced", [False, True])
+async def test_updated_headline_refreshes_the_per_ticker_counterparty(priced) -> None:
     clock = FakeClock(T0)
     cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
     url = "https://www.reuters.com/deal-1"
     await feed(cl, clock, make_article("Zynga agrees to be acquired by Microsoft", "MSFT", url=url))
-    await feed(cl, clock, make_article(PASSIVE, "MSFT", url=url))  # same URL, corrected title
+    corrected = PASSIVE + (" for $69 billion" if priced else "")
+    await feed(cl, clock, make_article(corrected, "MSFT", url=url))
     (up,) = await feed(cl, clock, make_article(ACTIVE, "MSFT", T0 + M, outlet="cnbc"))
-    assert not up.is_new
+    assert up.is_new is not priced
 
 
 # ------------------------------------------------------------ O-64(d): EPS vs revenue
@@ -1129,7 +1150,8 @@ FULL_ALIASES = {
 }
 
 
-async def test_deal_merges_when_the_other_watched_company_is_named_by_ticker() -> None:
+@pytest.mark.parametrize("priced", [False, True])
+async def test_deal_merges_when_the_other_watched_company_is_named_by_ticker(priced) -> None:
     """ "Microsoft" in one headline and "MSFT" in the other are one acquirer: the NVDA side
     (target) and the MSFT side (acquirer) each stay one story."""
     clock = FakeClock(T0)
@@ -1138,10 +1160,16 @@ async def test_deal_merges_when_the_other_watched_company_is_named_by_ticker() -
     )
     active = make_article("Microsoft to acquire Nvidia for $500 billion", ("MSFT", "NVDA"))
     passive = make_article(
-        "Nvidia agrees to be acquired by MSFT", ("MSFT", "NVDA"), T0 + M, outlet="cnbc"
+        "Nvidia agrees to be acquired by MSFT" + (" for $500 billion" if priced else ""),
+        ("MSFT", "NVDA"),
+        T0 + M,
+        outlet="cnbc",
     )
     await feed(cl, clock, active)
     ups = await feed(cl, clock, passive)
+    if not priced:
+        assert [u.is_new for u in ups] == [True, True]
+        return
     assert [u.is_new for u in ups] == [False, False]
     (msft,), (nvda,) = cl.stories("MSFT"), cl.stories("NVDA")
     assert msft.event_type is EventType.MA_ACQUIRER and len(msft.article_ids) == 2
@@ -1169,7 +1197,8 @@ async def test_relevance_alias_is_not_a_deal_counterparty_synonym(company: str, 
     assert up.is_new and len(cl.stories("ORCL")) == 2
 
 
-async def test_deal_merges_when_the_counterparty_has_two_names() -> None:
+@pytest.mark.parametrize("priced", [False, True])
+async def test_deal_merges_when_the_counterparty_has_two_names(priced) -> None:
     """Google and Alphabet are one counterparty for MSFT, and one target story for GOOGL."""
     clock = FakeClock(T0)
     cl = Clusterer(
@@ -1177,10 +1206,16 @@ async def test_deal_merges_when_the_counterparty_has_two_names() -> None:
     )
     a = make_article("Microsoft to acquire Google for $2 trillion", ("MSFT", "GOOGL"))
     b = make_article(
-        "Alphabet agrees to be acquired by Microsoft", ("MSFT", "GOOGL"), T0 + M, outlet="cnbc"
+        "Alphabet agrees to be acquired by Microsoft" + (" for $2 trillion" if priced else ""),
+        ("MSFT", "GOOGL"),
+        T0 + M,
+        outlet="cnbc",
     )
     await feed(cl, clock, a)
     ups = await feed(cl, clock, b)
+    if not priced:
+        assert [u.is_new for u in ups] == [True, True]
+        return
     assert [u.is_new for u in ups] == [False, False]
     (msft,), (googl,) = cl.stories("MSFT"), cl.stories("GOOGL")
     assert msft.event_type is EventType.MA_ACQUIRER and len(msft.article_ids) == 2

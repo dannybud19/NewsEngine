@@ -42,13 +42,14 @@ from typing import Any
 
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
+from newsengine.alerts.presentation import present_group
 from newsengine.bus.log import MemoryEventLog
 from newsengine.clock import FakeClock
 from newsengine.config import SECRET_FIELDS, Settings
 from newsengine.engine.pipeline import Engine
 from newsengine.logging import get_logger
 from newsengine.market.calendar import NY, make_calendar
-from newsengine.models import Alert, BusEvent, Story
+from newsengine.models import Alert, BusEvent, Story, Tier
 from newsengine.recording.replay import ReplayTransport, load_lines
 from newsengine.replay.labels import Label
 from newsengine.replay.metrics import Metrics, compute, render_markdown
@@ -347,6 +348,14 @@ async def replay_dir(
     alerts = await engine.store.alerts(limit=1_000_000)
     stories = await engine.store.stories(t0 - timedelta(days=3), limit=1_000_000)
     events = await event_log.since(0) or []
+    # Score the delivered group, not its full internal cooldown membership.
+    pushed = [Alert.model_validate(ev.payload) for ev in events if ev.type == "alert"]
+    alerts = [
+        present_group(row, (p for p in pushed if p.created_at <= row.created_at), cfg)
+        if row.tier is Tier.INTERRUPT
+        else row
+        for row in alerts
+    ]
     result = RunResult(
         name=name or source.name,
         source=source,

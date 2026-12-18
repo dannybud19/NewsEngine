@@ -46,6 +46,7 @@ import httpx
 
 from newsengine import __version__
 from newsengine.alerts.composer import AlertComposer, PriceStateLike
+from newsengine.alerts.presentation import original_alert, present_event
 from newsengine.bus.bus import EventBus
 from newsengine.bus.log import EventLog, MemoryEventLog, SqliteEventLog
 from newsengine.clock import Clock
@@ -183,6 +184,7 @@ class Engine:
         self.symbols = list(settings.symbols)
         self.quiet = QuietHours(settings.quiet_hours)
         self.bus = EventBus(event_log, clock)
+        self._poll_events: dict[asyncio.Task[Any], list[tuple[Alert, str]]] = {}
         self._bg: set[asyncio.Future[Any]] = set()
         if isinstance(store, DurableStore):
             # mongo -> mongo_degraded -> mongo flips become bus status events [O-25]
@@ -526,7 +528,7 @@ class Engine:
             if ev.type not in ALERT_EVENT_TYPES:
                 continue
             try:
-                a = Alert.model_validate(ev.payload)
+                a = original_alert(Alert.model_validate(ev.payload))
             except ValueError:
                 continue
             first_seq.setdefault(a.id, ev.seq)
@@ -731,19 +733,19 @@ class Engine:
         self.observe_all(now)
         for sym in self.symbols:
             await self.gates.observe_persist(sym, self._states[sym], now, self.store)
-        batch = {sym: await self._decisions(sym, now) for sym in self.symbols}
-        individual = tuple(
-            (sym, row.ladder_level)
-            for sym, (_, rows) in batch.items()
-            for row in rows
-            if self.gates.direct_crossing(row)
-        )
-        order = sorted(batch, key=lambda sym: self.gates.capped_company_move(batch[sym][1], now))
-        for sym in order:
-            stories, candidates = batch[sym]
-            if individual:
-                candidates = [c.with_(individual_peers=individual) for c in candidates]
-            await self._apply_decisions(sym, now, stories, candidates)
+        # Preserve the exact evaluation order. A group may precede an
+        # individual interrupt, so render after this poll's last decision.
+        task = asyncio.current_task()
+        assert task is not None
+        self._poll_events[task] = []
+        try:
+            for sym in self.symbols:
+                await self.evaluate(sym, now)
+        finally:
+            pending = self._poll_events.pop(task)
+            pushes = [row for row, kind in pending if kind == "alert"]
+            for row, kind in pending:
+                await self._send(row, kind, pushes)
 
     def observe_all(self, now: datetime) -> dict[str, PriceState]:
         self._states = {sym: self.book.state(sym, now) for sym in self.symbols}
@@ -836,44 +838,22 @@ class Engine:
         """The decision table and the gates for one ticker (ARCH 10.2, 10.3)."""
         now = now or self.clock.now()
         ticker = ticker.upper()
-        stories, candidates = await self._decisions(ticker, now)
-        return await self._apply_decisions(
-            ticker, now, stories, candidates, is_backfill=is_backfill, divert=divert
-        )
-
-    async def _decisions(
-        self, ticker: str, now: datetime
-    ) -> tuple[list[Story], list[AlertCandidate]]:
         ps = self.book.state(ticker, now)
         self._states[ticker] = ps
         stories = self.clusterer.stories(ticker)
-        await self._fill_first_seen([s for s in stories if s.status is StoryStatus.OPEN])
-        return stories, self.decider.evaluate(ticker, now, ps, stories)
-
-    async def _apply_decisions(
-        self,
-        ticker: str,
-        now: datetime,
-        stories: list[Story],
-        candidates: list[AlertCandidate],
-        *,
-        is_backfill: bool = False,
-        divert: Divert | None = None,
-    ) -> list[GateResult]:
+        open_ = [s for s in stories if s.status is StoryStatus.OPEN]
+        await self._fill_first_seen(open_)
         by_id = {s.id: s for s in stories}
         out: list[GateResult] = []
-        for c in candidates:
+        for c in self.decider.evaluate(ticker, now, ps, stories):
             if is_backfill:
                 c = c.with_(is_backfill=True)
             if divert is not None and divert(c):
                 continue
             out.append(await self.submit(c, now, by_id.get(c.story_id or "")))
         if self.enrichment is not None and not is_backfill:
-            for s in stories:
-                if s.status is StoryStatus.OPEN:
-                    self.enrichment.submit(
-                        s, judge(s, self.settings, stories).n, self._states[ticker]
-                    )
+            for s in open_:
+                self.enrichment.submit(s, judge(s, self.settings, stories).n, ps)
         return out
 
     async def submit(
@@ -924,10 +904,32 @@ class Engine:
         return composed
 
     async def _publish(self, alert: Alert, type_: str) -> None:
+        task = asyncio.current_task()
+        pending = self._poll_events.get(task) if task is not None else None
+        if pending is not None and (
+            pending or (alert.kind is AlertKind.MARKET_WIDE and type_ == "alert")
+        ):
+            # Only a group and the events following it need to wait.
+            pending.append((alert.model_copy(deep=True), type_))
+            return
+        await self._send(alert, type_, [])
+
+    async def _send(self, alert: Alert, type_: str, pushes: list[Alert]) -> None:
+        original = self.gates.alerts.get(alert.id, alert)
+        earlier = []
+        if alert.kind is AlertKind.MARKET_WIDE and alert.tier is Tier.INTERRUPT:
+            earlier = [
+                row
+                for row in self.gates.alerts.values()
+                if row.tier is Tier.INTERRUPT
+                and row.seq is not None
+                and row.created_at <= alert.created_at
+            ]
+        alert = present_event(alert, [*earlier, *pushes], self.settings)
         ev = await self.bus.publish(type_, alert.model_dump(mode="json"))
-        if alert.seq is None:
-            alert.seq = ev.seq
-            await self._write(alert)
+        if original.seq is None:
+            original.seq = ev.seq
+            await self._write(original)
 
     async def _write(self, alert: Alert) -> None:
         try:

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from newsengine.api.views import Views
 from newsengine.bus.log import MemoryEventLog
 from newsengine.clock import FakeClock
 from newsengine.localdb import LocalDB
@@ -210,17 +211,50 @@ async def test_evicted_story_alert_is_not_published_again_after_restart(
 
 
 @asynccontextmanager
-async def _restart(tmp_path: Path, fake: FakeMongo, clock: FakeClock, state: str):
+async def _restart(tmp_path: Path, fake: FakeMongo, clock: FakeClock, state: str, cfg=None):
     """Reopen the same outbox with a fresh process, event log and optional saved gates."""
     db = LocalDB(tmp_path / "outbox.sqlite3")
     store = _durable(fake, db, clock)
-    engine = make_engine(clock, FakeMarket(clock), store=store, state_dir=tmp_path / state)
+    engine = make_engine(clock, FakeMarket(clock), store=store, state_dir=tmp_path / state, cfg=cfg)
     await engine.start(run_children=False)
     try:
         yield engine, store
     finally:
         await engine.stop()
         db.close()
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+async def test_takeover_after_mixed_group_restart(tmp_path, sign):
+    from tests.unit.engine.test_group_parity import TAKEOVER, poll_group, send_news
+
+    clock = FakeClock(et(*DAY, 10, 0))
+    cfg = engine_settings(price={"trigger_pct": 3})
+    order = ("MSFT", "NVDA", "AAPL")
+    by_symbol = {t.symbol: t for t in cfg.tickers}
+    cfg.tickers = [by_symbol[t] for t in order]
+    fake = FakeMongo()
+    prices = dict.fromkeys(order, 100 + sign * 3.5)
+    async with _restart(tmp_path, fake, clock, "state", cfg) as (engine, _):
+        await poll_group(engine, clock, dict.fromkeys(order, 100), 1)
+        await poll_group(engine, clock, {**prices, "AAPL": 100 + sign * 4.5}, 5)
+        group, apple = await bus_events(engine, "alert")
+        assert group.payload["kind"] == "market_wide"
+        assert apple.payload["tickers"] == ["AAPL"] and apple.payload["ladder_level"] == 4
+    async with _restart(tmp_path, fake, clock, "state", cfg) as (engine, _):
+        await poll_group(engine, clock, prices, 4)
+        await send_news(engine, clock, "MSFT", "Microsoft plans new product line")
+        await poll_group(engine, clock, prices, 2)
+        await engine.on_news([make_article(TAKEOVER, "AAPL", clock.now())])
+        await poll_group(engine, clock, prices, 1)
+        await engine.on_news(
+            [make_article("Oracle agrees to buy Apple", "AAPL", clock.now(), outlet="bloomberg")]
+        )
+        [story] = engine.clusterer.stories("AAPL")
+        assert story.corroboration is Corroboration.CONFIRMED
+        [push] = await bus_events(engine, "alert")
+        assert push.payload["kind"] == "critical_news" and push.payload["story_id"] == story.id
+        assert push.payload["tickers"] == ["AAPL"]
 
 
 @pytest.mark.parametrize("down", [False, True])
@@ -504,7 +538,8 @@ async def test_bystander_keeps_main_confirmation(other, msft_count, nvda_count, 
     await engine.stop()
 
 
-async def test_deal_with_mixed_voice_anchors_keeps_both_major_reports() -> None:
+@pytest.mark.parametrize("price", [" for $500 billion", ""])
+async def test_deal_with_mixed_voice_anchors_keeps_both_major_reports(price) -> None:
     clock = FakeClock(et(*DAY, 10, 0))
     engine = make_engine(clock, FakeMarket(clock))
     await engine.start(run_children=False)
@@ -517,12 +552,21 @@ async def test_deal_with_mixed_voice_anchors_keeps_both_major_reports() -> None:
     [story] = engine.clusterer.stories("NVDA")
     assert story.headline == headline and story.corroboration is Corroboration.MULTI_SOURCE
     assert not await bus_events(engine, "alert")
-    third = "Nvidia to be bought by Microsoft for $500 billion"
+    third = "Nvidia to be bought by Microsoft" + price
     await engine.on_news([make_article(third, "NVDA", clock.now(), outlet="bloomberg")])
-    [confirmed] = engine.clusterer.stories("NVDA")
-    assert len(confirmed.article_ids) == 3 and confirmed.corroboration is Corroboration.CONFIRMED
-    [push] = await bus_events(engine, "alert")
-    assert push.payload["kind"] == "critical_news" and push.payload["tickers"] == ["NVDA"]
+    stories = engine.clusterer.stories("NVDA")
+    if price:
+        # The price on just the third report restores the two ordinary stories.
+        local, confirmed = stories
+        assert local.headline == seed and len(local.article_ids) == 1
+        assert len(confirmed.article_ids) == 2 and confirmed.headline == headline
+        assert not await bus_events(engine, "alert")
+    else:
+        [confirmed] = stories
+        assert len(confirmed.article_ids) == 3
+        [push] = await bus_events(engine, "alert")
+        assert push.payload["kind"] == "critical_news" and push.payload["tickers"] == ["NVDA"]
+    assert confirmed.corroboration is Corroboration.CONFIRMED
     await engine.stop()
 
 
@@ -667,13 +711,13 @@ async def test_pending_company_step_keeps_main_delivery(order, trigger, peer) ->
             assert pushes[0].payload == apple and apple["ladder_level"] == 4
             assert set(group["members"]) == {"MSFT", "NVDA"}
         else:
-            assert pushes[0].payload == group and set(group["members"]) == set(order)
-            assert apple["ladder_level"] is None and apple["move_pct"] is None
+            assert pushes[0].payload == group and set(group["members"]) == {"MSFT", "NVDA"}
+            assert apple["ladder_level"] == 4 and apple["move_pct"] == -5.5
     else:
         assert len(pushes) == 1 and set(group["members"]) == set(order)
         [apple_item] = digest.items
         assert apple_item.headline == headline and apple_item.story_id
-        assert apple_item.move_pct is None
+        assert apple_item.move_pct == -5.5
     await engine.stop()
 
 
@@ -704,7 +748,11 @@ async def test_capped_news_keeps_reversal_group(order, sign) -> None:
         for a in await engine.store.alerts()
         if a.kind is AlertKind.MARKET_WIDE or a.ladder_level == 4
     ]
-    assert len(rows) == 2 and all(a.kind is AlertKind.MARKET_WIDE for a in rows)
+    assert len(rows) == 3 and sum(a.kind is AlertKind.MARKET_WIDE for a in rows) == 2
+    [own] = [row for row in rows if row.ladder_level == 4]
+    assert own.tickers == ["AAPL"] and own.tier is Tier.DIGEST_PRIORITY
+    [headline] = (await engine.build_digest("wake")).items
+    assert headline.alert_id == own.id and headline.move_pct == -sign * 5.5
     await engine.stop()
 
 
@@ -747,9 +795,12 @@ async def test_deferred_step_not_repeated_in_later_group(sign, with_news):
     [apple] = [
         i
         for i in digest.items
-        if "AAPL" in rows[i.alert_id].tickers
-        and (rows[i.alert_id].ladder_level == 4 or rows[i.alert_id].kind is AlertKind.MARKET_WIDE)
+        if rows[i.alert_id].tickers == ["AAPL"] and rows[i.alert_id].ladder_level == 4
     ]
+    [group] = [i for i in digest.items if rows[i.alert_id].kind is AlertKind.MARKET_WIDE]
+    assert "AAPL" not in group.headline and "AAPL" not in group.one_line
+    assert set(rows[group.alert_id].members) == set(prices)
+    assert apple.move_pct == sign * 4.5
     if with_news:
         assert headline in apple.headline
     assert all(any(ticker in rows[i.alert_id].tickers for i in digest.items) for ticker in prices)
@@ -769,7 +820,9 @@ async def test_news_group_respects_opted_in_quiet_hours_exception() -> None:
     assert push.payload["kind"] == "news_and_move" and push.payload["story_id"]
     assert "Apple plans new product line" in push.payload["reason"]
     [group] = [a for a in await engine.store.alerts() if a.kind is AlertKind.MARKET_WIDE]
-    assert group.deferred and set(group.members) == {"MSFT", "GOOGL"}
+    assert group.deferred and set(group.members) == set(prices)
+    [item] = (await engine.build_digest("wake")).items
+    assert item.alert_id == group.id and all(ticker in item.headline for ticker in prices)
     await engine.stop()
 
 
@@ -960,6 +1013,39 @@ async def test_overnight_upgrade_same_rung_survives_memory_restart(tmp_path, mon
     await _poll_group(engine, clock, {"MSFT": 105.5}, 4)
     assert len(await bus_events(engine, "alert_deferred", "alert")) == 1
     await engine.stop()
+
+
+@pytest.mark.parametrize("move, level", [(5.5, 4), (7.5, 7)])
+async def test_deferred_reversal_displays_new_sign_and_recovers_original_step(move, level):
+    clock = FakeClock(uk(*DAY, 19, 0))
+    log = MemoryEventLog()
+    engine = make_engine(clock, FakeMarket(clock), event_log=log)
+    await engine.start(run_children=False)
+    for amount, step in [(-4.5, 4), (move, level)]:
+        candidate = cand(
+            "MSFT",
+            at=clock.now(),
+            move=amount,
+            level=step,
+            kind=AlertKind.NEWS_AND_MOVE,
+            story_id="reversal",
+        )
+        await engine.submit(candidate, clock.now())
+        clock.advance(60)
+    [stored] = await engine.store.alerts()
+    assert stored.direction.value == "down" and stored.ladder_level == level
+    shown = await Views(engine).last_alert("MSFT", clock.now())
+    assert shown.move_pct == move and shown.direction.value == "up"
+    if level == 7:
+        [update] = await bus_events(engine, "alert_updated")
+        assert update.payload["direction"] == "up" and update.payload["move_pct"] == move
+    await engine.stop()
+
+    restarted = make_engine(clock, FakeMarket(clock), event_log=log)
+    await restarted.start(run_children=False)
+    assert (level, "down", 0) in restarted.gates.ladders["MSFT"].fired
+    assert (level, "up", 0) not in restarted.gates.ladders["MSFT"].fired
+    await restarted.stop()
 
 
 async def test_deferred_upgrade_refused_key_is_not_committed(tmp_path: Path) -> None:

@@ -150,6 +150,14 @@ MERGES = {
     ): "adjusted EPS $0.81 vs $35 billion revenue",
 }
 
+# Keep the original one-sided bids as ordinary-path cases. The same
+# reports quoting the same figure on both sides still qualify.
+ONE_SIDED = [p for p in MERGES if " for $" in p[1]]
+for bid in ONE_SIDED:
+    symbols, active, passive = bid
+    matched = (symbols, active, passive + " for " + active.split(" for ")[1])
+    MERGES[matched] = MERGES.pop(bid)
+
 FALLBACK = (
     [
         ("MSFT", ACTIVISION, subject + " agrees to be acquired by Microsoft")
@@ -371,12 +379,12 @@ AMBIGUOUS = (
     ]
 )
 
-DEALS = [pair for pair in MERGES if "earnings" not in pair[1]] + SINGLE
+DEALS = [pair for pair in MERGES if "earnings" not in pair[1]] + SINGLE + ONE_SIDED
 CONFLICTS = [
     (
         symbols,
         active if "$" in active else active + " for $40 billion",
-        passive + " for $70 billion",
+        passive.split(" for $")[0] + " for $70 billion",
     )
     for symbols, active, passive in DEALS
 ]
@@ -385,6 +393,24 @@ OFFERS = (
     "AMD leads a $70 billion offer for Nvidia.",
 )
 SNIPPETS = [(pair, OFFERS) for pair in DEALS]
+SNIPPETS.extend(
+    (
+        ("NVDA", "Microsoft to Buy Nvidia", "Nvidia to Be Acquired by Microsoft"),
+        tuple(f"The offer is {currency}{amount}." for amount in amounts),
+    )
+    for currency in ("USD ", "US$", "$", "EUR ", "€", "£", "")
+    for amounts in (
+        ("45 billion", "63 billion"),
+        ("45bn", "63bn"),
+        ("45B", "63B"),
+        ("45.5 billion", "45.6 billion"),
+        ("45 million", "45 billion"),
+        ("45m", "45bn"),
+        ("45B", "45T"),
+        ("45 billion euros", "63 billion euros"),
+        ("45 billion pounds", "63 billion pounds"),
+    )
+)
 
 # Generated independently of the metric parser. Only the direct forms
 # with a matching direction are allowed to differ from the baseline.
@@ -425,6 +451,7 @@ EARNINGS_GRID = {
 }
 
 PAIRS = [
+    *ONE_SIDED,
     *AMBIGUOUS,
     *CONFLICTS,
     *QUALIFIED,
@@ -453,6 +480,7 @@ async def outcome(
     middle="local",
     gap=None,
     snippets=None,
+    enrichment_count=1,
 ):
     symbols, first, second = pair
     if reverse:
@@ -497,7 +525,7 @@ async def outcome(
             engine.book.update(flat)
             await engine.on_price_quotes([flat], clock.now())
         if enrich and outlet == "bloomberg":
-            assert await engine.enrichment.run_once() == 1
+            assert await engine.enrichment.run_once() == enrichment_count
         else:
             delay = timedelta()
             if triple and outlet == "reuters" and order[:2] == (1, 0):
@@ -549,7 +577,7 @@ async def test_single_word_role_matches(pair, reverse):
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
-    "pair", [*INTERRUPT, *SPLIT, *QUALIFIED, INTERVAL, *MERGES, *AMBIGUOUS, *CONFLICTS]
+    "pair", [*INTERRUPT, *SPLIT, *QUALIFIED, INTERVAL, *MERGES, *AMBIGUOUS, *CONFLICTS, *ONE_SIDED]
 )
 async def test_delivery(pair, reverse):
     result = await outcome(pair, reverse)
@@ -560,7 +588,13 @@ async def test_delivery(pair, reverse):
         assert story["corroboration"] == "confirmed"
         [push] = result["pushes"]
         assert push["kind"] == "critical_news"
-    elif pair in SPLIT or pair in QUALIFIED or pair in AMBIGUOUS or pair in CONFLICTS:
+    elif (
+        pair in SPLIT
+        or pair in QUALIFIED
+        or pair in AMBIGUOUS
+        or pair in CONFLICTS
+        or pair in ONE_SIDED
+    ):
         assert len(stories) == 2 * len(pair[0].split()) and not result["pushes"]
         if all(s["event_type"] == "earnings" for s in stories):
             assert len(result["digest"]) == 2
@@ -575,14 +609,14 @@ async def test_delivery(pair, reverse):
     "pair",
     [
         p
-        for p in MERGES
+        for p in [*MERGES, *ONE_SIDED]
         if any(n in p[1] for n in ("Activision", "Next", "Run:ai", "Electronic Arts"))
     ],
 )
 @pytest.mark.parametrize("reverse", [False, True])
 async def test_unconfigured_party_follows_ordinary_match(pair, reverse):
     result = await outcome(pair, reverse, configured=False)
-    if "Electronic Arts" in pair[1]:
+    if "Electronic Arts" in pair[1] or pair in ONE_SIDED:
         assert len(result["stories"]) == 2
     else:
         [story] = result["stories"]
@@ -639,7 +673,7 @@ TRIPLES = [
     ),
     *[
         ((symbols, first, second), (first, second, third), links)
-        for symbols, first, second in MERGES
+        for symbols, first, second in [*MERGES, *ONE_SIDED]
         for third, links in (
             [
                 # Either EPS can arrive alongside revenue first, and vice versa.
@@ -702,11 +736,24 @@ async def test_already_pushed_takeover_keeps_one_interrupt_after_separation(pair
     assert len(result["digest"]) == 1
 
 
-async def test_enriched_takeover_keeps_both_major_outlets():
-    titles = (PASSIVE_40, BUY, "Nvidia to be bought by Microsoft for $40 billion")
+@pytest.mark.parametrize("local", [BUY, BID])
+async def test_enriched_takeover_keeps_both_major_outlets(local):
+    titles = (PASSIVE_40, local, "Nvidia to be bought by Microsoft for $40 billion")
     result = await outcome(
-        ("NVDA", BUY, PASSIVE_40), False, triple=titles, order=(1, 0, 2), enrich=True
+        ("NVDA", local, PASSIVE_40),
+        False,
+        triple=titles,
+        order=(1, 0, 2),
+        enrich=True,
+        enrichment_count=2 if local == BUY else 1,
     )
+    if local == BUY:
+        # Main enriches the unpriced story first and leaves Reuters alone.
+        assert not result["pushes"]
+        assert sorted(
+            sorted(src["headline"] for src in s["sources"]) for s in result["stories"]
+        ) == sorted([[PASSIVE_40], sorted(titles[1:])])
+        return
     [push] = result["pushes"]
     assert push["kind"] == "critical_news"
     [confirmed] = result["stories"]
@@ -718,6 +765,8 @@ async def test_enriched_takeover_keeps_both_major_outlets():
 DELAYED = [
     (PASSIVE_40, BUY, "Nvidia to be bought by Microsoft for $40 billion"),
     (BID, "Nvidia agrees to be acquired by Microsoft", BUY + " for $40 billion"),
+    (PASSIVE_40, BID, "Nvidia to be bought by Microsoft for $40 billion"),
+    (BID, PASSIVE_40, BUY + " for $40 billion"),
 ]
 GAPS = (28, 29, 30, 31, 32)
 
@@ -730,7 +779,12 @@ async def delayed_outcome(titles, gap):
 @pytest.mark.parametrize("gap", GAPS)
 async def test_delayed_majors_keep_their_confirmation_window(titles, gap):
     result = await delayed_outcome(titles, gap)
-    [deal] = result["stories"]
+    [deal] = [s for s in result["stories"] if titles[0] in s["titles"]]
+    if "$" in titles[1]:
+        assert deal["titles"] == sorted(titles)
+    else:
+        assert deal["titles"] == sorted([titles[0], titles[2]])
+        assert [titles[1]] in [s["titles"] for s in result["stories"]]
     assert deal["tier1_outlets_30m"] == (2 if gap <= 30 else 1)
     assert [p["kind"] for p in result["pushes"]] == (["critical_news"] if gap <= 30 else [])
 

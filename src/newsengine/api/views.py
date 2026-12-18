@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from newsengine.alerts.composer import SESSION_SHORT
+from newsengine.alerts.presentation import present_direction
 from newsengine.api.schemas import DigestView, StoryView, TickerDetail, TickerView
 from newsengine.models import (
     Alert,
@@ -147,7 +148,7 @@ class Views:
         rows = [a for a in rows if a.tier is not Tier.AMBIENT]
         if not rows:
             return None
-        return max(rows, key=lambda a: (a.updated_at, a.created_at, a.id))
+        return present_direction(max(rows, key=lambda a: (a.updated_at, a.created_at, a.id)))
 
     async def ticker_detail(self, sym: str, now: datetime | None = None) -> TickerDetail | None:
         now = now or self.clock.now()

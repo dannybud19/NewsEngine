@@ -29,6 +29,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 
+from newsengine.alerts.presentation import group_label, present_group
 from newsengine.config import Settings
 from newsengine.logging import get_logger
 from newsengine.market.quiet import QuietHours
@@ -44,13 +45,7 @@ from newsengine.models import (
     Tier,
     sha1_hex,
 )
-from newsengine.scoring.gates import (
-    DIGEST_DELIVERED,
-    GROUP_PENDING,
-    GROUP_STEP,
-    TIER_RANK,
-    AlertGates,
-)
+from newsengine.scoring.gates import DIGEST_DELIVERED, TIER_RANK, AlertGates
 from newsengine.store.base import Store
 from newsengine.taxonomy import EventType
 
@@ -165,7 +160,7 @@ class DigestBuilder:
             except KeyError:
                 log.warning("digest.row_missing", alert_id=a.id)
         picked = await self._pick(rows)
-        items = [self._item(a, s) for a, _, s in picked]
+        items = self._items(picked)
         tickers = sorted({t for a, _, _ in picked for t in a.tickers})
         digest = Digest(
             id="dg_" + sha1_hex(f"{why.value}|{now.isoformat()}")[:16],
@@ -218,35 +213,6 @@ class DigestBuilder:
             story = await self.store.get_story(best.story_id) if best.story_id else None
             picked.append((best, members, story))
         picked.sort(key=lambda p: self._order(p[0], p[2]))
-        # Restore an omitted peer if its individual crossing lost to a
-        # different row at wake, or its deferred story climbed in place.
-        selected = {best.id for best, _, _ in picked}
-        by_id = {row.id: row for row in rows}
-        by_poll = {
-            (row.tickers[0], row.direction, row.created_at): row
-            for row in rows
-            if row.kind is AlertKind.PRICE_ONLY
-        }
-        for group, _, _ in picked:
-            if group.kind is not AlertKind.MARKET_WIDE:
-                continue
-            restored = set()
-            for tag in group.gate_trace:
-                if not tag.startswith(GROUP_PENDING):
-                    continue
-                key, _, level = tag.removeprefix(GROUP_PENDING).partition(":")
-                # Older groups recorded only the first-rung row ID.
-                expected = level or str(round(self.cfg.price.trigger_pct))
-                original = by_id.get(key) or by_poll.get((key, group.direction, group.created_at))
-                if original and (
-                    original.id not in selected or str(original.ladder_level) != expected
-                ):
-                    restored.add(original.tickers[0])
-            if restored:
-                leader, *peers = group.members
-                tickers = [leader, *sorted(restored.union(peers))]
-                group.reason = group.reason.replace(", ".join(group.members), ", ".join(tickers))
-                group.members = group.tickers = tickers
         return picked
 
     async def preview(self, since: datetime | None, until: datetime) -> Digest:
@@ -277,7 +243,7 @@ class DigestBuilder:
             window_to=until,
             reason=DigestReason.ON_DEMAND,
             alert_ids=[a.id for a, _, _ in picked],
-            items=[self._item(a, s) for a, _, s in picked],
+            items=self._items(picked),
             tickers=sorted({t for a, _, _ in picked for t in a.tickers}),
         )
 
@@ -290,8 +256,15 @@ class DigestBuilder:
         scored = 0 if a.score is not None else 1
         return (top, priority, scored, -(a.score or 0.0), -abs(a.move_pct or 0.0))
 
+    def _items(self, picked: list[tuple[Alert, list[Alert], Story | None]]) -> list[DigestItem]:
+        selected = [row for row, _, _ in picked]
+        return [
+            self._item(present_group(row, selected, self.cfg), story, len(row.members))
+            for row, _, story in picked
+        ]
+
     @staticmethod
-    def _item(a: Alert, story: Story | None) -> DigestItem:
+    def _item(a: Alert, story: Story | None, total: int = 0) -> DigestItem:
         ticker = a.tickers[0]
         url = a.url
         if story is not None:
@@ -307,7 +280,9 @@ class DigestBuilder:
         else:
             move = _pct(a.move_pct)
             if a.kind is AlertKind.MARKET_WIDE:
-                headline = f"Market-wide move: {', '.join(a.members or a.tickers)} {move}".strip()
+                members = a.members or a.tickers
+                label = group_label(total or len(members), len(members))
+                headline = f"{label}: {', '.join(members)} {move}".strip()
             else:
                 headline = f"{ticker} {move} ({SESSION_WORD[a.session]})"
             one_line = a.reason
@@ -325,9 +300,7 @@ class DigestBuilder:
             alert_id=a.id,
             event_type=story.event_type if story is not None else None,
             tier=a.tier,
-            move_pct=None
-            if a.ladder_level is None and any(tag.startswith(GROUP_STEP) for tag in a.gate_trace)
-            else a.move_pct,
+            move_pct=a.move_pct,
             priority=a.priority,
         )
 

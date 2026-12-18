@@ -1,0 +1,88 @@
+"""O-71(f): project market-wide rows for a single delivery, never for the gates."""
+
+import json
+from collections.abc import Iterable
+
+from newsengine.config import Settings
+from newsengine.models import Alert, AlertKind, Direction, Tier
+from newsengine.scoring.candidates import direction_of, level_int
+
+
+def present_group(group: Alert, delivered: Iterable[Alert], cfg: Settings) -> Alert:
+    """Keep the individual move and its headline. Only shorten the group copy."""
+    if group.kind is not AlertKind.MARKET_WIDE or not group.members:
+        return group
+    first = level_int(cfg.price.trigger_pct)
+    covered = set()
+    for row in delivered:
+        if (
+            row.ladder_level is None
+            or row.session_day != group.session_day
+            or row.reference_type != group.reference_type
+            or direction_of(row.move_pct) != group.direction
+        ):
+            continue
+        # A direct jump over the first rung includes that crossing. A later
+        # escalation (including an in-place deferred upgrade) does not.
+        if row.ladder_level == first or (
+            first < row.ladder_level < cfg.alerts.hourly_cap_exempt_ladder_pct
+            and row.created_at <= group.created_at
+            and not any(tag.startswith(f"decide:ladder {first}% ") for tag in row.gate_trace)
+        ):
+            covered.add(row.tickers[0])
+    leader, *peers = group.members
+    members = [leader, *(ticker for ticker in peers if ticker not in covered)]
+    if members == group.members:
+        return group
+    assert group.direction is not None
+    prefix = group_label(len(group.members), len(members))
+    reason = f"{prefix}: {', '.join(members)} {group.direction.value}."
+    return group.model_copy(update={"tickers": members, "members": members, "reason": reason})
+
+
+def group_label(total: int, shown: int) -> str:
+    if total == shown:
+        return "Market-wide move"
+    return f"Market-wide move ({total} movers, {total - shown} shown separately)"
+
+
+# The event log doubles as a recovery source when a store is empty. Only
+# projected events need to carry the original fields for lossless replay.
+_ORIGINAL = "presentation:original_group="
+_DIRECTION = "presentation:original_direction="
+
+
+def present_direction(row: Alert) -> Alert:
+    """A larger deferred reversal updates the move, not the fired step."""
+    if row.deferred and row.direction and row.move_pct:
+        direction = direction_of(row.move_pct)
+        if direction != row.direction:
+            return row.model_copy(update={"direction": direction})
+    return row
+
+
+def present_event(row: Alert, delivered: Iterable[Alert], cfg: Settings) -> Alert:
+    if row.kind is AlertKind.MARKET_WIDE and row.tier is Tier.INTERRUPT:
+        shown = present_group(row, delivered, cfg)
+        if shown is not row:
+            original = json.dumps([row.members, row.reason])
+            shown.gate_trace = [*row.gate_trace, _ORIGINAL + original]
+        return shown
+    shown = present_direction(row)
+    if shown is not row and row.direction:
+        shown.gate_trace = [*row.gate_trace, _DIRECTION + row.direction.value]
+    return shown
+
+
+def original_alert(row: Alert) -> Alert:
+    if row.gate_trace and row.gate_trace[-1].startswith(_DIRECTION):
+        row.direction = Direction(row.gate_trace.pop().removeprefix(_DIRECTION))
+    elif (
+        row.kind is AlertKind.MARKET_WIDE
+        and row.gate_trace
+        and row.gate_trace[-1].startswith(_ORIGINAL)
+    ):
+        members, reason = json.loads(row.gate_trace.pop().removeprefix(_ORIGINAL))
+        row.tickers = row.members = members
+        row.reason = reason
+    return row

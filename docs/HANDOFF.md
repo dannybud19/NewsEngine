@@ -27,8 +27,11 @@ Paste `docs/devin/PROMPT.md` into a new Devin session. It is self-contained.
 
 O-71(f) market-wide member double alert; O-76 after-hours measured from today's close; O-64(c) active/passive deal headlines merge; O-64(d) EPS vs revenue not split; O-60(a) remember future-dated rejects; O-60(b) EDGAR limiter per request; dedupe keys survive restart; O-74 T3 rule only if no forever field is dropped.
 
+O-71(f) keeps every member in the stored group for cooldowns and restarts. A live push can omit a peer whose individual push already shows that step in the same direction, including another push from the same poll. At wake only a selected digest item can cover the step. A shortened list explains the count, for example `Market-wide move (3 movers, 2 shown separately): MSFT +3.5%`. A company headline keeps its percentage even if another row replaces the group.
+
 ### Alert-quality follow-ups from baseline comparisons
 
+- Check O-76 recovery when a restart after the bell retains alerts but loses the closing print. With no snapshot or daily bar, the reference falls back from today's close to the previous close. The switch can rearm the ladder and add wake items even when both prices are $100. Seed 240019 in the grouping comparison reproduces this if the post-restart closing bar is omitted.
 - Decide how to surface company news arriving after a market-wide push. During work hours the existing group can absorb even a confirmed takeover without showing its headline in a push or digest. When the CEO story arrives while the group is forming, watchlist order can decide whether it interrupts.
 - With a 7% quiet-hours breakthrough, an Apple headline attached to a deferred 4.5% group can push at 7.5% and supersede the whole group, including Microsoft and Nvidia, in the wake digest.
 - Check takeover wording where one source gives both the total and a per-share price, or rounds the valuation. A $500 billion headline and a snippet with $500 billion and $200 a share stay separate under the conservative price check.
