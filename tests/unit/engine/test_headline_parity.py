@@ -296,7 +296,15 @@ EXTRA_COMPANIES = {"ATVI": "Activision", "EA": "Electronic Arts", "NXT": "Next",
 
 
 async def outcome(
-    pair, reverse, *, enrich=False, configured=True, triple=None, order=None, middle="local"
+    pair,
+    reverse,
+    *,
+    enrich=False,
+    configured=True,
+    triple=None,
+    order=None,
+    middle="local",
+    gap=None,
 ):
     symbols, first, second = pair
     if reverse:
@@ -333,12 +341,19 @@ async def outcome(
         reports = [(triple[i], ("reuters", middle, "bloomberg")[i]) for i in order]
     ids = {}
     for title, outlet in reports:
+        if gap is not None and outlet == "reuters":
+            clock.advance(60)
+        if gap is not None and outlet == "bloomberg":
+            clock.advance((gap - 1) * 60)
+            flat = quote(100, clock.now(), pc=100, pc_date=close, ticker="NVDA")
+            engine.book.update(flat)
+            await engine.on_price_quotes([flat], clock.now())
         if enrich and outlet == "bloomberg":
             assert await engine.enrichment.run_once() == 1
         else:
             delay = timedelta()
             if triple and outlet == "reuters" and order[:2] == (1, 0):
-                delay = timedelta(minutes=1)
+                delay = clock.now() - now
             article = make_article(
                 title, tickers, clock.now() - delay, outlet=outlet, seen_after=delay
             )
@@ -516,6 +531,26 @@ async def test_enriched_takeover_keeps_both_major_outlets():
     assert {s["headline"] for s in confirmed["sources"]} == set(titles)
 
 
+DELAYED = [
+    (PASSIVE_40, BUY, "Nvidia to be bought by Microsoft for $40 billion"),
+    (BID, "Nvidia agrees to be acquired by Microsoft", BUY + " for $40 billion"),
+]
+GAPS = (28, 29, 30, 31, 32)
+
+
+async def delayed_outcome(titles, gap):
+    return await outcome(("NVDA", BUY, PASSIVE_40), False, triple=titles, order=(1, 0, 2), gap=gap)
+
+
+@pytest.mark.parametrize("titles", DELAYED)
+@pytest.mark.parametrize("gap", GAPS)
+async def test_delayed_majors_keep_their_confirmation_window(titles, gap):
+    result = await delayed_outcome(titles, gap)
+    [deal] = result["stories"]
+    assert deal["tier1_outlets_30m"] == (2 if gap <= 30 else 1)
+    assert [p["kind"] for p in result["pushes"]] == (["critical_news"] if gap <= 30 else [])
+
+
 def compare_three(before, result, titles, links):
     assert result["types"] == before["types"]
     if not links:
@@ -623,6 +658,15 @@ async def differential(record, compare):
                     compare_three(baseline[key], result, titles, links)
                 except AssertionError as error:
                     failures.append((key, error.__traceback__.tb_next.tb_lineno))
+    for titles in DELAYED:
+        for gap in GAPS:
+            key = json.dumps(["delayed", titles, gap])
+            result = await delayed_outcome(titles, gap)
+            results[key] = result
+            if compare:
+                before = baseline[key]
+                compare_three(before, result, titles, [(0, 1), (1, 2)])
+                assert len(result["pushes"]) == len(before["pushes"]), key
     if record:
         record.write_text(json.dumps(results, sort_keys=True))
     else:

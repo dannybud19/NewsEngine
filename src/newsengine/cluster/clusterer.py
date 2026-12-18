@@ -275,13 +275,13 @@ class Clusterer:
                     if a.embedding:
                         self._vectors[a.id] = np.asarray(a.embedding, dtype=np.float64)
         for lv in self._stories.values():
-            self._rebuild(lv)
             lv.relaxed_ids = {
                 mid
                 for mid in lv.story.article_ids
                 if mid in self._articles
                 and RELAXED_PREFIX + lv.story.ticker in self._articles[mid].flags
             }
+            self._rebuild(lv)
         log.info("cluster.loaded", stories=len(stories), articles=len(self._articles))
         return len(stories)
 
@@ -840,8 +840,19 @@ class Clusterer:
         s.headline_article_id, s.headline, s.one_line = head.id, head.title, head.one_line
         count = count_outlets(members, min(m.seen_at for m in members))
         s.outlets = sorted(count.outlets)
-        s.weighted_outlets_30m = count.weighted
-        s.tier1_outlets_30m = count.tier1_in_window
+        # An earlier seed from the other side of an optional join must not
+        # shorten either ordinary story's window. Use one complete window,
+        # never the sum of counts from overlapping windows.
+        window = count
+        if lv.relaxed_ids:
+            for relaxed in (False, True):
+                side = [m for m in members if (m.id in lv.relaxed_ids) == relaxed]
+                if side:
+                    ordinary = count_outlets(side, min(m.seen_at for m in side))
+                    if ordinary.tier1_in_window > window.tier1_in_window:
+                        window = ordinary
+        s.weighted_outlets_30m = window.weighted
+        s.tier1_outlets_30m = window.tier1_in_window
         s.has_primary_source = count.has_primary_source
         s.corroboration = corroboration(count)
         same = [
