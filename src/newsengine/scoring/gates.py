@@ -607,6 +607,9 @@ class AlertGates:
         if c.move_day is not None and abs(c.move_day) > abs(row.move_pct or 0.0):
             # The price and its comparisons are one observation. Update the paired news
             # reference together, including when it first becomes available [O-35, O-76].
+            new_reference = (
+                row.reference_type != c.reference_type or row.session_day != c.session_day
+            )
             row = row.model_copy(
                 update={
                     "price": c.price,
@@ -625,13 +628,8 @@ class AlertGates:
                     "confidence": c.confidence,
                     # Within a reference the original crossing remains the
                     # dedupe key and the step recovered by a restart.
-                    "direction": (
-                        row.direction
-                        if row.reference_type == c.reference_type
-                        and row.session_day == c.session_day
-                        else direction_of(c.move_day)
-                    ),
-                    "arm": c.arm if c.origin == "ladder" else row.arm,
+                    "direction": direction_of(c.move_day) if new_reference else row.direction,
+                    "arm": c.arm if new_reference and c.origin == "ladder" else row.arm,
                 }
             )
         if (

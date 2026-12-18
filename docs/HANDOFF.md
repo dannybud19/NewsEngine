@@ -31,6 +31,8 @@ O-71(f) keeps every member in the stored group for cooldowns and restarts. A liv
 
 ### Alert-quality follow-ups from baseline comparisons
 
+- A deferred -4.5% story that reverses to +5.5% within one arm has the correct sign in alert views. As on main there is no same-rung update event. Losing both the snapshot and store brings back -4.5% from the event log alone.
+- Decide whether equivalent magnitude spellings should qualify for deal corroboration. The exact token rule leaves $500B and $500 billion separate as on main. Multiple distinct figures in the same report also require ordinary clustering because identical sets can represent different bids.
 - Check O-76 recovery when a restart after the bell retains alerts but loses the closing print. With no snapshot or daily bar, the reference falls back from today's close to the previous close. The switch can rearm the ladder and add wake items even when both prices are $100. Seed 240019 in the grouping comparison reproduces this if the post-restart closing bar is omitted.
 - Decide how to surface company news arriving after a market-wide push. During work hours the existing group can absorb even a confirmed takeover without showing its headline in a push or digest. When the CEO story arrives while the group is forming, watchlist order can decide whether it interrupts.
 - With a 7% quiet-hours breakthrough, an Apple headline attached to a deferred 4.5% group can push at 7.5% and supersede the whole group, including Microsoft and Nvidia, in the wake digest.

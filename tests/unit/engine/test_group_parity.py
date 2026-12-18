@@ -522,6 +522,44 @@ async def signed_engine(trigger, hour, order=("MSFT", "NVDA", "AAPL")):
     return engine, clock
 
 
+@pytest.mark.parametrize("sign", [-1, 1])
+async def test_prior_push_cannot_cover_rearmed_peer(sign):
+    engine, clock = await signed_engine(4, 10)
+    flat = dict.fromkeys(TICKERS, 100)
+    await poll_group(engine, clock, {**flat, "AAPL": 100 + sign * 4.5}, 5)
+    await poll_group(engine, clock, flat, 5)
+    await poll_group(engine, clock, dict.fromkeys(TICKERS, 100 + sign * 4.5), 5)
+    assert engine.gates.ladders["AAPL"].arm == 1
+    result = await deliveries(engine)
+    apple, group = result["pushes"]
+    assert apple["tickers"] == ["AAPL"] and apple["arm"] == 0
+    assert set(group["members"]) == set(TICKERS) and "AAPL" in group["reason"]
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+async def test_deferred_reversal_keeps_original_arm_on_restart(sign):
+    engine, clock = await signed_engine(4, 14)
+    await send_news(engine, clock, "AAPL", PRODUCT)
+    flat = dict.fromkeys(TICKERS, 100)
+    for move in (-4.5, 0, 7.5):
+        await poll_group(engine, clock, {**flat, "AAPL": 100 + sign * move}, 5)
+    await engine.stop()
+    engine = make_engine(
+        clock,
+        FakeMarket(clock),
+        cfg=engine.settings,
+        store=engine.store,
+        event_log=engine.event_log,
+    )
+    await engine.start(run_children=False)
+    direction = "down" if sign > 0 else "up"
+    ladder = engine.gates.ladders["AAPL"]
+    assert ladder.arm == 1 and ladder.fired == {(4, direction, 0), (7, direction, 0)}
+    await poll_group(engine, clock, {**flat, "AAPL": 100 - sign * 7.5}, 5)
+    assert (7, direction, 1) in ladder.fired
+    await engine.stop()
+
+
 async def test_capped_apple_reversal_with_google():
     order = ("NVDA", "GOOGL", "AAPL")
     engine, clock = await signed_engine(3, 10, order)

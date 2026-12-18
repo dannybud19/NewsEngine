@@ -924,6 +924,8 @@ class Engine:
                 if row.tier is Tier.INTERRUPT
                 and row.seq is not None
                 and row.created_at <= alert.created_at
+                and row.tickers[0] in self.gates.ladders
+                and row.arm == self.gates.ladders[row.tickers[0]].arm
             ]
         alert = present_event(alert, [*earlier, *pushes], self.settings)
         ev = await self.bus.publish(type_, alert.model_dump(mode="json"))

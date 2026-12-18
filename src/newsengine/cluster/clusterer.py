@@ -640,6 +640,10 @@ class Clusterer:
         numbers = None
         if s.event_type is not EventType.EARNINGS:
             numbers = deal_numbers(a.title, a.snippet)
+            # With several figures the same set can describe different
+            # offers. Leave those reports to the ordinary match.
+            if len(numbers) > 1:
+                return False
         for mid in s.article_ids:
             fb = self._feat(mid, s.ticker)
             if fb is None:

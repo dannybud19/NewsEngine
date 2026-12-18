@@ -395,6 +395,16 @@ OFFERS = (
 SNIPPETS = [(pair, OFFERS) for pair in DEALS]
 SNIPPETS.extend(
     (
+        SINGLE[0],
+        (
+            f"Intel leads a {prefix}40 billion offer and holds {prefix}70 billion in cash.",
+            f"AMD leads a {prefix}70 billion offer after a {prefix}40 billion bid.",
+        ),
+    )
+    for prefix in ("$", "USD ", "")
+)
+SNIPPETS.extend(
+    (
         ("NVDA", "Microsoft to Buy Nvidia", "Nvidia to Be Acquired by Microsoft"),
         tuple(f"The offer is {currency}{amount}." for amount in amounts),
     )
