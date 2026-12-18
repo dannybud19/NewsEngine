@@ -99,6 +99,10 @@ def check_compact(kind: str, unset_fields: Sequence[str], *, skip_alerted: bool 
             raise ValueError(f"{kind}.{name} is required and cannot be unset")
 
 
+class AlertKeyConflict(ValueError):
+    """An alert update would take a live or retired key from a different row."""
+
+
 @runtime_checkable
 class Store(Protocol):
     # lifecycle

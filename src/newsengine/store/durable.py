@@ -50,7 +50,7 @@ from newsengine.models import (
     Story,
     Tier,
 )
-from newsengine.store.base import Store
+from newsengine.store.base import AlertKeyConflict, Store
 from newsengine.store.ingest import (
     FUTURE_REJECTS_KEY,
     dump_rejects,
@@ -811,7 +811,9 @@ class DurableStore:
                 await self.hot.restore_alert(known)
                 await self.hot.update_alert(a, persist=persist)
             elif not await self.hot.restore_alert(a, persist=persist):
-                raise ValueError(f"dedupe key {a.dedupe_key!r} belongs to another alert") from None
+                raise AlertKeyConflict(
+                    f"dedupe key {a.dedupe_key!r} belongs to another alert"
+                ) from None
 
     async def alerts(
         self,

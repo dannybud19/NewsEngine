@@ -74,7 +74,7 @@ from newsengine.scoring.candidates import (
 )
 from newsengine.scoring.decide import effective_ladder, rearm_below
 from newsengine.scoring.split_guard import SplitGuard
-from newsengine.store.base import Store
+from newsengine.store.base import AlertKeyConflict, Store
 
 log = get_logger(__name__)
 
@@ -657,6 +657,7 @@ class AlertGates:
                     "move_since_news_pct": c.move_since_news,
                     "news_ref_price": c.news_ref_price,
                     "news_ref_time": c.news_ref_time,
+                    "session_day": c.session_day,
                     "session": c.session,
                     "extended": c.extended,
                     "confidence": c.confidence,
@@ -948,6 +949,9 @@ class AlertGates:
         elif res.action == "update" and res.alert is not None:
             try:
                 await store.update_alert(res.alert)
+            except AlertKeyConflict:
+                log.info("gates.dedupe_store", key=res.alert.dedupe_key)
+                return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
             except KeyError:
                 log.warning("gates.update_missing", alert_id=res.alert.id)
                 return GateResult("drop", None, [*res.trace, "store:missing alert"])

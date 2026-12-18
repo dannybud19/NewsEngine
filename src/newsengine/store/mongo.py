@@ -56,7 +56,13 @@ from newsengine.models import (
     Tier,
     check_provider_key,
 )
-from newsengine.store.base import AGE_FIELD, TICK_TTL_DAYS, TIER_FIELD, check_compact
+from newsengine.store.base import (
+    AGE_FIELD,
+    TICK_TTL_DAYS,
+    TIER_FIELD,
+    AlertKeyConflict,
+    check_compact,
+)
 from newsengine.store.vectors import check_query, rank_by_cosine
 
 VECTOR_INDEX: Final[str] = "articles_embedding"
@@ -663,7 +669,7 @@ class MongoStore:
             res = await self._coll("alerts").update_one({"_id": a.id}, self.update_alert_ops(a))
         except DuplicateKeyError as exc:
             msg = f"dedupe key {a.dedupe_key!r} already belongs to another alert"
-            raise ValueError(msg) from exc
+            raise AlertKeyConflict(msg) from exc
         if res.matched_count == 0:
             raise KeyError(f"unknown alert {a.id!r}")
 

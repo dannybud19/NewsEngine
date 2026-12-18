@@ -26,7 +26,13 @@ from newsengine.models import (
     Tier,
     check_provider_key,
 )
-from newsengine.store.base import AGE_FIELD, FOREVER_FIELDS, TICK_TTL_DAYS, TIER_FIELD
+from newsengine.store.base import (
+    AGE_FIELD,
+    FOREVER_FIELDS,
+    TICK_TTL_DAYS,
+    TIER_FIELD,
+    AlertKeyConflict,
+)
 from newsengine.store.vectors import rank_by_cosine
 
 
@@ -225,7 +231,7 @@ class InMemoryStore:
         new_key = a.dedupe_key
         owner = self._alert_keys.get(new_key, self._retired_keys.get(new_key))
         if owner is not None and owner != a.id:
-            raise ValueError(f"dedupe key {new_key!r} already belongs to alert {owner!r}")
+            raise AlertKeyConflict(f"dedupe key {new_key!r} already belongs to alert {owner!r}")
         stored = _copy(a)
         # delivery stamps are monotonic: an update from a stale copy never clears one
         # (digest stamps survive the gates' next update, PR #19 review)

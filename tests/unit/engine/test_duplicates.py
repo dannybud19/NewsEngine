@@ -641,6 +641,56 @@ async def test_group_join_retries_after_failed_update(tmp_path: Path, sign: int)
         assert len(await bus_events(engine, "alert_updated")) == 1
 
 
+@pytest.mark.parametrize("month,day", [(3, 18), (10, 28), (12, 16)])
+async def test_overnight_upgrade_uses_current_session(tmp_path: Path, month, day) -> None:
+    clock = FakeClock(et(2026, month, day - 1, 16, 5))
+    fake = FakeMongo()
+    async with _restart(tmp_path, fake, clock, "overnight") as (engine, store):
+        await _poll_group(engine, clock, {"MSFT": 100}, 2)
+        await engine.on_news(
+            [make_article("Microsoft plans new product line", "MSFT", clock.now())]
+        )
+        await _poll_group(engine, clock, {"MSFT": 108}, 6)
+        await _poll_group(engine, clock, {"MSFT": 100}, 6)
+        await engine.on_news(
+            [make_article("Microsoft Q3 earnings beat forecasts", "MSFT", clock.now())]
+        )
+        await _poll_group(engine, clock, {"MSFT": 105}, 6)
+        rows = [r for r in await store.hot.alerts() if r.ladder_level]
+        assert sorted((r.arm, r.ladder_level) for r in rows) == [(0, 7), (1, 4)]
+        original = next(r for r in rows if r.arm == 1)
+        clock.advance((et(2026, month, day, 4, 1) - clock.now()).total_seconds())
+        await _poll_group(engine, clock, {"MSFT": 108}, 7)
+        assert await store.flush()
+        if month != 12:
+            updated = engine.gates.alerts[original.id]
+            assert updated.session_day == engine.calendar.session_day(clock.now())
+            assert (updated.price, updated.arm, updated.ladder_level) == (108, 0, 7)
+            for row in [*rows, updated]:
+                assert store.localdb.kv_get("alertkey:" + row.dedupe_key)
+            assert (await store.remote.alerts_on(updated.session_day))[0].id == original.id
+    async with _restart(tmp_path, fake, clock, "overnight") as (engine, store):
+        await _poll_group(engine, clock, {"MSFT": 108}, 4)
+        assert not await bus_events(engine, "alert", "alert_deferred")
+
+
+async def test_deferred_upgrade_refused_key_is_not_committed(tmp_path: Path) -> None:
+    clock = FakeClock(uk(*DAY, 19, 0))
+    async with _restart(tmp_path, FakeMongo(), clock, "collision") as (engine, store):
+        low = cand(
+            "MSFT", at=clock.now(), move=4.5, level=4, kind=AlertKind.NEWS_AND_MOVE, story_id="s1"
+        )
+        first = await engine.submit(low, clock.now())
+        high = low.with_(move_day=8, ladder_level=7)
+        held = first.alert.model_copy(update={"ladder_level": 7})
+        store.hot.retire_alert_key(held.dedupe_key, "different-owner")
+        for _ in range(3):
+            assert (await engine.submit(high, clock.now())).action == "drop"
+        assert engine.gates.alerts[first.alert.id].ladder_level == 4
+        assert (await store.hot.alerts())[0].ladder_level == 4
+        assert not await bus_events(engine, "alert_updated")
+
+
 @pytest.mark.parametrize("move", [8.0, -8.0, 5.5])
 async def test_deferred_observation_across_bell(tmp_path: Path, move: float) -> None:
     clock = FakeClock(et(*DAY, 15, 55))
