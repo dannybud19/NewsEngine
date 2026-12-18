@@ -113,6 +113,7 @@ log = get_logger(__name__)
 INITIAL_MOVES_KEY = "engine:initial_moves"  # SQLite kv: holds awaiting Mongo history
 # SQLite kv: set once this file has seen Mongo history, so it knows every alert since.
 HISTORY_KNOWN_KEY = "engine:history_known"
+RESETS_KEY = "engine:resets"
 PRICE_WATERMARK_KEY = "price:poll"
 NAP_CHUNK_S = 5.0  # O-30: sleeps never longer than 5 s
 NEWS_MAX_NAP = timedelta(seconds=60)
@@ -306,13 +307,12 @@ class Engine:
         self._fingerprints: dict[str, tuple[Any, ...]] = {}
         self._fsp_at: dict[str, datetime] = {}  # story id -> first_seen its price belongs to
         self._stale: dict[str, bool] = {}
-        # Unknown at cold start, then the signed rung already in progress [O-41].
-        self._initial_moves: dict[str, int | None] = {}
-        self._initial_day: date | None = None
+        # Tickers whose first live quote is still to be judged: no source knew their
+        # history when the engine started [O-41, D-24]. The holds are in the gates.
+        self._pending: set[str] = set()
+        self._history_day: date | None = None
+        self._snapshot_history: dict[str, Any] | None = None
         self._unreconciled: set[str] = set()  # tickers started without stored history
-        self._resets: dict[str, datetime] = {}  # last reset seen while unreconciled
-        # Started with local history missing and Mongo down: holds outlive recovery [D-24].
-        self._sticky: set[str] = set()
         self._refloor: set[str] = set()  # unknown as of this start: arms raised before are void
         self._quoted: set[str] = set()  # tickers with a live quote since this start
         self._startup_deadline: datetime | None = None
@@ -458,140 +458,119 @@ class Engine:
         if not self.running:
             deadline = self._startup_deadline or self.clock.now()
             await self.store.wait_until_warm(deadline)
-            if not await self.store.ping():
+            mongo = await self.store.ping()
+            if not mongo:
                 self.store.on_warm = self._reconcile_after_outage
-                self._hold_unknown_history()
-            else:
-                # History is known: drop saved holds, keep the resets seen without it.
-                self._load_initial_moves()
-                self._keep_sticky_holds()
-                self._unreconciled.clear()
-                self._mark_history_known()
-            self.gates.drop_unused_floors(keep=self._unreconciled)
-            await self._resume(data, deadline=deadline)
-            self._floor_unknown_arms()
-            if not self._unreconciled:
-                self._drop_answered_holds()
-                await self._apply_seen_resets()
+            await self._resume(data, deadline=deadline, mongo=mongo)
             self._add_children()
         await self.store.run()
 
-    def _hold_unknown_history(self) -> None:
-        """Mongo is out of reach: mark what local history cannot vouch for [O-41].
+    async def _merge_history(self, store: Store, *, mongo: bool) -> None:
+        """The one place where what was delivered and what is held is put together, at
+        every start and at every recovery [O-41, O-51, D-24].
 
-        Holds saved by an earlier start of this outage come back from SQLite, so a second
-        restart (even after a crash) still knows the first move might already have
-        alerted. A ticker with no local price has no local history and starts unknown.
+        Sources: the snapshot, the event log and the SQLite alert cache (all three are in
+        ``store`` by now), Mongo once it has been read (``mongo``), the hold and reset
+        records in SQLite and in the snapshot, and what this run already holds.
 
-        One rule covers a lost SQLite file: only a file that has seen Mongo history
-        (``HISTORY_KNOWN_KEY``) or that carries this outage's holds can vouch for what
-        was sent. A new file knows neither, so every ticker starts unknown whatever the
-        snapshot says: the snapshot may be older than the last alert [D-24]."""
-        if self._load_initial_moves():
-            fresh = [
-                sym
-                for sym in self.symbols
-                if sym not in self._unreconciled and self.book.state(sym).price is None
-            ]
-            self._refloor = set(fresh)
-        else:  # every ticker starts over and is judged on its first live quote
-            fresh = [sym for sym in self.symbols if sym not in self._initial_moves]
-            self._refloor = set(self.symbols)
-            # Nothing local says what was sent, and Mongo may never have seen it either:
-            # these holds end only on a live reset, not when Mongo returns [D-24].
-            self._sticky = set(self.symbols)
-        self._initial_moves.update(dict.fromkeys(fresh))
-        self._unreconciled |= set(self._initial_moves)
-        self._save_initial_moves()
-        held = {sym: rung for sym, rung in self._initial_moves.items() if rung}
-        if held:
-            log.warning("engine.initial_moves_still_held", held=held)
-
-    def _load_initial_moves(self) -> bool:
-        """Read back what earlier starts of this outage saved, for today only.
-
-        SQLite has every change. The snapshot keeps no copy: it may be older than the
-        last alert, so a hold it listed could let a higher step repeat. Returns True
-        when SQLite vouches for what was sent: it has the record, or it has seen Mongo
-        history and so needs none."""
+        - Delivered steps are the union: the gates are rebuilt from every alert in
+          ``store``, and their arm counters only go up.
+        - A hold is the highest level any source has. Joining never lowers or drops one.
+        - History is known when one source vouches for it: Mongo, or a SQLite file that
+          has seen Mongo history or carries today's record. Only when none does is every
+          ticker unknown: its first live quote is judged and a move standing on it is
+          held [D-24]. A missing snapshot alone changes nothing.
+        - Nothing is cleared here except through ``AlertGates.settle_history``: the saved
+          resets, by the normal reset rule, and a hold whose own alert turned up."""
         day = self.calendar.session_day(self.clock.now())
-        moves: dict[str, int | None] = {}
-        unknown: set[str] = set()
-        resets: dict[str, datetime] = {}
-        sticky: set[str] = set()
-        vouched = self.localdb.kv_get(HISTORY_KNOWN_KEY) == "1"
-        try:
-            raw = self.localdb.kv_get(INITIAL_MOVES_KEY)
-            vouched = vouched or bool(raw)
-            saved = json.loads(raw) if raw else {}
-            if saved.get("day") == day.isoformat():
-                for sym, rung in saved["moves"].items():
-                    if sym in self.symbols:
-                        moves[sym] = None if rung is None else int(rung)
-                unknown = {str(sym) for sym in saved["unreconciled"]} & set(self.symbols)
-                for sym, at in saved.get("resets", {}).items():
-                    if sym in unknown:
-                        resets[sym] = datetime.fromisoformat(at)
-                sticky = {str(sym) for sym in saved.get("sticky", ())} & set(moves)
-        except (ValueError, TypeError, KeyError, AttributeError):
-            log.warning("engine.initial_moves_unreadable")
-        self._initial_moves = moves
-        self._unreconciled = unknown
-        self._resets = resets
-        self._sticky = sticky
-        self._initial_day = day
-        return vouched
-
-    def _keep_sticky_holds(self) -> None:
-        """Mongo history is read. A hold made with nothing local to go by stays: Mongo
-        may never have seen the alert either, so only a live reset ends it [D-24]."""
-        self._sticky &= set(self._initial_moves)
-        self._initial_moves = {
-            sym: rung for sym, rung in self._initial_moves.items() if sym in self._sticky
-        }
-
-    def _drop_answered_holds(self) -> None:
-        """A hold whose step known history shows as fired is answered: the gates keep it."""
-        for sym, rung in list(self._initial_moves.items()):
-            if rung and self.gates.step_fired(sym, abs(rung), "up" if rung > 0 else "down"):
-                del self._initial_moves[sym]
-        self._sticky &= set(self._initial_moves)
-        held = {sym: rung for sym, rung in self._initial_moves.items() if rung}
+        if self._history_day != day:
+            self._pending.clear()
+            self._unreconciled.clear()
+            self._history_day = day
+        saved = self.localdb.kv_get(INITIAL_MOVES_KEY)
+        local = self._read_history(saved, day)
+        resets = self._read_history(self.localdb.kv_get(RESETS_KEY), day)
+        snap = self._read_history(self._snapshot_history, day)
+        self._pending |= set(local.get("pending", ())) & set(self.symbols)
+        if mongo:
+            self._unreconciled.clear()
+            self._mark_history_known()
+        elif self.localdb.kv_get(HISTORY_KNOWN_KEY) == "1" or saved:
+            self._unreconciled |= set(local.get("unreconciled", ())) & set(self.symbols)
+        else:
+            # Nothing can say what was sent: every ticker starts over and is judged on
+            # its first live quote. Arms raised by an earlier start are void.
+            self._pending = set(self.symbols)
+            self._unreconciled = set(self.symbols)
+            self._refloor = set(self.symbols)
+        self.gates.drop_unused_floors(keep=self._unreconciled)
+        await self._reconcile(store)
+        self.gates.merge_history(
+            day,
+            holds=[*_holds_of(local), *_holds_of(snap)],
+            resets=[*_resets_of(resets), *_resets_of(snap)],
+        )
+        self._floor_unknown_arms()
+        if not self._unreconciled and self.gates.settle_history():
+            await self.store.set_ingest_state(self.gates.arm_record(self.clock.now()))
+        self._save_history()
+        held = self._held_moves()
         if held:
             log.warning("engine.initial_moves_still_held", held=held, until="a live reset")
+
+    def _read_history(self, raw: Any, day: date) -> dict[str, Any]:
+        """A saved hold or reset record, if it is readable and of today."""
+        try:
+            saved = json.loads(raw) if isinstance(raw, str) and raw else raw
+            if isinstance(saved, dict) and saved.get("day") == day.isoformat():
+                return saved
+        except ValueError:
+            log.warning("engine.initial_moves_unreadable")
+        return {}
 
     def _mark_history_known(self) -> None:
         if self.localdb.kv_get(HISTORY_KNOWN_KEY) != "1":
             self.localdb.kv_set(HISTORY_KNOWN_KEY, "1")
 
-    async def _apply_seen_resets(self) -> None:
-        """Stored history is merged: a reset seen without it still ends the stored steps
-        that were fired before it, so recovery cannot undo an observed reset [O-51]."""
-        seen, self._resets = self._resets, {}
-        rearmed = [sym for sym, at in seen.items() if self.gates.rearm_since(sym, at)]
-        if rearmed:
-            await self.store.set_ingest_state(self.gates.arm_record(self.clock.now()))
-        self._save_initial_moves()
-
-    def _moves_record(self) -> dict[str, Any] | None:
-        if self._initial_day is None or not (
-            self._unreconciled or self._resets or self._initial_moves
-        ):
+    def _history_record(self) -> dict[str, Any] | None:
+        holds = self.gates.standing
+        if self._history_day is None or not (self._unreconciled or self._pending or holds):
             return None
         return {
-            "day": self._initial_day.isoformat(),
-            "moves": dict(self._initial_moves),
+            "day": self._history_day.isoformat(),
+            "pending": sorted(self._pending),
             "unreconciled": sorted(self._unreconciled),
-            "resets": {sym: at.isoformat() for sym, at in self._resets.items()},
-            "sticky": sorted(self._sticky & set(self._initial_moves)),
+            "holds": {
+                sym: {d: [level, since.isoformat()] for d, (level, since) in dirs.items()}
+                for sym, dirs in holds.items()
+            },
         }
 
-    def _save_initial_moves(self) -> None:
-        """Write the holds through to SQLite at once: a crash must not forget them."""
-        record = self._moves_record()
-        value = json.dumps(record) if record else ""
-        if (self.localdb.kv_get(INITIAL_MOVES_KEY) or "") != value:
-            self.localdb.kv_set(INITIAL_MOVES_KEY, value)
+    def _resets_record(self) -> dict[str, Any] | None:
+        if self._history_day is None or not self.gates.resets:
+            return None
+        return {
+            "day": self._history_day.isoformat(),
+            "resets": {sym: at.isoformat() for sym, at in self.gates.resets.items()},
+        }
+
+    def _save_history(self) -> None:
+        """Write holds and resets through to SQLite at once: a crash must not forget them."""
+        for key, record in (
+            (INITIAL_MOVES_KEY, self._history_record()),
+            (RESETS_KEY, self._resets_record()),
+        ):
+            value = json.dumps(record) if record else ""
+            if (self.localdb.kv_get(key) or "") != value:
+                self.localdb.kv_set(key, value)
+
+    def _held_moves(self) -> dict[str, Any]:
+        """Held price-only steps as the signed ladder level, for /health and the log."""
+        out: dict[str, Any] = {}
+        for sym, dirs in self.gates.standing.items():
+            signed = [lvl if d == "up" else -lvl for d, (lvl, _) in sorted(dirs.items())[::-1]]
+            out[sym] = signed[0] if len(signed) == 1 else signed
+        return out
 
     def _floor_unknown_arms(self) -> None:
         """Alerts made before Mongo history is read must not reuse a stored alert's key.
@@ -600,12 +579,13 @@ class Engine:
         earlier run of this session day can have reached [O-51]. An alert made on that
         arm carries it, so the local alert cache restores it after a restart or crash."""
         now = self.clock.now()
-        if not self._unreconciled or self._initial_day != self.calendar.session_day(now):
+        if not self._unreconciled or self._history_day is None:
             return
-        midnight = datetime.combine(self._initial_day, time.min, tzinfo=UTC)
+        midnight = datetime.combine(self._history_day, time.min, tzinfo=UTC)
         floor = UNRECONCILED_ARM_BASE + max(0, int((now - midnight).total_seconds()))
         for sym in self._unreconciled:
-            self.gates.raise_arm(sym, floor, now, self._resets.get(sym), renew=sym in self._refloor)
+            reset_at = self.gates.resets.get(sym)
+            self.gates.raise_arm(sym, floor, now, reset_at, renew=sym in self._refloor)
         self._refloor.clear()
 
     @property
@@ -616,7 +596,11 @@ class Engine:
         return self.store
 
     async def _resume(
-        self, data: dict[str, Any] | None, *, deadline: datetime | None = None
+        self,
+        data: dict[str, Any] | None,
+        *,
+        deadline: datetime | None = None,
+        mongo: bool = True,
     ) -> None:
         now = self.clock.now()
         if data is not None:
@@ -631,7 +615,10 @@ class Engine:
                 log.warning("engine.close_seed_timeout")
             except Exception as exc:
                 log.warning("engine.close_seed_failed", error=type(exc).__name__)
-        await self._reconcile(self.read_store)
+        if isinstance(self.store, DurableStore):
+            await self._merge_history(self.read_store, mongo=mongo)
+        else:
+            await self._reconcile(self.read_store)
         self._request_catch_up(CatchUp(DigestReason.RESTART, self.clock.now()))
         self.running = True
         log.info("engine.started", tickers=self.symbols, snapshot=data is not None)
@@ -640,15 +627,7 @@ class Engine:
         """Join remote and local history between polls, before the first drain."""
         assert isinstance(self.store, DurableStore)
         async with self._lock:
-            self._unreconciled.clear()
-            self.gates.drop_unused_floors()
-            await self._reconcile(self.store.hot)
-            if self._initial_moves:
-                log.info("engine.initial_moves_reconciled", tickers=sorted(self._initial_moves))
-            self._keep_sticky_holds()
-            self._drop_answered_holds()
-            self._mark_history_known()
-            await self._apply_seen_resets()
+            await self._merge_history(self.store.hot, mongo=True)
             if self._catchup is None:
                 await self.digest_if_due(self.clock.now(), restarted=True)
             self.store.on_warm = None
@@ -728,6 +707,8 @@ class Engine:
             "ingest": ingest,
             "last_digest_at": None if self.last_digest_at is None else self.last_digest_at,
             "last_price_poll": self.last_price_poll,
+            # A copy of the holds and resets: joined at the next start, never trusted alone.
+            "history": {**(self._history_record() or {}), **(self._resets_record() or {})},
         }
 
     async def save_snapshot(self) -> None:
@@ -747,6 +728,7 @@ class Engine:
             )
         if data.get("gates"):
             self.gates.restore(data["gates"])
+        self._snapshot_history = data.get("history") or None
         if data.get("last_digest_at"):
             self.last_digest_at = datetime.fromisoformat(str(data["last_digest_at"]))
         if data.get("last_price_poll"):
@@ -1001,63 +983,51 @@ class Engine:
         await self.digest_if_due(now)
         self.observe_all(now)
         self._quoted.update(q.ticker for q in quotes)
-        self._observe_initial_moves()
         for sym in self.symbols:
             await self.gates.observe_persist(sym, self._states[sym], now, self.store)
+        self._observe_initial_moves()
         for sym in self.symbols:
             await self.evaluate(sym, now)
 
     def _observe_initial_moves(self) -> None:
-        if self._initial_moves or self._unreconciled:
-            self._update_initial_moves()
-            self._save_initial_moves()
-
-    def _update_initial_moves(self) -> None:
-        """Without history a move on the first quote could already have alerted.
-        Wait for history only for that rung. A reset or reversal ends the ambiguity.
-        """
         now = self.clock.now()
-        if self._initial_day != self.calendar.session_day(now):
-            self._initial_moves.clear()
-            self._unreconciled.clear()  # a new session day starts every ladder afresh
-            self._resets.clear()
-            self._sticky.clear()
-            return
-        for sym in self._unreconciled:
-            # A price is a reset as of its own date, live or restored: one dated before
-            # a step fired cannot re-arm that step (AlertGates._seen_after).
-            seen = self._states[sym].observed_at
-            if seen is not None and self.gates.below_rearm(sym, self._states[sym]):
-                self._resets[sym] = seen
-        for sym, baseline in list(self._initial_moves.items()):
-            if sym not in self._quoted:
-                continue  # a snapshot price is not a first quote: wait for a live one
+        if self._history_day != self.calendar.session_day(now):
+            self._pending.clear()  # a new session day starts every ladder afresh
+            self._unreconciled.clear()
+            self._history_day = self.calendar.session_day(now)
+        else:
+            self._judge_first_quotes(now)
+        self._save_history()
+
+    def _judge_first_quotes(self, now: datetime) -> None:
+        """Without history a move on the first quote could already have alerted: hold it
+        up to its step [D-24]. A hold ends only in ``AlertGates.apply_reset``."""
+        for sym in sorted(self._pending & self._quoted):
+            # a snapshot price is not a first quote: only a live one is judged
             state = self._states[sym]
             move = state.move_day
             if move is None or state.ref_provisional:
                 continue
-            if baseline is None:
-                # At or over the re-arm level is not a reset in normal running either: a
-                # step alerted before the loss may still stand, so the first one is held.
-                rung = self.gates.rung_of(move)
-                if not rung and abs(move) >= self.gates.rearm:
-                    rung = self.gates.first_rung
-                if rung:
-                    self._initial_moves[sym] = rung if move > 0 else -rung
-                    log.warning(
-                        "engine.initial_move_held",
-                        ticker=sym,
-                        step=rung,
-                        move=round(move, 3),
-                        reason="no local or Mongo history; may already have alerted",
-                        until="Mongo returns with its alert, or the move resets or reverses",
-                    )
-                    continue
-            elif abs(move) >= self.gates.rearm and move * baseline > 0:
-                continue
-            else:
-                log.info("engine.initial_move_released", ticker=sym, move=round(move, 3))
-            del self._initial_moves[sym]
+            # At or over the re-arm level is not a reset in normal running either: a
+            # step alerted before the loss may still stand, so the first one is held.
+            rung = self.gates.rung_of(move)
+            if not rung and abs(move) >= self.gates.rearm:
+                rung = self.gates.first_rung
+            if rung:
+                since = state.observed_at or now
+                self.gates.merge_history(
+                    self.calendar.session_day(now),
+                    holds=[(sym, "up" if move > 0 else "down", rung, since)],
+                )
+                log.warning(
+                    "engine.initial_move_held",
+                    ticker=sym,
+                    step=rung,
+                    move=round(move, 3),
+                    reason="no local or Mongo history; may already have alerted",
+                    until="Mongo returns with its alert, or a live quote under the re-arm level",
+                )
+            self._pending.discard(sym)
 
     def observe_all(self, now: datetime) -> dict[str, PriceState]:
         self._states = {sym: self.book.state(sym, now) for sym in self.symbols}
@@ -1158,15 +1128,14 @@ class Engine:
         by_id = {s.id: s for s in stories}
         out: list[GateResult] = []
         for c in self.decider.evaluate(ticker, now, ps, stories):
-            baseline = self._initial_moves.get(ticker)
+            held = self.gates.standing_level(ticker, "up" if (c.move_day or 0) > 0 else "down")
             if (
-                baseline
+                held
                 and c.kind is AlertKind.PRICE_ONLY
                 and c.ladder_level is not None
-                and c.ladder_level <= abs(baseline)
-                and (c.move_day or 0) * baseline > 0
+                and c.ladder_level <= held
             ):
-                continue
+                continue  # this step may already have alerted before the loss [D-24]
             if is_backfill:
                 c = c.with_(is_backfill=True)
             if divert is not None and divert(c):
@@ -1509,7 +1478,7 @@ class Engine:
             "tickers": tickers,
             "store": self._store_status(store_ok),
             # Price-only steps waiting for Mongo history, as the signed ladder level.
-            "held_moves": {sym: rung for sym, rung in self._initial_moves.items() if rung},
+            "held_moves": self._held_moves(),
             "embedder": self.clusterer.embedder.name,
             "summariser": {
                 "enabled": svc.primary is not None and svc.disabled_reason is None,
@@ -1628,3 +1597,24 @@ class _RowCandidate:
     @property
     def score(self) -> float | None:
         return self.alert.score
+
+
+def _holds_of(record: dict[str, Any]) -> list[tuple[str, str, int, datetime]]:
+    try:
+        return [
+            (str(sym), str(d), int(level), datetime.fromisoformat(since))
+            for sym, dirs in (record.get("holds") or {}).items()
+            for d, (level, since) in dirs.items()
+        ]
+    except (ValueError, TypeError, AttributeError):
+        log.warning("engine.initial_moves_unreadable")
+        return []
+
+
+def _resets_of(record: dict[str, Any]) -> list[tuple[str, datetime]]:
+    try:
+        resets = (record.get("resets") or {}).items()
+        return [(str(sym), datetime.fromisoformat(at)) for sym, at in resets]
+    except (ValueError, TypeError, AttributeError):
+        log.warning("engine.initial_moves_unreadable")
+        return []

@@ -279,7 +279,8 @@ class DurableStore:
         """Serve pending writes immediately, before remote reconciliation."""
         await self.hot.init()
         await self._replay_pending_into_hot()
-        self._trim_alert_cache(self.clock.now())
+        # Nothing is trimmed here: a cached alert may be the only copy Mongo has yet to
+        # get. ``_maybe_evict`` trims, once Mongo has every local alert.
         for (doc,) in self.localdb.fetch_sync("SELECT doc FROM recent_alerts"):
             await self.hot.restore_alert(Alert.model_validate_json(doc))
 
@@ -366,7 +367,12 @@ class DurableStore:
         for a in alerts:
             await self.hot.restore_alert(a)
             self._cache_alert(a.id)
-        self._queue_missing_alerts(alerts, await self.hot.alerts(since=cutoff, limit=WARM_LIMIT))
+        # Every local alert is compared, however old: one from before the hot window
+        # (a long outage, a weekend) must reach Mongo before eviction may drop it.
+        known = await self.hot.alerts(limit=WARM_LIMIT)
+        oldest = min((a.created_at for a in known), default=cutoff)
+        older = await r.alerts(since=oldest, limit=WARM_LIMIT) if oldest < cutoff else []
+        self._queue_missing_alerts([*alerts, *older], known)
         stories = await r.stories(cutoff, limit=WARM_LIMIT)
         for s in stories:
             if await self.hot.get_story(s.id) is None:

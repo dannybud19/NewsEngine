@@ -191,6 +191,11 @@ class AlertGates:
         self.breakthrough = {x.strip().lower() for x in a.quiet_hours_breakthrough}
         self.breakthrough_pct = a.quiet_breakthrough_pct
         self._reset_day(None)
+        # Moves held because they may already have alerted: ticker -> direction ->
+        # (ladder level, date of the quote that showed it), and the last live reset seen.
+        self.history_day: date | None = None
+        self.standing: dict[str, dict[str, tuple[int, datetime]]] = {}
+        self.resets: dict[str, datetime] = {}
         self.stories: dict[str, _StoryState] = {}
         self.story_alerts: dict[str, Alert] = {}  # story alerts survive the day reset
 
@@ -209,6 +214,8 @@ class AlertGates:
 
     def _roll(self, now: datetime) -> None:
         day = self.calendar.session_day(now)
+        if self.history_day != day:  # a new session day starts afresh
+            self.history_day, self.standing, self.resets = day, {}, {}
         if self.day != day:
             self._reset_day(day)
             # story alerts stay known (O-52: one story = one alert across days)
@@ -249,11 +256,8 @@ class AlertGates:
             return False
         lad = self._lad(ticker)
         if abs(move) < self.rearm:
-            current = [f for f in lad.fired if f[2] == lad.arm and f[0] >= self.first_rung]
-            if current and self._seen_after(lad, current, state.observed_at):
-                lad.arm = max(lad.arm + 1, lad.floor or 0)
-                lad.floor = None
-                rearmed = True
+            rearmed = self.apply_reset(ticker, state.observed_at)
+            if rearmed:
                 log.info("gates.rearm", ticker=ticker, arm=lad.arm, move=round(move, 3))
         held = self.holds.get(ticker)
         if held is not None and (
@@ -266,18 +270,71 @@ class AlertGates:
             self.split_holds.discard(ticker)
         return rearmed
 
-    def _seen_after(
-        self, lad: _Ladder, steps: list[tuple[int, str, int]], observed_at: datetime | None
-    ) -> bool:
-        """Only a price dated after a step fired can end it. A price left over from before
-        (a stale snapshot, a quote that stopped updating) is not a reset [O-51]."""
-        if observed_at is None:
+    # ------------------------------------------------------------ history across sources
+    def apply_reset(self, ticker: str, at: datetime | None) -> bool:
+        """The one place where a fired step or a standing hold ends [O-51, D-24].
+
+        ``at`` is the date of a live quote under the re-arm level. It ends only what is
+        dated before it: a step whose alert was made earlier, a hold made earlier. A price
+        left over from before (a stale snapshot, a quote that stopped updating) is
+        therefore not a reset, and neither is a change of sign without such a quote.
+        Returns True when the ladder re-armed (the caller persists the arm record)."""
+        if at is None:
             return False
-        for f in steps:
-            alert = self.alerts.get(lad.alert_ids.get(f, ""))
-            if alert is not None and observed_at <= alert.created_at:
-                return False
+        ticker = ticker.upper()
+        if self.resets.get(ticker, at) <= at:
+            self.resets[ticker] = at
+        dirs = self.standing.get(ticker, {})
+        for d in [d for d, (_, since) in dirs.items() if since < at]:
+            del dirs[d]
+        if not dirs:
+            self.standing.pop(ticker, None)
+        lad = self._lad(ticker)
+        current = [f for f in lad.fired if f[2] == lad.arm and f[0] >= self.first_rung]
+        if not current or self._live_before(lad, at):
+            return False
+        lad.arm = max(lad.arm + 1, lad.floor or 0)
+        lad.floor = None
         return True
+
+    def merge_history(
+        self,
+        day: date,
+        holds: Iterable[tuple[str, str, int, datetime]] = (),
+        resets: Iterable[tuple[str, datetime]] = (),
+    ) -> None:
+        """Join what one more source knows of ``day``: a hold is only ever raised (the
+        highest level and the latest date any source has), and the latest reset wins.
+        Fired steps are joined by :meth:`rebuild` from the union of all stored alerts."""
+        if self.history_day != day:
+            self.history_day, self.standing, self.resets = day, {}, {}
+        for ticker, at in resets:
+            if self.resets.get(ticker, at) <= at:
+                self.resets[ticker] = at
+        for ticker, direction, level, since in holds:
+            if since < self.resets.get(ticker, since):
+                continue  # a reset seen after it has already ended this hold
+            dirs = self.standing.setdefault(ticker, {})
+            old = dirs.get(direction, (0, since))
+            dirs[direction] = (max(old[0], level), max(old[1], since))
+
+    def settle_history(self) -> bool:
+        """Every source is joined: apply the resets to what they brought, then let a
+        fired step on the current arm stand in for the hold it answers. True when a
+        ladder re-armed."""
+        rearmed = [tk for tk, at in list(self.resets.items()) if self.apply_reset(tk, at)]
+        for tk in rearmed:
+            log.info("gates.rearm", ticker=tk, arm=self._lad(tk).arm, observed=self.resets[tk])
+        for tk, dirs in list(self.standing.items()):
+            for d in [d for d, (level, _) in dirs.items() if self.step_fired(tk, level, d)]:
+                del dirs[d]
+            if not dirs:
+                del self.standing[tk]
+        return bool(rearmed)
+
+    def standing_level(self, ticker: str, direction: str) -> int:
+        """The ladder level held for a move that may already have alerted, 0 for none."""
+        return self.standing.get(ticker.upper(), {}).get(direction, (0, None))[0]
 
     def step_fired(self, ticker: str, level: int, direction: str) -> bool:
         """True when known history has this ladder step fired and not reset since. A step
@@ -327,17 +384,6 @@ class AlertGates:
             lad.floor = floor
         else:
             lad.arm = floor
-
-    def rearm_since(self, ticker: str, reset_at: datetime) -> bool:
-        """A reset was seen at ``reset_at`` while stored history was unknown: after the
-        rebuild, re-arm past the stored steps that were fired before it [O-51]."""
-        lad = self._lad(ticker)
-        current = [f for f in lad.fired if f[2] == lad.arm and f[0] >= self.first_rung]
-        if not current or self._live_before(lad, reset_at):
-            return False
-        lad.arm += 1
-        log.info("gates.rearm", ticker=ticker.upper(), arm=lad.arm, observed=reset_at.isoformat())
-        return True
 
     def drop_unused_floors(self, keep: Collection[str] = ()) -> None:
         """Stored history is known again: a raised arm that never fired goes back, so the
