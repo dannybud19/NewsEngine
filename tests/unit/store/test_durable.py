@@ -635,3 +635,63 @@ async def test_evicted_alert_keys_still_dedupe(tmp_path: Path) -> None:
     # the evicted row itself can come back (read from Mongo for an update)
     assert await store.hot.add_alert(alert(1)) is True
     db.close()
+
+
+async def test_old_alert_keys_of_live_stories_survive_a_restart(tmp_path: Path) -> None:
+    """A story alerted, stayed live past the hot window (its alert row was evicted), then the
+    engine restarted. The warm-up only reads alerts inside the window, so the dedupe key has
+    to be rebuilt from Mongo: the story must not alert a second time."""
+    fake = FakeMongo()
+    clock = FakeClock(NOW)
+    db = LocalDB(tmp_path / "l.sqlite3")
+    store, _ = durable(fake, db, clock, hot_window_h=24)
+    await store.init()
+    await store.upsert_story(story(1))
+    await store.upsert_story(story(2))
+    await store.add_alert(alert(1))
+    await store.drain()
+    clock.advance(4 * 86400)
+    live = story(1).model_copy(update={"last_seen": clock.now() - timedelta(hours=1)})
+    await store.upsert_story(live)  # s1 is still getting articles; s2 went quiet
+    await store.drain()
+    store._maybe_evict()
+    assert await store.hot.alerts() == []
+    await store.close()
+    db.close()
+
+    db2 = LocalDB(tmp_path / "l.sqlite3")  # the restart: a new process, an empty hot store
+    again, _ = durable(fake, db2, clock, hot_window_h=24)
+    await again.init()
+    assert await again.hot.alerts() == []  # the old row itself is outside the window
+    dup = alert(1, id="later", created_at=clock.now(), updated_at=clock.now())
+    assert dup.dedupe_key == alert(1).dedupe_key
+    assert await again.add_alert(dup) is False  # refused before any push
+    assert again.outbox_depth() == 0
+    # another tier of the same story is a different key and still goes out
+    digest = alert(1, id="digest", tier=Tier.DIGEST, created_at=clock.now(), updated_at=clock.now())
+    assert await again.add_alert(digest) is True
+    # the evicted row itself can still come back (read from Mongo for an update)
+    assert await again.hot.add_alert(alert(1)) is True
+    db2.close()
+
+
+async def test_alert_keys_rebuilt_when_mongo_comes_back_after_a_degraded_start(
+    tmp_path: Path,
+) -> None:
+    fake = FakeMongo()
+    clock = FakeClock(NOW)
+    seed = remote_on(fake)
+    await seed.add_alert(alert(1))
+    clock.advance(4 * 86400)
+    live = story(1).model_copy(update={"last_seen": clock.now() - timedelta(hours=1)})
+    await seed.upsert_story(live)
+    db = LocalDB(tmp_path / "l.sqlite3")
+    store, _ = durable(fake, db, clock, hot_window_h=24)
+    fake.server.deny = {"find": (2, "transient read refusal")}
+    await store.init()
+    assert store.mode is StoreMode.DEGRADED
+    fake.server.deny = {}
+    await store.drain()  # warm-up retried, keys rebuilt
+    dup = alert(1, id="later", created_at=clock.now(), updated_at=clock.now())
+    assert await store.add_alert(dup) is False
+    db.close()

@@ -306,6 +306,7 @@ class DurableStore:
         for s in stories:
             if await self.hot.get_story(s.id) is None:
                 await self.hot.upsert_story(s)
+        await self._retire_old_alert_keys(stories, cutoff)
         tickers = set(self.tickers) | {s.ticker for s in stories}
         tickers |= {t for a in alerts for t in a.tickers}
         for t in sorted(tickers):
@@ -315,6 +316,20 @@ class DurableStore:
             await self.hot.add_ticks(await r.ticks(t, cutoff, now))
         self._warmed = list_states is not None
         log.info("store.warmed", alerts=len(alerts), stories=len(stories), tickers=len(tickers))
+
+    async def _retire_old_alert_keys(self, stories: Sequence[Story], cutoff: datetime) -> None:
+        """A story still inside the window can have alerted before it (a story that runs for
+        days). Those alert rows are not warmed, so without their dedupe keys a restart would
+        let the story alert a second time and only Mongo's unique index, after the push,
+        would notice. Rebuild the keys from Mongo, as if the rows had just been evicted."""
+        older = getattr(self.remote, "alerts_for_stories", None)
+        if older is None or not stories:
+            return
+        rows = await older([s.id for s in stories], cutoff)
+        for a in rows:
+            self.hot.retire_alert_key(a.dedupe_key, a.id)
+        if rows:
+            log.info("store.alert_keys_rebuilt", keys=len(rows))
 
     async def _replay_pending_into_hot(self) -> None:
         rows = self.localdb.fetch_sync("SELECT id, op, doc FROM outbox ORDER BY id")

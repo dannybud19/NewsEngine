@@ -196,6 +196,13 @@ class InMemoryStore:
         self._alert_keys[key] = a.id
         return True
 
+    def retire_alert_key(self, key: str, alert_id: str) -> None:
+        """Remember the dedupe key of an alert row that is not kept here (older than the hot
+        window), exactly as if it had been evicted: a second alert with that key is refused,
+        the row itself may still come back. A key a live row holds is left alone."""
+        if key not in self._alert_keys:
+            self._retired_keys.setdefault(key, alert_id)
+
     async def update_alert(self, a: Alert) -> None:
         old = self._alerts.get(a.id)
         if old is None:

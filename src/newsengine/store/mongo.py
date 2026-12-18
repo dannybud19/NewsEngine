@@ -696,6 +696,17 @@ class MongoStore:
         )
         return [alert_from_doc(d) for d in await self._to_list(cursor)]
 
+    async def alerts_for_stories(self, story_ids: Collection[str], before: datetime) -> list[Alert]:
+        """Alert rows of these stories created before ``before``: the rows a restart's
+        warm-up window misses although their stories are still live (DurableStore)."""
+        if not story_ids:
+            return []
+        cursor = self._coll("alerts").find(
+            {"story_id": {"$in": sorted(story_ids)}, "created_at": {"$lt": before}},
+            sort=ALERT_SORT,
+        )
+        return [alert_from_doc(d) for d in await self._to_list(cursor)]
+
     async def alerts_on(self, session_day: date) -> list[Alert]:
         cursor = self._coll("alerts").find(
             {"session_day": session_day.isoformat()}, sort=ALERT_SORT
