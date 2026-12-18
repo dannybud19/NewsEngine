@@ -101,6 +101,7 @@ from newsengine.scoring.score import judge
 from newsengine.scoring.split_guard import SplitGuard
 from newsengine.store.base import Store
 from newsengine.store.durable import DurableStore
+from newsengine.store.ingest import FUTURE_REJECTS_KEY
 from newsengine.store.snapshot import SNAPSHOT_FILE, Snapshot
 from newsengine.summarise.base import Summariser
 from newsengine.summarise.service import SummaryService, build_summary_service
@@ -467,6 +468,8 @@ class Engine:
         now = self.clock.now()
         keys = [f"news:{p.name}" for p in [*self.providers.primaries, *self.providers.media]]
         keys += [PRICE_WATERMARK_KEY, "gates:arms"]
+        if not isinstance(self.store, DurableStore):  # DurableStore keeps its own SQLite copy
+            keys.append(FUTURE_REJECTS_KEY)
         ingest = []
         for k in keys:
             st = await self.store.get_ingest_state(k)

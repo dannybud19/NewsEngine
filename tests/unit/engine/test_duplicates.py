@@ -352,6 +352,38 @@ def _future(clock: FakeClock, slug: str) -> NewsItem:
     )
 
 
+@pytest.mark.parametrize("bad_url", ["https://reuters.com:bad/item", "https://[bad/item"])
+@pytest.mark.parametrize("hours", [0, 5])
+async def test_malformed_item_does_not_strand_news(bad_url: str, hours: int) -> None:
+    clock = FakeClock(uk(*DAY, 10, 0))
+    engine = make_engine(clock, FakeMarket(clock))
+    await engine.start(run_children=False)
+    good = _future(clock, "results").model_copy(
+        update={"published_at": clock.now() - timedelta(minutes=1)}
+    )
+    malformed = _future(clock, "other").model_copy(
+        update={"url": bad_url, "published_at": clock.now() + timedelta(hours=hours)}
+    )
+    for expected in (1, 0):
+        articles = await engine.news_poller.ingest([good, malformed])
+        assert len(articles) == expected
+        await engine.on_news(articles)
+    [story] = engine.clusterer.stories("NVDA")
+    assert story.article_ids == [url_key_for(good.url)]
+    await engine.stop()
+
+
+async def test_reject_survives_memory_engine_restarts(tmp_path: Path) -> None:
+    clock = FakeClock(uk(*DAY, 10, 0))
+    item = _future(clock, "guidance")
+    for delay in (0, 5, 1):
+        clock.advance(delay * 3600)
+        engine = make_engine(clock, FakeMarket(clock), state_dir=tmp_path)
+        await engine.start(run_children=False)
+        assert await engine.news_poller.ingest([item]) == []
+        await engine.stop()
+
+
 async def test_drained_reject_is_known_before_reconnect(tmp_path: Path) -> None:
     fake = FakeMongo()
     clock = FakeClock(uk(*DAY, 10, 0))

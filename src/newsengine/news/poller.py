@@ -245,7 +245,12 @@ class NewsPoller:
         now = self.clock.now()
         rejects, stored = await self._load_future_rejects(now)
         for item in sorted(items, key=lambda i: (i.published_at, i.provider, i.url)):
-            url_key = url_key_for(canonical_url(item.url)) if item.url.strip() else None
+            try:
+                url_key = url_key_for(canonical_url(item.url)) if item.url.strip() else None
+            except ValueError:
+                # An invalid host or port must not strand earlier articles before clustering.
+                log.warning("news.malformed_url", provider=item.provider)
+                continue
             if url_key is not None and url_key in rejects:
                 rejects[url_key] = now  # still being served: keep remembering it
                 if item.published_at <= now + MAX_FUTURE:
