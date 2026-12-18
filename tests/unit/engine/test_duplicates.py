@@ -691,6 +691,54 @@ async def test_capped_news_keeps_reversal_group(order, sign) -> None:
     await engine.stop()
 
 
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("news_poll", [0, 1])
+async def test_quiet_company_headline_survives_subtrigger_peers(sign, news_poll):
+    clock = FakeClock(et(*DAY, 14, 0))
+    engine = make_engine(clock, FakeMarket(clock))
+    await engine.start(run_children=False)
+    prices = {"NVDA": 100 + sign * 3.2, "MSFT": 100 + sign * 3.2, "AAPL": 100 + sign * 4.5}
+    await _poll_group(engine, clock, dict.fromkeys(prices, 100), 1)
+    await _poll_group(engine, clock, prices, news_poll)
+    headline = "Apple plans new product line"
+    await engine.on_news([make_article(headline, "AAPL", clock.now())])
+    await _poll_group(engine, clock, prices, 5)
+    digest = await engine.build_digest("wake")
+    assert not await bus_events(engine, "alert")
+    [apple] = [i for i in digest.items if headline in i.headline]
+    assert apple.story_id
+    await engine.stop()
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("with_news", [True, False])
+async def test_deferred_step_not_repeated_in_later_group(sign, with_news):
+    clock = FakeClock(et(*DAY, 14, 0))
+    engine = make_engine(clock, FakeMarket(clock))
+    await engine.start(run_children=False)
+    prices = dict.fromkeys(["NVDA", "MSFT", "AAPL"], 100)
+    await _poll_group(engine, clock, prices, 1)
+    headline = "Apple plans new product line"
+    if with_news:
+        await engine.on_news([make_article(headline, "AAPL", clock.now())])
+    price = 100 + sign * 4.5
+    await _poll_group(engine, clock, {**prices, "AAPL": price}, 4)
+    await _poll_group(engine, clock, dict.fromkeys(prices, price), 5)
+    digest = await engine.build_digest("wake")
+    assert not await bus_events(engine, "alert")
+    rows = {a.id: a for a in await engine.store.alerts()}
+    [apple] = [
+        i
+        for i in digest.items
+        if "AAPL" in rows[i.alert_id].tickers
+        and (rows[i.alert_id].ladder_level == 4 or rows[i.alert_id].kind is AlertKind.MARKET_WIDE)
+    ]
+    if with_news:
+        assert headline in apple.headline
+    assert all(any(ticker in rows[i.alert_id].tickers for i in digest.items) for ticker in prices)
+    await engine.stop()
+
+
 async def test_news_group_respects_opted_in_quiet_hours_exception() -> None:
     clock = FakeClock(et(*DAY, 14, 0))
     cfg = engine_settings(alerts={"quiet_hours_breakthrough": ["other"]})

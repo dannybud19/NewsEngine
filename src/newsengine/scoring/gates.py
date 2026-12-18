@@ -344,6 +344,8 @@ class AlertGates:
         direction: Direction,
         now: datetime,
         reference: ReferenceType | None = None,
+        *,
+        deferred: bool = False,
     ) -> list[str]:
         """Other watched tickers past ``0.75 x trigger`` in ``direction`` that crossed that
         level within the market-wide window [O-50]. With ``reference``, only peers whose
@@ -360,14 +362,14 @@ class AlertGates:
                 continue
             if reference is not None and crossed_from is not reference:
                 continue
-            # A company may already have pushed before the other peers crossed. Its
-            # own sub-7% step cannot also appear in their group [O-71(f)].
+            # A deferred step can still take part in a live push, but a
+            # second deferred row would repeat it in the same digest.
             lad = self._lad(tk)
             fired = lad.alert_ids.get((self.first_rung, direction.value, lad.arm))
             prior = self.alerts.get(fired) if fired else None
             if (
                 prior is not None
-                and prior.tier is Tier.INTERRUPT
+                and (prior.tier is Tier.INTERRUPT or deferred)
                 and prior.ladder_level in self.group_rungs
             ):
                 continue
@@ -503,14 +505,16 @@ class AlertGates:
             if res is not None:
                 return res
             trace.append("hold:released")
-        # Only a live standalone push can claim the step. Check caps before
-        # committing a digest row so the peer group can still cover it.
+        # Keep deferred company headlines on the individual digest row.
+        # A capped live candidate can still lead a market-wide interrupt.
+        will_defer = self.will_defer(c, now)
         current_group = self.groups.get(direction.value) if direction is not None else None
         news_in_group = (
             c.kind is AlertKind.NEWS_AND_MOVE
             and c.origin == "ladder"
             and c.tier is Tier.INTERRUPT
             and c.ladder_level in self.group_rungs
+            and not will_defer
             and (
                 not self.can_push_individually(c, now)
                 or self.quiet.is_quiet(now)
@@ -536,7 +540,9 @@ class AlertGates:
                     and self._same_reference(group, c)
                 ):
                     return self._join_group(group, c, now, trace)
-                peers = self._peers_with(ticker, direction, now, c.reference_type)
+                peers = self._peers_with(
+                    ticker, direction, now, c.reference_type, deferred=will_defer
+                )
                 if len(peers) + 1 >= self.mw_min:
                     if news_in_group and ticker in self.holds and not c.is_backfill:
                         res = self._hold(ticker, c, direction, trace)
@@ -589,10 +595,11 @@ class AlertGates:
 
         return GateResult("new", alert, alert.gate_trace)
 
+    def will_defer(self, c: AlertCandidate, now: datetime) -> bool:
+        return c.is_backfill or (self.quiet.is_quiet(now) and not self._breaks_through(c))
+
     def can_push_individually(self, c: AlertCandidate, now: datetime) -> bool:
-        if c.tier is not Tier.INTERRUPT or c.is_backfill:
-            return False
-        if self.quiet.is_quiet(now) and not self._breaks_through(c):
+        if c.tier is not Tier.INTERRUPT or self.will_defer(c, now):
             return False
         tier, _ = self._interrupt_limits(c, now, [])
         return tier is Tier.INTERRUPT
