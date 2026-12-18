@@ -313,7 +313,6 @@ class Engine:
         self._resets: dict[str, datetime] = {}  # last reset seen while unreconciled
         # Started with local history missing and Mongo down: holds outlive recovery [D-24].
         self._sticky: set[str] = set()
-        self._snapshot_moves: Any = None  # the snapshot's copy of the SQLite hold record
         self._refloor: set[str] = set()  # unknown as of this start: arms raised before are void
         self._quoted: set[str] = set()  # tickers with a live quote since this start
         self._startup_deadline: datetime | None = None
@@ -495,7 +494,7 @@ class Engine:
                 if sym not in self._unreconciled and self.book.state(sym).price is None
             ]
             self._refloor = set(fresh)
-        else:  # a hold the snapshot still lists stays; everything else starts over
+        else:  # every ticker starts over and is judged on its first live quote
             fresh = [sym for sym in self.symbols if sym not in self._initial_moves]
             self._refloor = set(self.symbols)
             # Nothing local says what was sent, and Mongo may never have seen it either:
@@ -511,9 +510,10 @@ class Engine:
     def _load_initial_moves(self) -> bool:
         """Read back what earlier starts of this outage saved, for today only.
 
-        SQLite has every change. When that file is gone the snapshot's older copy is
-        the next best witness. Returns True when SQLite vouches for what was sent: it
-        has the record, or it has seen Mongo history and so needs none."""
+        SQLite has every change. The snapshot keeps no copy: it may be older than the
+        last alert, so a hold it listed could let a higher step repeat. Returns True
+        when SQLite vouches for what was sent: it has the record, or it has seen Mongo
+        history and so needs none."""
         day = self.calendar.session_day(self.clock.now())
         moves: dict[str, int | None] = {}
         unknown: set[str] = set()
@@ -523,7 +523,7 @@ class Engine:
         try:
             raw = self.localdb.kv_get(INITIAL_MOVES_KEY)
             vouched = vouched or bool(raw)
-            saved = json.loads(raw) if raw else {} if vouched else (self._snapshot_moves or {})
+            saved = json.loads(raw) if raw else {}
             if saved.get("day") == day.isoformat():
                 for sym, rung in saved["moves"].items():
                     if sym in self.symbols:
@@ -728,7 +728,6 @@ class Engine:
             "ingest": ingest,
             "last_digest_at": None if self.last_digest_at is None else self.last_digest_at,
             "last_price_poll": self.last_price_poll,
-            "initial_moves": self._moves_record(),
         }
 
     async def save_snapshot(self) -> None:
@@ -752,7 +751,6 @@ class Engine:
             self.last_digest_at = datetime.fromisoformat(str(data["last_digest_at"]))
         if data.get("last_price_poll"):
             self.last_price_poll = datetime.fromisoformat(str(data["last_price_poll"]))
-        self._snapshot_moves = data.get("initial_moves")
         log.info("engine.snapshot_loaded", saved_at=data.get("saved_at"))
 
     async def _restore_prices(self, data: dict[str, Any]) -> None:
@@ -1025,7 +1023,9 @@ class Engine:
             self._resets.clear()
             self._sticky.clear()
             return
-        for sym in self._unreconciled & self._quoted:
+        for sym in self._unreconciled:
+            # A price is a reset as of its own date, live or restored: one dated before
+            # a step fired cannot re-arm that step (AlertGates._seen_after).
             seen = self._states[sym].observed_at
             if seen is not None and self.gates.below_rearm(sym, self._states[sym]):
                 self._resets[sym] = seen

@@ -212,12 +212,18 @@ async def test_new_sqlite_file_is_unknown_even_with_an_older_snapshot(
         if nvda_fails:
             market.nvda_back = again + 2 * MIN
         await box.start()
-        await clock.run_until(again + 4 * MIN)
+        # The failed quotes can open the provider breaker, so the first live NVDA quote
+        # has no fixed minute: wait for it, with nothing pushed meanwhile.
+        for half_minute in range(4, 24):
+            await clock.run_until(again + half_minute * MIN / 2)
+            if (await box.eng.health())["held_moves"]:
+                break
         step = box.eng.gates.rung_of(pct) * (1 if pct > 0 else -1)
         assert (await box.eng.health())["held_moves"] == {"NVDA": step}
-        await clock.run_until(again + back * MIN)
+        assert new_alerts(await box.events()) == [first]
+        await clock.run_until(max(clock.now(), again + back * MIN))
         fake.down = False
-        await clock.run_until(again + 20 * MIN)
+        await clock.run_until(clock.now() + 10 * MIN)
         assert await box.store.ping() and box.store.outbox_depth() == box.store.dead == 0
         assert new_alerts(await box.events()) == [first]
         assert await remote_on(fake).alerts() == [row]
@@ -262,5 +268,91 @@ async def test_third_crossing_after_sqlite_loss_gets_its_own_id(
         assert await box.store.ping() and box.store.outbox_depth() == box.store.dead == 0
         assert [e.payload["id"] for e in new_alerts(await box.events())] == ids
         assert {a.id for a in await remote_on(fake).alerts()} == {ids[0], ids[2]}
+    finally:
+        await box.stop()
+
+
+@pytest.mark.parametrize("day", DAYS[1:])
+async def test_older_snapshot_hold_cannot_let_a_higher_step_repeat(
+    tmp_path: Path, day: datetime
+) -> None:
+    """Mongo is down with nothing local and NVDA stands at +4.5%: the 4% step is held and
+    the snapshot is saved. The move then reaches +7.5% and the 7% step alerts. The older
+    snapshot is put back and ``local.sqlite3`` is lost. The snapshot's hold at 4% says
+    nothing about what was sent after it, so the first live quote is judged afresh: the
+    7% step is held, not pushed a second time, also after Mongo returns without a row."""
+    clock = FakeClock(day)
+    market = market_at(clock, day, 4.5)
+    market.set_move("NVDA", day + 4 * MIN, 7.5)
+    fake = FakeMongo()
+    fake.down = True
+    box = Box(tmp_path, fake, clock, market)
+    await box.start()
+    try:
+        await clock.run_until(day + 3 * MIN)
+        assert (await box.eng.health())["held_moves"] == {"NVDA": 4}
+        await box.eng.save_snapshot()
+        shutil.copy(box.state / SNAPSHOT_FILE, tmp_path / "old.json")
+        await clock.run_until(day + 8 * MIN)
+        [push] = new_alerts(await box.events())
+        assert push.payload["ladder_level"] == 7
+        await box.stop()
+        shutil.copy(tmp_path / "old.json", box.state / SNAPSHOT_FILE)
+        box.lose_sqlite()
+        await box.start()
+        await clock.run_until(day + 12 * MIN)
+        assert (await box.eng.health())["held_moves"] == {"NVDA": 7}
+        fake.down = False
+        await clock.run_until(day + 17 * MIN)
+        assert await box.store.ping() and box.store.outbox_depth() == box.store.dead == 0
+        assert new_alerts(await box.events()) == [push]
+        assert (await box.eng.health())["held_moves"] == {"NVDA": 7}
+    finally:
+        await box.stop()
+
+
+@pytest.mark.parametrize("day", DAYS[1:])
+async def test_reset_in_an_older_snapshot_cannot_release_a_later_alert(
+    tmp_path: Path, day: datetime
+) -> None:
+    """NVDA alerts at +4.5% with Mongo up and resets to 0%; the snapshot is saved there.
+    Mongo goes down and a new +4.6% crossing is pushed. The older snapshot is put back,
+    ``local.sqlite3`` is lost and NVDA's quote fails at first, so the only NVDA price in
+    hand is the snapshot's 0%. That price is no live quote: it is not recorded as a reset
+    seen in this outage, and when Mongo returns with only the first row the standing
+    move stays held instead of being pushed a third time."""
+    clock = FakeClock(day)
+    market = PatchyMarket(clock)
+    market.set_move("NVDA", day, 0.0)
+    market.set_move("NVDA", day + 3 * MIN, 4.5)
+    market.set_move("NVDA", day + 10 * MIN, 0.0)
+    market.set_move("NVDA", day + 14 * MIN, 4.6)
+    fake = FakeMongo()
+    box = Box(tmp_path, fake, clock, market)
+    await box.start()
+    try:
+        await clock.run_until(day + 12 * MIN)
+        await box.eng.save_snapshot()
+        shutil.copy(box.state / SNAPSHOT_FILE, tmp_path / "old.json")
+        fake.down = True
+        await clock.run_until(day + 20 * MIN)
+        pushed = new_alerts(await box.events())
+        assert len({e.payload["id"] for e in pushed}) == 2
+        await box.stop()
+        shutil.copy(tmp_path / "old.json", box.state / SNAPSHOT_FILE)
+        box.lose_sqlite()
+        again = clock.now()
+        market.nvda_back = again + 2 * MIN
+        await box.start()
+        for half_minute in range(4, 24):
+            await clock.run_until(again + half_minute * MIN / 2)
+            if (await box.eng.health())["held_moves"]:
+                break
+        assert (await box.eng.health())["held_moves"] == {"NVDA": 4}
+        fake.down = False
+        await clock.run_until(clock.now() + 10 * MIN)
+        assert await box.store.ping() and box.store.outbox_depth() == box.store.dead == 0
+        assert new_alerts(await box.events()) == pushed
+        assert (await box.eng.health())["held_moves"] == {"NVDA": 4}
     finally:
         await box.stop()

@@ -280,8 +280,10 @@ class AlertGates:
         return True
 
     def step_fired(self, ticker: str, level: int, direction: str) -> bool:
-        """True when known history has this ladder step fired today, on any arm."""
-        return any(f[0] >= level and f[1] == direction for f in self._lad(ticker).fired)
+        """True when known history has this ladder step fired and not reset since. A step
+        fired before a reset says nothing about a move standing after it."""
+        lad = self._lad(ticker)
+        return any(f[0] >= level and f[1] == direction and f[2] == lad.arm for f in lad.fired)
 
     def below_rearm(self, ticker: str, state: PriceState) -> bool:
         """True when this observation is a reset: the move is under the re-arm level."""

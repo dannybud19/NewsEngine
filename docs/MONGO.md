@@ -145,13 +145,21 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   still counts after Mongo history is read (owner decision D-24 for the hold). When
   Mongo returns with the alert for a held move, the hold ends. When it returns without
   one, the hold stays in `held_moves` until a live quote under the re-arm level: the
-  alert may have been sent by a run whose local files are gone. A snapshot or stale
-  price never counts as a reset. An alert that the snapshot, event log or SQLite cache
+  alert may have been sent by a run whose local files are gone. A price only resets
+  steps that fired before its own date, so a snapshot or stale price never re-arms a
+  later alert, and a Mongo row from before a reset does not end the hold. An alert that the snapshot, event log or SQLite cache
   knows and Mongo lacks is queued for Mongo at start and on recovery. If
   `state/local.sqlite3` itself is lost during the outage, the new file cannot vouch for
   what was sent, so every ticker starts with unknown history again even when the
   snapshot survived: a standing move is held and a new crossing gets a new key. The
-  snapshot keeps a copy of the holds and seen drops for that case. A failed
+  snapshot is not asked what was held: it may be older than the last alert. Two more
+  starts are treated the same way on purpose, because the file cannot prove what was
+  sent: the first start after upgrading from a version without the history mark, if
+  Mongo is down at that moment, and a restart during an outage after the session day
+  has changed. Both clear on the first start or recovery that reaches Mongo, except for
+  a move already standing with no Mongo row, which waits for a live reset (D-24). A
+  first quote under the first step but at or over the re-arm level holds the first
+  step, since such a move has not reset. A failed
   or timed-out seed query does not extend the startup budget. The outbox
   retries with backoff. On recovery it merges prices, watermarks and alert history,
   rebuilds the gates and checks pending digest items before draining queued writes.

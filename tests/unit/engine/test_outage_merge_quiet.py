@@ -71,3 +71,36 @@ async def test_without_a_reset_recovery_never_repeats_the_stored_alert(
 
 
 # ------------------------------------- finding 2: locally known alerts are not forgotten
+
+
+async def test_digest_row_made_without_history_does_not_keep_the_raised_counter(
+    tmp_path: Path,
+) -> None:
+    """Nothing local survives and the first quote is +2.7%: under the re-arm level, so a
+    live reset, and a 2.5% digest row is made on the raised counter. Mongo returns before
+    the +4.6% crossing is published. Rebuilding from that digest row must not bring the
+    raised counter back: the new alert continues the stored counter, next to both rows."""
+    clock = FakeClock(NOW)
+    fake, prior = await mongo_with_nvda_alert(clock, nvda_market(clock))
+    fake.down = True
+    start = clock.now()
+    market = nvda_market(clock)
+    market.set_move("NVDA", start + 5 * MIN, 2.7)
+    market.set_move("NVDA", start + 10 * MIN, 4.6)
+    box = Box(tmp_path, fake, clock, market)
+    await box.start()
+    try:
+        await clock.run_until(start + 8 * MIN)
+        await restart(box, "crash_wipe")
+        await clock.run_until(start + 605 * MIN / 60)
+        fake.down = False
+        await clock.run_until(start + 20 * MIN)
+        assert await box.store.ping() and box.store.outbox_depth() == 0
+        [push] = new_alerts(await box.events())
+        rows = {a.id: a for a in await remote_on(fake).alerts()}
+        assert rows.pop(prior.id) == prior
+        assert rows.pop(push.payload["id"]).arm == prior.arm + 1
+        [digest_row] = rows.values()
+        assert digest_row.ladder_level == 0
+    finally:
+        await box.stop()
