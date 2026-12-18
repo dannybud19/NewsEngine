@@ -7,16 +7,39 @@ from newsengine.config import Settings
 from newsengine.models import Alert, AlertKind, Direction, Tier
 from newsengine.scoring.candidates import direction_of, level_int
 
+_PEER_ARMS = "presentation:peer_arms="
+
+
+def record_peer_arms(group: Alert, arms: dict[str, int]) -> None:
+    """A later update or wake must compare against the original crossings."""
+    if any(arms.values()):
+        group.gate_trace.append(_PEER_ARMS + json.dumps(arms, sort_keys=True))
+
+
+def _original_arms(group: Alert) -> dict[str, int]:
+    # A later join has already passed the fired-step check, so it cannot
+    # duplicate a previous individual crossing. The original trace already
+    # identifies the founding members when all their arms are zero.
+    for tag in reversed(group.gate_trace):
+        if tag.startswith(_PEER_ARMS):
+            arms: dict[str, int] = json.loads(tag.removeprefix(_PEER_ARMS))
+            return arms
+        if tag.startswith("market_wide:"):
+            return dict.fromkeys(tag.removeprefix("market_wide:").split("+"), 0)
+    return dict.fromkeys(group.members, 0)
+
 
 def present_group(group: Alert, delivered: Iterable[Alert], cfg: Settings) -> Alert:
     """Keep the individual move and its headline. Only shorten the group copy."""
     if group.kind is not AlertKind.MARKET_WIDE or not group.members:
         return group
     first = level_int(cfg.price.trigger_pct)
+    arms = _original_arms(group)
     covered = set()
     for row in delivered:
         if (
             row.ladder_level is None
+            or arms.get(row.tickers[0]) != row.arm
             or row.session_day != group.session_day
             or row.reference_type != group.reference_type
             or direction_of(row.move_pct) != group.direction

@@ -523,17 +523,57 @@ async def signed_engine(trigger, hour, order=("MSFT", "NVDA", "AAPL")):
 
 
 @pytest.mark.parametrize("sign", [-1, 1])
-async def test_prior_push_cannot_cover_rearmed_peer(sign):
-    engine, clock = await signed_engine(4, 10)
+@pytest.mark.parametrize("restart", [False, True])
+async def test_group_update_keeps_original_peer_crossing(sign, restart):
+    order = (*TICKERS, "GOOGL")
+    engine, clock = await signed_engine(4, 10, order)
+    flat = dict.fromkeys(order, 100)
+    price = 100 + sign * 4.5
+    await poll_group(engine, clock, {**flat, "AAPL": price}, 4)
+    group_prices = {**dict.fromkeys(TICKERS, price), "GOOGL": 100}
+    await poll_group(engine, clock, group_prices, 4)
+    apple, group = await bus_events(engine, "alert")
+    assert apple.payload["tickers"] == ["AAPL"]
+    assert set(group.payload["members"]) == {"MSFT", "NVDA"}
+    await poll_group(engine, clock, {**group_prices, "AAPL": 100}, 1)
+    assert engine.gates.ladders["AAPL"].arm == 1
+    if restart:
+        await engine.stop()
+        engine = make_engine(
+            clock,
+            FakeMarket(clock),
+            cfg=engine.settings,
+            store=engine.store,
+            event_log=engine.event_log,
+        )
+        await engine.start(run_children=False)
+    await poll_group(engine, clock, {**group_prices, "AAPL": 100, "GOOGL": price}, 4)
+    [update] = await bus_events(engine, "alert_updated")
+    assert update.payload["id"] == group.payload["id"]
+    assert set(engine.gates.alerts[group.payload["id"]].members) == set(order)
+    assert set(update.payload["members"]) == {"MSFT", "NVDA", "GOOGL"}
+    assert "4 movers, 1 shown separately" in update.payload["reason"]
+    await engine.stop()
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("hour", [10, 14])
+async def test_prior_move_cannot_cover_rearmed_peer(sign, hour):
+    engine, clock = await signed_engine(4, hour)
     flat = dict.fromkeys(TICKERS, 100)
     await poll_group(engine, clock, {**flat, "AAPL": 100 + sign * 4.5}, 5)
     await poll_group(engine, clock, flat, 5)
     await poll_group(engine, clock, dict.fromkeys(TICKERS, 100 + sign * 4.5), 5)
     assert engine.gates.ladders["AAPL"].arm == 1
     result = await deliveries(engine)
-    apple, group = result["pushes"]
-    assert apple["tickers"] == ["AAPL"] and apple["arm"] == 0
-    assert set(group["members"]) == set(TICKERS) and "AAPL" in group["reason"]
+    if hour == 10:
+        apple, group = result["pushes"]
+        assert apple["tickers"] == ["AAPL"] and apple["arm"] == 0
+        assert set(group["members"]) == set(TICKERS) and "AAPL" in group["reason"]
+    else:
+        apple, group = result["digest"]
+        assert apple["tickers"] == ["AAPL"] and apple["move_pct"] == sign * 4.5
+        assert set(group["tickers"]) == set(TICKERS) and "AAPL" in group["headline"]
 
 
 @pytest.mark.parametrize("sign", [-1, 1])
