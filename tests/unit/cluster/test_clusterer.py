@@ -770,6 +770,57 @@ async def test_rival_is_not_the_target(headline: str, reverse: bool) -> None:
     assert len(cl.stories("MSFT")) == 2
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("other", ["EPS $0.62", "revenue $35 billion"])
+@pytest.mark.parametrize(
+    "phrase,metric",
+    [
+        ("strong sales drive $0.81 EPS", "EPS"),
+        ("higher sales lead to $0.81 EPS", "EPS"),
+        ("revenue growth lifts earnings to $0.81 a share", "EPS"),
+        ("improved sales lift $0.81 adjusted EPS", "EPS"),
+        ("sales gains drive $0.75 to $0.81 diluted EPS", "EPS"),
+        ("EPS growth accompanies $41 billion revenue", "revenue"),
+        ("EPS beat follows $41B in net sales", "revenue"),
+        ("revenue rose to $41 billion on EPS strength", "revenue"),
+        ("$41 billion in revenue and $0.81 a share", "both"),
+        ("EPS of $0.81 with a $35 billion buyback", "EPS"),
+        ("$0.62 in charges and $41 billion sales", "revenue"),
+        ("sales growth funds a $4 billion buyback", ""),
+        ("a $3 billion charge", ""),
+    ],
+)
+async def test_earnings_labels_attach_to_their_figure(phrase, metric, other, reverse) -> None:
+    cl, clock = make()
+    titles = ["Nvidia Q3 earnings beat estimates as " + phrase, "Nvidia Q3 earnings: " + other]
+    if reverse:
+        titles.reverse()
+    for i, title in enumerate(titles):
+        (up,) = await feed(cl, clock, make_article(title, at=T0 + i * M))
+        assert up.story.event_type is EventType.EARNINGS
+    conflict = metric in {"both", other.split()[0]}
+    assert len(cl.stories()) == (2 if conflict else 1)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_unknown_earnings_money_cannot_corroborate_a_semantic_match(reverse: bool) -> None:
+    titles = ["Nvidia Q3 earnings include a $2 billion charge", "Nvidia sets aside $2 billion"]
+    if reverse:
+        titles.reverse()
+    emb = FixtureEmbedder.from_texts(
+        {
+            titles[0].lower(): [1.0, 0.0],
+            titles[1].lower(): [0.7, math.sqrt(1 - 0.49)],
+        },
+        name="minilm",
+    )
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), emb, ClusteringSettings(), clock, aliases=ALIASES)
+    for i, title in enumerate(titles):
+        await feed(cl, clock, make_article(title, at=T0 + i * M))
+    assert len(cl.stories()) == 2
+
+
 @pytest.mark.parametrize("other", ["EPS $0.62", "revenue $21 billion"])
 async def test_following_metric_clause_does_not_steal_label(other: str) -> None:
     cl, clock = make()

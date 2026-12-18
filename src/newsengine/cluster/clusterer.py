@@ -50,7 +50,7 @@ from newsengine.cluster.guards import (
     Features,
     hard_conflict,
     is_roundup,
-    money_match,
+    money_evidence,
 )
 from newsengine.cluster.shingles import copy_similarity
 from newsengine.config import DEFAULT_TICKERS, ClusteringSettings, EmbedderThresholds
@@ -513,7 +513,7 @@ class Clusterer:
                 continue
             if fa.counterparty and fm.counterparty and fa.counterparty.matches(fm.counterparty):
                 return True
-            if any(money_match(x, y, self.cfg.money_tolerance) for x in fa.money for y in fm.money):
+            if money_evidence(fa, fm, self.cfg.money_tolerance):
                 return True
         return bool(self._salient(a, s.ticker) & lv.salient)
 

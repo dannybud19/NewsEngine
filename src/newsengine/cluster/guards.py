@@ -62,60 +62,62 @@ _METRICS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
     ("eps", _PER_SHARE),
     ("revenue", _TOP_LINE),
 )
-# a comma ends the clause too: in "EPS of $0.81, revenue tops forecasts" the $0.81 is EPS
-_CLAUSE_END = re.compile(r"[;|,]")
-_METRIC_BEFORE: Final[int] = 40  # characters searched before the amount
-_METRIC_AFTER: Final[int] = 20  # and after it ("$0.81 a share")
-_DIRECT_SUFFIX = re.compile(
-    r"\s*(?:(?:in|of)\s+)?(?:(?:adjusted|diluted|basic|non-gaap|gaap|net|total)\s+)*",
-    re.IGNORECASE,
+# Bind a label only through a grammatical link to an amount. Free prose
+# between them is context, not evidence of the quantity being reported.
+_PREFIX_LINK = re.compile(
+    r"\s*(?:[:=]|of|at|(?:\w+\s+(?:\d+(?:\.\d+)?%\s+)?)?(?:to|from))?\s*", re.I
 )
+_SUFFIX_LINK = re.compile(
+    r"\s*(?:(?:in|of)\s+)?(?:(?:adjusted|diluted|basic|non-gaap|gaap|net|total)\s+)*",
+    re.I,
+)
+_RANGE_LINK = re.compile(r"\s*(?:to|-|vs\.?)\s*", re.I)
 
 
-def _metric(text: str, start: int, end: int, previous_end: int) -> str:
-    """Use the nearest introductory metric or a direct suffix such as "$1 a share".
-    An incidental phrase like "on sales growth" does not label the preceding number.
+def _metric(before: str, after: str, has_next: bool) -> str:
+    """Consider both neighbours. A label introducing the next figure
+    cannot also be a suffix of this one. Conflicting labels are unknown.
     """
-    before = _CLAUSE_END.split(text[max(previous_end, start - _METRIC_BEFORE) : start])[-1]
-    after = _CLAUSE_END.split(text[end : end + _METRIC_AFTER])[0]
-    best, best_gap = "", _METRIC_BEFORE + _METRIC_AFTER
+    direct = set()
+    contextual = set()
     for name, pattern in _METRICS:
-        for m in pattern.finditer(before):
-            if len(before) - m.end() < best_gap:
-                best, best_gap = name, len(before) - m.end()
-    # In "EPS rose to $0.81 Net Sales Rose ...", the second metric starts a new
-    # clause. Prefer the introductory metric unless a conjunction separates it.
-    if best and not re.search(
-        r"\b(?:and|but|while|with|on|as)\b", before[len(before) - best_gap :], re.I
-    ):
-        return best
-    for name, pattern in _METRICS:
-        nxt = pattern.search(after)
-        if (
-            nxt is not None
-            and _DIRECT_SUFFIX.fullmatch(after[: nxt.start()])
-            and nxt.start() < best_gap
-        ):
-            best, best_gap = name, nxt.start()
-    return best
+        for label in pattern.finditer(before):
+            gap = before[label.end() :].strip()
+            if not gap or gap in {":", "="}:
+                direct.add(name)
+            elif _PREFIX_LINK.fullmatch(gap):
+                contextual.add(name)
+        for label in pattern.finditer(after):
+            if not _SUFFIX_LINK.fullmatch(after[: label.start()]):
+                continue
+            if has_next and _PREFIX_LINK.fullmatch(after[label.end() :]):
+                continue
+            direct.add(name)
+    labels = direct or contextual
+    return labels.pop() if len(labels) == 1 else ""
 
 
 def parse_money_metrics(text: str) -> list[tuple[float, str]]:
-    """Dollar amounts in ``text`` with what each measures ("eps", "revenue" or "")."""
+    """Bind labels to dollar amounts or whole ranges within the headline."""
+    amounts = list(_MONEY.finditer(text))
     out: list[tuple[float, str]] = []
-    previous_end = 0
-    for m in _MONEY.finditer(text):
-        value = float(m.group("num").replace(",", ""))
-        unit = (m.group("unit") or "").lower()
-        metric = _metric(text, m.start(), m.end(), previous_end)
-        if out and text[previous_end : m.start()].strip().lower() in {"to", "-", "vs", "vs."}:
-            # A comparison shares one metric, whether it precedes or follows the range.
-            first_value, first_metric = out[-1]
-            if not first_metric:
-                out[-1] = first_value, metric
-            metric = metric or first_metric
-        out.append((round(value * _UNITS.get(unit, 1.0), 2), metric))
-        previous_end = m.end()
+    i = 0
+    while i < len(amounts):
+        start = i
+        previous_end = amounts[i - 1].end() if i else 0
+        before = text[previous_end : amounts[i].start()]
+        i += 1
+        while i < len(amounts) and _RANGE_LINK.fullmatch(
+            text[amounts[i - 1].end() : amounts[i].start()]
+        ):
+            i += 1
+        next_start = amounts[i].start() if i < len(amounts) else len(text)
+        after = text[amounts[i - 1].end() : next_start]
+        metric = _metric(before, after, i < len(amounts))
+        for amount in amounts[start:i]:
+            value = float(amount["num"].replace(",", ""))
+            unit = (amount["unit"] or "").lower()
+            out.append((round(value * _UNITS.get(unit, 1.0), 2), metric))
     return out
 
 
@@ -124,10 +126,31 @@ def parse_money(text: str) -> list[float]:
     return [value for value, _ in parse_money_metrics(text)]
 
 
-def _comparable(x: str, y: str) -> bool:
-    """An EPS figure and a revenue figure never contradict each other; an unlabelled amount
-    is compared with everything, as before."""
-    return not x or not y or x == y
+def _compare_money(
+    a: Iterable[float],
+    b: Iterable[float],
+    tol: float,
+    metrics_a: Sequence[str],
+    metrics_b: Sequence[str],
+    *,
+    earnings: bool,
+) -> bool | None:
+    """True for a matching pair, False for a conflict, None without evidence."""
+    xs, ys = list(a), list(b)
+    ma = metrics_a if len(metrics_a) == len(xs) else [""] * len(xs)
+    mb = metrics_b if len(metrics_b) == len(ys) else [""] * len(ys)
+    result = None
+    for x, kx in zip(xs, ma, strict=True):
+        for y, ky in zip(ys, mb, strict=True):
+            if kx and ky:
+                if kx != ky:
+                    continue
+            elif earnings:
+                continue
+            if money_match(x, y, tol):
+                return True
+            result = False
+    return result
 
 
 def money_conflict(
@@ -142,18 +165,7 @@ def money_conflict(
 
     ``metrics_*`` label each amount (parallel to ``a`` / ``b``). "EPS $0.81" against "revenue
     $35.1 billion" is one earnings report quoted two ways, not two events [O-64(d)]."""
-    xs, ys = list(a), list(b)
-    ma = list(metrics_a) if len(metrics_a) == len(xs) else [""] * len(xs)
-    mb = list(metrics_b) if len(metrics_b) == len(ys) else [""] * len(ys)
-    pairs = [
-        (x, y)
-        for x, kx in zip(xs, ma, strict=True)
-        for y, ky in zip(ys, mb, strict=True)
-        if _comparable(kx, ky)
-    ]
-    if not pairs:
-        return False
-    return not any(money_match(x, y, tol) for x, y in pairs)
+    return _compare_money(a, b, tol, metrics_a, metrics_b, earnings=False) is False
 
 
 def money_match(x: float, y: float, tol: float = DEFAULT_MONEY_TOLERANCE) -> bool:
@@ -376,6 +388,16 @@ class Features:
         return cls.of_text(a.title, a.event_type, roundup=is_roundup(a))
 
 
+def money_evidence(a: Features, b: Features, tol: float) -> bool | None:
+    """Matching, conflicting, or no comparable money evidence. Earnings
+    amounts require the same explicit metric in both directions [O-64(d)].
+    """
+    earnings = EventType.EARNINGS in (a.event_type, b.event_type)
+    return _compare_money(
+        a.money, b.money, tol, a.money_metrics, b.money_metrics, earnings=earnings
+    )
+
+
 def type_conflict(a: EventType | None, b: EventType | None) -> bool:
     if a is None or b is None or a in GENERIC_TYPES or b in GENERIC_TYPES:
         return False
@@ -394,9 +416,7 @@ def hard_conflict(
         return "type"
     if period_conflict(fa.periods, fb.periods):
         return "period"
-    if money_conflict(
-        fa.money, fb.money, money_tol, metrics_a=fa.money_metrics, metrics_b=fb.money_metrics
-    ):
+    if money_evidence(fa, fb, money_tol) is False:
         return "money"
     if fa.direction and fb.direction and fa.direction is not fb.direction:
         return "direction"
