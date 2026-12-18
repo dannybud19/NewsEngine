@@ -318,7 +318,8 @@ async def outcome(
         engine.book.update(q)
     await engine.on_price_quotes(quotes, now)
     if enrich:
-        item = gnews("Bloomberg", "https://bloomberg.com/story", second, now, now)
+        headline = triple[2] if triple else second
+        item = gnews("Bloomberg", "https://bloomberg.com/story", headline, now, now)
         engine.enrichment = EnrichmentTrigger(
             FakeEnricher(clock, [item]),
             8,
@@ -354,7 +355,7 @@ async def outcome(
         "digest": [item.model_dump(mode="json") for item in digest.items],
     }
     await engine.stop()
-    if triple:
+    if triple and not enrich:
         for story in result["stories"]:
             story["titles"] = sorted(ids[aid] for aid in story["article_ids"])
     return result
@@ -500,6 +501,19 @@ async def test_already_pushed_takeover_keeps_one_interrupt_after_separation(pair
     assert push["kind"] == "critical_news"
     assert sorted([titles[0], titles[2]]) in [s["titles"] for s in result["stories"]]
     assert len(result["digest"]) == 1
+
+
+async def test_enriched_takeover_keeps_both_major_outlets():
+    titles = (PASSIVE_40, BUY, "Nvidia to be bought by Microsoft for $40 billion")
+    result = await outcome(
+        ("NVDA", BUY, PASSIVE_40), False, triple=titles, order=(1, 0, 2), enrich=True
+    )
+    [push] = result["pushes"]
+    assert push["kind"] == "critical_news"
+    [confirmed] = result["stories"]
+    assert confirmed["corroboration"] == "confirmed"
+    assert len(confirmed["article_ids"]) == 3
+    assert {s["headline"] for s in confirmed["sources"]} == set(titles)
 
 
 def compare_three(before, result, titles, links):

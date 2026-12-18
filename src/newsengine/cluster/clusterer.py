@@ -231,6 +231,9 @@ class Clusterer:
             if lv.relaxed_ids and not all(mid in self._articles for mid in lv.story.article_ids):
                 continue
             a = a.model_copy(deep=True)
+            if lv.relaxed_ids:
+                # Enrichment normalises articles without assigning their role.
+                self._classify(a)
             self._articles[a.id] = a
             self._features[a.id] = Features.of_article(a)
             if lv.relaxed_ids and not self._relaxes(a, lv):
@@ -483,7 +486,12 @@ class Clusterer:
         return {w for w in words if w and w not in _COMMON_CAPS and w not in skip}
 
     async def _semantic_match(
-        self, a: Article, ticker: str, now: datetime, stories: Sequence[_Live]
+        self,
+        a: Article,
+        ticker: str,
+        now: datetime,
+        stories: Sequence[_Live],
+        projected: dict[str, str],
     ) -> _Live | None:
         vec = self._vectors.get(a.id)
         if not self.embedder.semantic or vec is None or not np.any(vec):
@@ -498,7 +506,7 @@ class Clusterer:
         active = {lv.story.id: lv for lv in stories if self._window_ok(lv.story, a.published_at)}
         best: dict[str, float] = {}
         for art, score in hits:
-            sid = art.story_ids.get(ticker)
+            sid = projected.get(art.id) or art.story_ids.get(ticker)
             if sid in active and score > best.get(sid, -2.0):
                 best[sid] = score
         if not best:
@@ -556,34 +564,39 @@ class Clusterer:
         self, a: Article, ticker: str, now: datetime, touched: dict[str, _Touched]
     ) -> None:
         stories = self._ticker_stories(ticker)
-        for lv in list(stories):
+        # If a new report cannot join the whole story, let all three ordinary
+        # matchers see the two original groups. Only undo the optional join
+        # if one of those groups actually wins.
+        candidates: list[_Live] = []
+        projected: dict[str, str] = {}
+        for lv in stories:
             if not lv.relaxed_ids or self._relaxes(a, lv):
+                candidates.append(lv)
                 continue
-            # The new report may match just one of the two ordinary stories.
-            # Restore those stories before copy, type or similarity matching.
-            match = self._matching_member(a, lv.story)
-            if (
-                match
-                and self._window_ok(lv.story, a.published_at)
-                and all(mid in self._articles for mid in lv.story.article_ids)
-            ):
-                stories.append(await self._separate(lv, touched, match))
-            else:
-                stories.remove(lv)
-        copy = self._copy_match(a, ticker, stories)
+            for part in self._ordinary_parts(lv):
+                candidates.append(part)
+                projected.update(dict.fromkeys(part.story.article_ids, part.story.id))
+
+        match: _Live | None
+        copy = self._copy_match(a, ticker, candidates)
         if copy is not None:
-            lv, original = copy
+            match, original = copy
             if a.syndicated_of is None:
                 a.syndicated_of = original.syndicated_of or original.id
-            self._join(lv, a, touched, layer="copy")
-            return
-        lv_t = self._type_match(a, ticker, stories)
-        if lv_t is not None:
-            self._join(lv_t, a, touched, layer="type")
-            return
-        lv_s = await self._semantic_match(a, ticker, now, stories)
-        if lv_s is not None:
-            self._join(lv_s, a, touched, layer="semantic")
+            layer = "copy"
+        else:
+            match = self._type_match(a, ticker, candidates)
+            layer = "type"
+            if match is None:
+                match = await self._semantic_match(a, ticker, now, candidates, projected)
+                layer = "semantic"
+        if match is not None:
+            seed = match.story.seed_article_id
+            if seed in projected:
+                anchor = self._articles[seed]
+                await self._separate(self._stories[anchor.story_ids[ticker]], touched, seed)
+                match = self._stories[anchor.story_ids[ticker]]
+            self._join(match, a, touched, layer=layer)
             return
         # Both O-64 relaxations run only after all ordinary matches fail.
         matches = [
@@ -638,23 +651,31 @@ class Clusterer:
                 return False
         return opposite
 
-    def _matching_member(self, a: Article, s: Story) -> str | None:
-        fa = self._feat(a.id, s.ticker)
-        if fa is None or fa.event_type is not s.event_type:
-            return None
-        for mid in s.article_ids:
-            fb = self._feat(mid, s.ticker)
-            if fb is None or hard_conflict(fa, fb, self.cfg.money_tolerance):
-                continue
-            if s.event_type is not EventType.MA_ACQUIRER or (
-                fa.counterparty and fa.counterparty == fb.counterparty
-            ):
-                return mid
-        return None
+    def _ordinary_parts(self, lv: _Live) -> list[_Live]:
+        s = lv.story
+        if not all(mid in self._articles for mid in s.article_ids):
+            return []
+        parts = []
+        for relaxed in (False, True):
+            ids = [mid for mid in s.article_ids if (mid in lv.relaxed_ids) == relaxed]
+            times = [self._articles[mid].published_at for mid in ids]
+            story = s.model_copy(
+                update={
+                    "id": _story_id(s.ticker, ids[0]),
+                    "seed_article_id": ids[0],
+                    "article_ids": ids,
+                    "first_seen": min(times),
+                    "last_seen": max(times),
+                }
+            )
+            part = _Live(story)
+            self._rebuild(part)
+            parts.append(part)
+        return parts
 
     async def _separate(
         self, lv: _Live, touched: dict[str, _Touched], match: str | None = None
-    ) -> _Live:
+    ) -> None:
         """Undo just the optional join before scoring either ordinary story."""
         s = lv.story
         ticker = s.ticker
@@ -687,7 +708,6 @@ class Clusterer:
         for m in keep + move:
             m.flags = [f for f in m.flags if f != RELAXED_PREFIX + ticker]
             await self.store.upsert_article(m)
-        return restored
 
     # ------------------------------------------------------------ story mutation
     def _source(self, a: Article) -> SourceRef:

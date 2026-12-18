@@ -367,6 +367,34 @@ async def test_relaxed_earnings_enrichment_checks_every_member():
     assert sorted(s.article_ids for s in cl.stories()) == sorted([[revenue.id, later.id], [eps.id]])
 
 
+@pytest.mark.parametrize("layer", ["copy", "semantic"])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_generic_rewrite_finds_ordinary_story_after_optional_merge(layer, reverse):
+    original = "Nvidia Q3 earnings: revenue $35 billion"
+    other = "Nvidia Q3 earnings: EPS $0.81"
+    rewrite = "Nvidia brought in $35 billion"
+    store = InMemoryStore()
+    snippet = " ".join(f"n{i}" for i in range(90)) if layer == "copy" else None
+    emb = (
+        FixtureEmbedder.from_texts(
+            {original.lower(): [1.0, 0.0], other.lower(): [0.0, 1.0], rewrite.lower(): [1.0, 0.0]}
+        )
+        if layer == "semantic"
+        else HashingEmbedder()
+    )
+    cl, clock = make(emb, store=store)
+    first = make_article(original, at=T0, snippet=snippet)
+    eps = make_article(other, at=T0, outlet="local")
+    for article in [eps, first] if reverse else [first, eps]:
+        await feed(cl, clock, article)
+    assert len(cl.stories()) == 1
+    later = make_article(rewrite, at=T0 + M, outlet="bloomberg", snippet=snippet)
+    await feed(cl, clock, later)
+    assert sorted(s.article_ids for s in cl.stories()) == sorted([[first.id, later.id], [eps.id]])
+    stored = await store.find_exact(None, later.id, later.title_key)
+    assert stored and stored.syndicated_of == (first.id if layer == "copy" else None)
+
+
 async def test_load_active_restores_vectors() -> None:
     emb = FixtureEmbedder.from_texts(
         {"nvidia alpha one": [1.0, 0.0], "nvidia beta two": [0.95, 0.05]}
