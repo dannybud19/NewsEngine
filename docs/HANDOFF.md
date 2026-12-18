@@ -30,7 +30,8 @@ O-71(f) market-wide member double alert; O-76 after-hours measured from today's 
 ### Alert-quality follow-ups from baseline comparisons
 
 - Decide how to surface company news arriving after a market-wide push. During work hours the existing group can absorb even a confirmed takeover without showing its headline in a push or digest. When the CEO story arrives while the group is forming, watchlist order can decide whether it interrupts.
-
+- With a 7% quiet-hours breakthrough, an Apple headline attached to a deferred 4.5% group can push at 7.5% and supersede the whole group, including Microsoft and Nvidia, in the wake digest.
+- Check takeover wording where one source gives both the total and a per-share price, or rounds the valuation. A $500 billion headline and a snippet with $500 billion and $200 a share stay separate under the conservative price check.
 - Investigate false NVDA takeover interrupts on chip or share purchase lists, two bids for Nvidia's networking division, and two headlines about Microsoft buying an Nvidia chip supplier. The existing classifier and singleton match can confirm a takeover of Nvidia even at flat prices.
 - Check deal conflicts before enrichment attaches an article. A Microsoft $40 billion Nvidia bid and an Apple $70 billion bid can confirm one story through the enrichment callback.
 - Distinguish current EPS from comparisons. A matching prior-year EPS or shared revenue can confirm stories with conflicting current EPS.

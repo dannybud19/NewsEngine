@@ -732,9 +732,15 @@ class Engine:
         for sym in self.symbols:
             await self.gates.observe_persist(sym, self._states[sym], now, self.store)
         batch = {sym: await self._decisions(sym, now) for sym in self.symbols}
+        individual = tuple(
+            sym for sym, (_, rows) in batch.items() if any(map(self.gates.direct_crossing, rows))
+        )
         order = sorted(batch, key=lambda sym: self.gates.capped_company_move(batch[sym][1], now))
         for sym in order:
-            await self._apply_decisions(sym, now, *batch[sym])
+            stories, candidates = batch[sym]
+            if individual:
+                candidates = [c.with_(individual_peers=individual) for c in candidates]
+            await self._apply_decisions(sym, now, stories, candidates)
 
     def observe_all(self, now: datetime) -> dict[str, PriceState]:
         self._states = {sym: self.book.state(sym, now) for sym in self.symbols}

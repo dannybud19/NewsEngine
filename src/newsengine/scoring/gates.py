@@ -622,26 +622,25 @@ class AlertGates:
                     trace.append(f"budget:spent ({hour}/h, {len(self.interrupts)}/day)")
         return tier, exempt_used
 
+    def _next_hold(self, ticker: str, c: AlertCandidate, direction: Direction) -> _Held | None:
+        """Compute the O-40 hold without consuming this observation twice."""
+        d = direction.value
+        held = self.holds.get(ticker)
+        if held is None or held.direction != d:
+            return _Held(c.ladder_level or 0, d, c.observed_at)
+        obs, prev = c.observed_at, held.observed_at
+        if obs is not None and (prev is None or obs > prev):
+            polls = 0 if prev is not None and obs - prev > HOLD_MAX_GAP else held.polls + 1
+            held = _Held(held.level, d, obs, polls)
+        return held if held.polls < self.hold_polls else None
+
     def _hold(
         self, ticker: str, c: AlertCandidate, direction: Direction, trace: list[str]
     ) -> GateResult | None:
-        """Hold a confirmed price-only candidate for ``price_only_hold_polls`` newer polls
-        [O-40]. None means the hold is over."""
-        d = direction.value
-        held = self.holds.get(ticker)
-        hold = GateResult("hold", None, [*trace, "hold:price_only, confirm poll"])
-        if held is None or held.direction != d:
-            self.holds[ticker] = _Held(c.ladder_level or 0, d, c.observed_at, 0)
-            return hold
-        obs, prev = c.observed_at, held.observed_at
-        if obs is not None and (prev is None or obs > prev):
-            if prev is not None and obs - prev > HOLD_MAX_GAP:  # not the next poll: restart
-                held.polls = 0
-            else:
-                held.polls += 1
-            held.observed_at = obs
-        if held.polls < self.hold_polls:
-            return hold
+        held = self._next_hold(ticker, c, direction)
+        if held is not None:
+            self.holds[ticker] = held
+            return GateResult("hold", None, [*trace, "hold:price_only, confirm poll"])
         del self.holds[ticker]
         return None
 
@@ -775,14 +774,40 @@ class AlertGates:
         # already presents that crossing. A later 4% move is a new step.
         return level == self.first_rung or (created == now and level < self.exempt_pct)
 
-    def _individual_step(self, ticker: str, direction: Direction, now: datetime) -> Alert | None:
+    def direct_crossing(self, c: AlertCandidate) -> bool:
+        """A price-only peer about to deliver its first two rungs in one row.
+
+        Its tier can still change with the hourly budget. Either way the
+        individual row presents the crossing, even when the group goes first.
+        """
+        if (
+            c.kind is not AlertKind.PRICE_ONLY
+            or c.tier is not Tier.INTERRUPT
+            or c.direction is None
+            or c.ladder_level is None
+            or not self.first_rung < c.ladder_level < self.exempt_pct
+            or c.ref_provisional
+        ):
+            return False
+        lad = self._lad(c.ticker)
+        if (self.first_rung, c.direction.value, lad.arm) in lad.fired:
+            return False
+        verdict = self.split.check(c.ticker, c, False, c.second_source_confirms)
+        return verdict == "release" or (
+            verdict == "pass"
+            and (self.hold_polls == 0 or self._next_hold(c.ticker, c, c.direction) is None)
+        )
+
+    def _individual_step(self, ticker: str, direction: Direction) -> Alert | None:
         lad = self._lad(ticker)
+        # _fire_ladder keeps the first alert covering this rung. A direct
+        # 4% crossing owns 3% too, however long its peers took to catch up.
         fired = lad.alert_ids.get((self.first_rung, direction.value, lad.arm))
         prior = self.alerts.get(fired) if fired else None
         if (
             prior is None
             or prior.ladder_level is None
-            or not self._same_step(prior.ladder_level, prior.created_at, now)
+            or (prior.ladder_level > self.first_rung and prior.ladder_level >= self.exempt_pct)
         ):
             return None
         # The digest skips rows for stories that already interrupted. Such
@@ -805,7 +830,9 @@ class AlertGates:
         # Omit an already delivered individual step only from presentation.
         visible = [leader]
         for peer in peers:
-            prior = self._individual_step(peer, direction, now)
+            if peer in c.individual_peers:
+                continue
+            prior = self._individual_step(peer, direction)
             if prior is None:
                 visible.append(peer)
             elif prior.deferred and prior.ladder_level == self.first_rung:

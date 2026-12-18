@@ -247,6 +247,35 @@ async def random_headlines(seed):
     return result
 
 
+@pytest.mark.parametrize("order", list(permutations(TICKERS)))
+@pytest.mark.parametrize("quiet", [False, True])
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("delay", [0, 4])
+async def test_direct_four_and_first_rung_peers(order, quiet, sign, delay):
+    clock = FakeClock(et(*DAY, 14 if quiet else 10, 0))
+    cfg = engine_settings(price={"trigger_pct": 3})
+    by_symbol = {t.symbol: t for t in cfg.tickers}
+    cfg.tickers = [by_symbol[t] for t in order]
+    engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    await engine.start(run_children=False)
+    flat = dict.fromkeys(order, 100.0)
+    await poll_group(engine, clock, flat, 1)
+    apple = 100 + sign * 4.5
+    await poll_group(engine, clock, {**flat, "AAPL": apple}, delay)
+    await poll_group(engine, clock, {**dict.fromkeys(order, 100 + sign * 3.5), "AAPL": apple}, 5)
+    result = await deliveries(engine)
+    rows = result["digest" if quiet else "pushes"]
+    assert not result["pushes" if quiet else "digest"]
+    assert len(rows) == 2
+    own, group = sorted(rows, key=lambda row: row["kind"], reverse=True)
+    assert own["kind"] == "price_only" and own["tickers"] == ["AAPL"]
+    assert own["ladder_level"] == 4 and own["move_pct"] == sign * 4.5
+    assert group["kind"] == "market_wide" and group["move_pct"] == pytest.approx(sign * 3.5)
+    if not quiet:
+        assert rows[0] == (own if delay or order[0] == "AAPL" else group)
+    assert set(group["tickers"]) == {"MSFT", "NVDA"}
+
+
 async def test_group_preserves_digest_selection_on_reversal():
     result = await random_headlines(198)
     [company] = [row for row in result["digest"] if row[2]]

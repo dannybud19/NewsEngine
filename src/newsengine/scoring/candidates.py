@@ -73,6 +73,7 @@ class AlertCandidate:
     arm: int = 0  # set by the gates (O-51), the Decider leaves 0
     tickers: tuple[str, ...] = ()
     members: tuple[str, ...] = ()
+    individual_peers: tuple[str, ...] = ()  # same-poll first crossings presented individually
     window_start: datetime | None = None
     top_move: float | None = None  # market_wide: largest member move, for the cap exemption
     # previous regular close and the move against it, whatever the reference [O-76]
