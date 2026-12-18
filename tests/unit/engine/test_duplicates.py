@@ -14,8 +14,9 @@ import pytest
 from newsengine.bus.log import MemoryEventLog
 from newsengine.clock import FakeClock
 from newsengine.localdb import LocalDB
-from newsengine.models import AlertKind, Corroboration, Tier
+from newsengine.models import AlertKind, Corroboration, NewsItem, Tier, url_key_for
 from newsengine.store.durable import DurableStore, StoreMode
+from newsengine.store.ingest import FUTURE_REJECTS_KEY, parse_rejects
 from newsengine.store.memory import InMemoryStore
 from newsengine.store.mongo import MongoStore
 from tests.fakes import fixture_day
@@ -337,3 +338,60 @@ async def test_deferred_upgrade_survives_degraded_restart(tmp_path: Path, pendin
     async with _restart(tmp_path, fake, clock, "three") as (engine, store):
         assert (await engine.submit(step(7), clock.now())).action == "drop"
         assert await bus_events(engine, "alert_deferred", "alert") == []
+
+
+def _future(clock: FakeClock, slug: str) -> NewsItem:
+    return NewsItem(
+        provider="massive_news",
+        url=f"https://reuters.com/markets/{slug}",
+        headline=f"Nvidia announces {slug}",
+        published_at=clock.now() + timedelta(hours=5),
+        first_seen_at=clock.now(),
+        tickers=("NVDA",),
+    )
+
+
+async def test_drained_reject_is_known_before_reconnect(tmp_path: Path) -> None:
+    fake = FakeMongo()
+    clock = FakeClock(uk(*DAY, 10, 0))
+    item = _future(clock, "guidance")
+    async with _restart(tmp_path, fake, clock, "one") as (engine, store):
+        assert await engine.news_poller.ingest([item]) == []
+        assert await store.flush()
+    fake.server.down = True
+    clock.advance(5 * 3600)
+    async with _restart(tmp_path, fake, clock, "two") as (engine, store):
+        assert store.mode is StoreMode.DEGRADED
+        assert store.outbox_depth() == 0
+        assert await engine.news_poller.ingest([item]) == []
+        assert await store.hot.recent_articles("NVDA", item.first_seen_at) == []
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_pending_reject_replay_preserves_both_histories(tmp_path: Path, legacy: bool) -> None:
+    fake = FakeMongo()
+    clock = FakeClock(uk(*DAY, 10, 0))
+    online = _future(clock, "guidance")
+    offline = _future(clock, "earnings")
+    keys = {url_key_for(item.url) for item in (online, offline)}
+    # A new state directory forces independent histories in Mongo and the offline outbox.
+    async with _restart(tmp_path / "seed", fake, clock, "one") as (engine, store):
+        assert await engine.news_poller.ingest([online]) == []
+        assert await store.flush()
+    fake.server.down = True
+    async with _restart(tmp_path, fake, clock, "two") as (engine, store):
+        assert await engine.news_poller.ingest([offline]) == []
+        assert store.outbox_depth() == 1
+        if legacy:  # an outbox from before local reject caching
+            store.localdb.execute_sync("DELETE FROM kv WHERE k=?", (FUTURE_REJECTS_KEY,))
+    fake.server.down = False
+    clock.advance(5 * 3600)
+    async with _restart(tmp_path, fake, clock, "three") as (engine, store):
+        assert await store.flush()
+        for target in (store.hot, store.remote):
+            state = await target.get_ingest_state(FUTURE_REJECTS_KEY)
+            assert state is not None and set(parse_rejects(state.cursor)) == keys
+        assert await engine.news_poller.ingest([online, offline]) == []
+    fake.server.down = True
+    async with _restart(tmp_path, fake, clock, "four") as (engine, store):
+        assert await engine.news_poller.ingest([online, offline]) == []

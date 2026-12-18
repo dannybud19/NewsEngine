@@ -51,6 +51,7 @@ from newsengine.store.ingest import (
     dump_rejects,
     merge_rejects,
     parse_rejects,
+    prune_rejects,
 )
 
 log = get_logger(__name__)
@@ -62,11 +63,6 @@ DEFAULT_LOOKBACK = timedelta(hours=2)  # first poll ever, per provider
 # the repeats [review #15].
 DEFAULT_OVERLAP = timedelta(minutes=30)
 DEFAULT_OVERLAPS: Mapping[str, timedelta] = {"massive_news": timedelta(minutes=75)}
-
-# URLs rejected for a future timestamp [O-60(a)]: remembered this long after they were last
-# seen, and never more than this many (oldest dropped first)
-FUTURE_REJECT_TTL = timedelta(days=30)
-FUTURE_REJECT_MAX = 5000
 
 _ACTIVE = (time(4, 0), time(20, 0))  # research 02 s5: 04:00 to 20:00 ET
 _FILING = (time(6, 0), time(22, 0))  # EDGAR accepts filings 06:00 to 22:00 ET
@@ -296,16 +292,14 @@ class NewsPoller:
         except ValueError:
             log.warning("news.future_rejects_unreadable")
         rejects = merge_rejects(stored, self._future_rejects)
-        for key in [k for k, seen in rejects.items() if now - seen > FUTURE_REJECT_TTL]:
-            del rejects[key]
+        prune_rejects(rejects, now)
         self._future_rejects = rejects
         return rejects, stored
 
     async def _save_future_rejects(
         self, rejects: dict[str, datetime], stored: Mapping[str, datetime], now: datetime
     ) -> None:
-        for key in sorted(rejects, key=lambda k: (rejects[k], k))[:-FUTURE_REJECT_MAX]:
-            del rejects[key]
+        prune_rejects(rejects, now)
         if rejects == stored:
             return
         await self.store.set_ingest_state(

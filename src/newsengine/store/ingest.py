@@ -9,10 +9,12 @@ must add Mongo's older entries to that row instead of dropping them.
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Final
 
 FUTURE_REJECTS_KEY: Final = "poller:future_rejects"
+FUTURE_REJECT_TTL: Final = timedelta(days=30)
+FUTURE_REJECT_MAX: Final = 5000
 
 
 def parse_rejects(cursor: str | None) -> dict[str, datetime]:
@@ -21,13 +23,25 @@ def parse_rejects(cursor: str | None) -> dict[str, datetime]:
         return {}
     try:
         raw = json.loads(cursor)
-        return {str(k): datetime.fromisoformat(v) for k, v in raw.items()}
+        rejects = {str(k): datetime.fromisoformat(v) for k, v in raw.items()}
+        if any(t.tzinfo is None for t in rejects.values()):
+            raise ValueError("missing timezone in future-reject cursor")
+        return rejects
     except (TypeError, AttributeError) as exc:
         raise ValueError(f"bad future-reject cursor: {exc}") from exc
 
 
 def dump_rejects(rejects: dict[str, datetime]) -> str:
     return json.dumps({k: rejects[k].isoformat() for k in sorted(rejects)})
+
+
+def prune_rejects(rejects: dict[str, datetime], now: datetime) -> None:
+    """Apply the same bounds during polling, warm-up and outbox replay."""
+    for key in [k for k, seen in rejects.items() if now - seen > FUTURE_REJECT_TTL]:
+        del rejects[key]
+    if len(rejects) > FUTURE_REJECT_MAX:
+        for key in sorted(rejects, key=lambda k: (rejects[k], k))[:-FUTURE_REJECT_MAX]:
+            del rejects[key]
 
 
 def merge_rejects(a: dict[str, datetime], b: dict[str, datetime]) -> dict[str, datetime]:

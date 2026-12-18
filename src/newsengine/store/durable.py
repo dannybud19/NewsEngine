@@ -55,6 +55,7 @@ from newsengine.store.ingest import (
     dump_rejects,
     merge_rejects,
     parse_rejects,
+    prune_rejects,
 )
 from newsengine.store.memory import InMemoryStore, _alert_order
 
@@ -277,6 +278,14 @@ class DurableStore:
         until the warm-up succeeds (O-25). Engine.start never fails because of Mongo."""
         await self.hot.init()
         self._prune_alert_keys(load=True)
+        cached = self.localdb.kv_get(FUTURE_REJECTS_KEY)
+        if cached:
+            try:
+                state = IngestState.model_validate_json(cached)
+            except ValueError:
+                log.warning("store.reject_cache_unreadable")
+            else:
+                await self._cache_rejects(state)
         try:
             await self._connect()
         except Exception as exc:
@@ -306,11 +315,14 @@ class DurableStore:
         list_states = getattr(r, "all_ingest_states", None)
         if list_states is not None:
             for st in await list_states():
-                mine = await self.hot.get_ingest_state(st.key)
-                if mine is None:
+                if st.key == FUTURE_REJECTS_KEY:
+                    await self._cache_rejects(st)
+                elif await self.hot.get_ingest_state(st.key) is None:
                     await self.hot.set_ingest_state(st)
-                elif st.key == FUTURE_REJECTS_KEY:
-                    await self._merge_future_rejects(mine, st)
+        else:
+            rejects = await r.get_ingest_state(FUTURE_REJECTS_KEY)
+            if rejects is not None:
+                await self._cache_rejects(rejects)
         d = await r.latest_digest()
         if d is not None and await self.hot.latest_digest() is None:
             await self.hot.add_digest(d)
@@ -333,16 +345,32 @@ class DurableStore:
         self._warmed = list_states is not None
         log.info("store.warmed", alerts=len(alerts), stories=len(stories), tickers=len(tickers))
 
-    async def _merge_future_rejects(self, mine: IngestState, theirs: IngestState) -> None:
-        """The poller ran before this warm-up (a degraded start) and wrote its own row.
-        Mongo's entries are added to it, so neither side's rejects are lost [O-60(a)]."""
-        try:
-            ours = parse_rejects(mine.cursor)
-            merged = merge_rejects(parse_rejects(theirs.cursor), ours)
-        except ValueError:
-            return
-        if merged != ours:
-            await self.set_ingest_state(mine.model_copy(update={"cursor": dump_rejects(merged)}))
+    async def _cache_rejects(self, incoming: IngestState, *, enqueue: bool = False) -> IngestState:
+        """Each row may have been written without seeing the others. Union sightings before
+        replacing the local copy, even for old pending writes replayed after warm-up."""
+        current = await self.hot.get_ingest_state(FUTURE_REJECTS_KEY)
+        merged: dict[str, datetime] = {}
+        for state in (current, incoming):
+            if state is not None:
+                try:
+                    merged = merge_rejects(merged, parse_rejects(state.cursor))
+                except ValueError:
+                    log.warning("store.reject_cursor_unreadable")
+        prune_rejects(merged, self.clock.now())
+        latest = incoming
+        if (
+            current
+            and current.last_success
+            and (not incoming.last_success or current.last_success > incoming.last_success)
+        ):
+            latest = current
+        row = latest.model_copy(update={"cursor": dump_rejects(merged)})
+        with self.localdb.transaction():
+            self.localdb.kv_set(FUTURE_REJECTS_KEY, row.model_dump_json())
+            if enqueue:
+                self._enqueue("ingest_state", "set_ingest_state", row.model_dump(mode="python"))
+        await self.hot.set_ingest_state(row)
+        return row
 
     async def _retire_old_alert_keys(self, stories: Sequence[Story], cutoff: datetime) -> None:
         """A story still inside the window can have alerted before it (a story that runs for
@@ -434,6 +462,12 @@ class DurableStore:
         data = _dec(raw)
         if op in _MODEL_OPS:
             model = _MODEL_OPS[op][1].model_validate(data)
+            if isinstance(model, IngestState) and model.key == FUTURE_REJECTS_KEY:
+                # Never send an older partial cursor over the union loaded at startup.
+                row = await self._cache_rejects(model)
+                if not hot:
+                    await target.set_ingest_state(row)
+                return
             if hot and isinstance(model, Alert):
                 # Older outboxes may predate local keys or only have the pre-upgrade key.
                 self._remember_alert_key(model)
@@ -796,6 +830,9 @@ class DurableStore:
         return remote
 
     async def set_ingest_state(self, s: IngestState) -> None:
+        if s.key == FUTURE_REJECTS_KEY:
+            await self._cache_rejects(s, enqueue=True)
+            return
         await self.hot.set_ingest_state(s)
         self._enqueue("ingest_state", "set_ingest_state", s.model_dump(mode="python"))
 
