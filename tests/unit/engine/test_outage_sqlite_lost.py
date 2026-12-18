@@ -10,14 +10,18 @@ gets its own id, and no Mongo row is ever rewritten.
 
 from __future__ import annotations
 
+import shutil
 from datetime import datetime
 from pathlib import Path
 
+import httpx
 import pytest
 
 from newsengine.clock import FakeClock
+from newsengine.store.snapshot import SNAPSHOT_FILE
+from tests.fakes.fake_mongo import FakeMongo
 from tests.fakes.market import FakeMarket
-from tests.unit.engine.test_outage_merge import DAYS, SLOW, new_alerts, restart
+from tests.unit.engine.test_outage_merge import DAYS, SLOW, new_alerts, restart, spread
 from tests.unit.engine.test_outage_restart import MIN, Box, mongo_with_nvda_alert
 from tests.unit.store.test_durable import remote_on
 
@@ -148,5 +152,115 @@ async def test_sqlite_lost_twice_in_one_outage_still_holds(tmp_path: Path, how: 
         assert set(rows) <= {prior.id, push.payload["id"]}
         if how == "wipe":
             assert set(rows) == {prior.id, push.payload["id"]}
+    finally:
+        await box.stop()
+
+
+# ------------------------------- round 6: a snapshot older than the last alert, SQLite lost
+class PatchyMarket(FakeMarket):
+    """NVDA quotes fail (HTTP 503 from both providers) until ``nvda_back``; the other
+    tickers keep quoting, so polls succeed with NVDA missing."""
+
+    nvda_back: datetime | None = None
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if self.nvda_back is not None and self.clock.now() < self.nvda_back:
+            query = request.url.query.decode()
+            if "NVDA" in query and request.url.path.endswith(("/quote", "/snapshots")):
+                return httpx.Response(503, json={"error": "scripted outage"})
+        return super().handle(request)
+
+
+@pytest.mark.parametrize(
+    ("day", "pct", "back", "nvda_fails"),
+    spread(
+        DAYS[1:],
+        [4.5, -7.5],
+        [12, 5],
+        [False, True],
+        fast=2,
+        keep={(DAYS[1], -7.5, 12, True), (DAYS[2], 4.5, 5, True)},
+    ),
+)
+async def test_new_sqlite_file_is_unknown_even_with_an_older_snapshot(
+    tmp_path: Path, day: datetime, pct: float, back: int, nvda_fails: bool
+) -> None:
+    """Full reviewer probe A. A healthy run saves a snapshot at 0%, then alerts. The
+    older snapshot is put back, ``local.sqlite3`` is lost and Mongo is down: the snapshot
+    knows no hold and no alert, yet the new file makes NVDA unknown, so the standing move
+    is held until Mongo returns with its row. With NVDA's quote failing at first, the
+    snapshot's 0% is not taken for the first quote either."""
+    clock = FakeClock(day)
+    market = PatchyMarket(clock)
+    market.set_move("NVDA", day, 0.0)
+    market.set_move("NVDA", day + 3 * MIN, pct)
+    fake = FakeMongo()
+    box = Box(tmp_path, fake, clock, market)
+    await box.start()
+    try:
+        await clock.run_until(day + 2.5 * MIN)
+        await box.eng.save_snapshot()
+        shutil.copy(box.state / SNAPSHOT_FILE, tmp_path / "old.json")
+        await clock.run_until(day + 8 * MIN)
+        [first] = new_alerts(await box.events())
+        [row] = await remote_on(fake).alerts()
+        await box.stop()
+        shutil.copy(tmp_path / "old.json", box.state / SNAPSHOT_FILE)
+        box.lose_sqlite()
+        fake.down = True
+        again = clock.now()
+        if nvda_fails:
+            market.nvda_back = again + 2 * MIN
+        await box.start()
+        await clock.run_until(again + 4 * MIN)
+        step = box.eng.gates.rung_of(pct) * (1 if pct > 0 else -1)
+        assert (await box.eng.health())["held_moves"] == {"NVDA": step}
+        await clock.run_until(again + back * MIN)
+        fake.down = False
+        await clock.run_until(again + 20 * MIN)
+        assert await box.store.ping() and box.store.outbox_depth() == box.store.dead == 0
+        assert new_alerts(await box.events()) == [first]
+        assert await remote_on(fake).alerts() == [row]
+        assert (await box.eng.health())["held_moves"] == {}
+    finally:
+        await box.stop()
+
+
+@pytest.mark.parametrize("day", DAYS[1:])
+async def test_third_crossing_after_sqlite_loss_gets_its_own_id(
+    tmp_path: Path, day: datetime
+) -> None:
+    """Full reviewer probe B. Mongo is down from the start with nothing local. NVDA alerts
+    on a raised re-arm counter, the snapshot is saved, the move resets and alerts again on
+    the next counter. The older snapshot is put back and ``local.sqlite3`` is lost: the
+    restored counter is the one the forgotten second alert used, so it is renewed. After
+    another reset the third crossing gets an id of its own, and Mongo keeps what it can
+    still be told (the first from the snapshot, the third) without rewriting a row."""
+    clock = FakeClock(day)
+    market = FakeMarket(clock)
+    for minute, pct in [(0, 0.0), (3, 4.6), (10, 0.0), (14, 4.6), (22, 0.0), (26, 4.6)]:
+        market.set_move("NVDA", day + minute * MIN, pct)
+    fake = FakeMongo()
+    fake.down = True
+    box = Box(tmp_path, fake, clock, market)
+    await box.start()
+    try:
+        await clock.run_until(day + 9 * MIN)
+        await box.eng.save_snapshot()
+        shutil.copy(box.state / SNAPSHOT_FILE, tmp_path / "old.json")
+        await clock.run_until(day + 20 * MIN)
+        assert len(new_alerts(await box.events())) == 2
+        await box.stop()
+        shutil.copy(tmp_path / "old.json", box.state / SNAPSHOT_FILE)
+        box.lose_sqlite()
+        await box.start()
+        await clock.run_until(day + 35 * MIN)
+        ids = [e.payload["id"] for e in new_alerts(await box.events())]
+        assert len(ids) == 3 and len(set(ids)) == 3
+        fake.down = False
+        await clock.run_until(day + 40 * MIN)
+        assert await box.store.ping() and box.store.outbox_depth() == box.store.dead == 0
+        assert [e.payload["id"] for e in new_alerts(await box.events())] == ids
+        assert {a.id for a in await remote_on(fake).alerts()} == {ids[0], ids[2]}
     finally:
         await box.stop()

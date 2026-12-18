@@ -18,34 +18,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 
 from newsengine.clock import FakeClock
 from newsengine.models import Alert
 from newsengine.store.snapshot import SNAPSHOT_FILE
 from tests.fakes.fake_mongo import FakeMongo
-from tests.fakes.market import FakeMarket
 from tests.unit.engine.test_outage_merge import DAYS, HOW_NAMES, new_alerts, restart, spread
 from tests.unit.engine.test_outage_restart import MIN, Box, mongo_with_nvda_alert
-from tests.unit.engine.test_outage_sqlite_lost import market_at
+from tests.unit.engine.test_outage_sqlite_lost import PatchyMarket, market_at
 from tests.unit.store.test_durable import remote_on
 
 MOVE = 7.5  # past the 7% step: always an interrupt, so each push is one "alert" event
-
-
-class PatchyMarket(FakeMarket):
-    """NVDA quotes fail (HTTP 503 from both providers) until ``nvda_back``; the other
-    tickers keep quoting, so polls succeed with NVDA missing."""
-
-    nvda_back: datetime | None = None
-
-    def handle(self, request: httpx.Request) -> httpx.Response:
-        if self.nvda_back is not None and self.clock.now() < self.nvda_back:
-            query = request.url.query.decode()
-            if "NVDA" in query and request.url.path.endswith(("/quote", "/snapshots")):
-                return httpx.Response(503, json={"error": "scripted outage"})
-        return super().handle(request)
 
 
 class Watch:

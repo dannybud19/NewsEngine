@@ -55,16 +55,14 @@ async def test_without_a_reset_recovery_never_repeats_the_stored_alert(
         rows = {a.id: a for a in await remote_on(fake).alerts()}
         assert rows[prior.id] == prior  # never rewritten
         if dip is not None and how == "crash_wipe":
-            # Nothing local survived: this is a first start whose first quote (+3.2%) is
-            # under every step, so nothing is held [D-24] and the 2.5% digest row is new.
+            # Nothing local survived: this is a first start whose first quote is +3.2%.
+            # That is under the first step but not under the re-arm level, so (as in
+            # normal running) it is no reset: the 4% step is held [D-24] and the return
+            # to +4.6% is not alerted again, whenever Mongo returns. Until round 6 this
+            # case expected a second alert under a new id when Mongo was still away.
             del rows[prior.id]
-            pushes = new_alerts(await box.events())
-            if recover_s > 700:  # Mongo still away at publication: a new, distinct id
-                [push] = pushes
-                assert rows.pop(push.payload["id"]).ladder_level == 4
-            else:  # history arrived first: the stored alert covers the crossing
-                assert pushes == []
-            assert [a.ladder_level for a in rows.values()] == [0][: len(rows)]
+            assert new_alerts(await box.events()) == []
+            assert [a.ladder_level for a in rows.values()] == [0][: len(rows)]  # digest row
         else:
             assert await box.events() == []
             assert list(rows) == [prior.id]

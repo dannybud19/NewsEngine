@@ -1037,7 +1037,11 @@ class Engine:
             if move is None or state.ref_provisional:
                 continue
             if baseline is None:
+                # At or over the re-arm level is not a reset in normal running either: a
+                # step alerted before the loss may still stand, so the first one is held.
                 rung = self.gates.rung_of(move)
+                if not rung and abs(move) >= self.gates.rearm:
+                    rung = self.gates.first_rung
                 if rung:
                     self._initial_moves[sym] = rung if move > 0 else -rung
                     log.warning(
