@@ -167,6 +167,7 @@ class Engine:
         summary_service: SummaryService,
         embedder: Embedder,
         snapshot: Snapshot | None,
+        record: bool = False,
         heartbeat_tick: float = 5.0,
         heartbeat_gap: float = 30.0,
     ) -> None:
@@ -178,6 +179,7 @@ class Engine:
         self.event_log = event_log
         self.providers = providers
         self.snapshot = snapshot
+        self.record = record
         self.symbols = list(settings.symbols)
         self.quiet = QuietHours(settings.quiet_hours)
         self.bus = EventBus(event_log, clock)
@@ -354,6 +356,7 @@ class Engine:
             providers=provs,
             summary_service=service,
             embedder=embedder or make_embedder(settings.clustering),
+            record=settings.app.record if record is None else record,
             snapshot=Snapshot(state / SNAPSHOT_FILE, clock) if state is not None else None,
             heartbeat_tick=heartbeat_tick,
         )
@@ -1086,6 +1089,32 @@ class Engine:
             await self._nap_until(self.clock.now() + every)
             await self.save_snapshot()
 
+    def _prune_recordings(self, today: date) -> None:
+        """Remove only provider files in expired UTC day directories [D-12, D-14]."""
+        root = Path(self.settings.app.recordings_dir)
+        if not root.is_dir():
+            return
+        cutoff = today - timedelta(days=self.settings.retention.recordings_days)
+        for folder in root.iterdir():
+            try:
+                day = date.fromisoformat(folder.name)
+            except ValueError:
+                continue
+            if day.isoformat() != folder.name or day >= cutoff or folder.is_symlink():
+                continue
+            if not folder.is_dir():
+                continue
+            removed = False
+            for path in folder.iterdir():
+                name = path.name.removesuffix(".gz")
+                if not name.endswith(".jsonl") or name.removesuffix(".jsonl") not in PROVIDER_HOSTS:
+                    continue
+                if path.is_file() and not path.is_symlink():
+                    path.unlink()
+                    removed = True
+            if removed and not any(folder.iterdir()):
+                folder.rmdir()
+
     async def _retention_loop(self) -> None:
         """Retention at start and every ``retention.interval_min`` (ARCH 15, D-12). A failed
         run is logged and retried next time; rollups and compaction catch up by design."""
@@ -1095,6 +1124,11 @@ class Engine:
                 await self.retention.run(self.clock.now())
             except Exception as exc:
                 log.warning("retention.failed", error=type(exc).__name__, detail=str(exc)[:200])
+            if self.record:
+                try:
+                    self._prune_recordings(self.clock.now().date())
+                except OSError as exc:
+                    log.warning("recordings.prune_failed", error=type(exc).__name__)
             await self._nap_until(self.clock.now() + every)
 
     # ================================================================ health

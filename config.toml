@@ -154,5 +154,6 @@ host = "127.0.0.1"
 port = 8787
 
 [retention]            # D-12
+recordings_days = 14  # raw provider recordings, by UTC day
 enabled = true
 interval_min = 15

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -287,3 +288,32 @@ async def test_watermark_waits_for_mongo() -> None:
     assert st is not None and st.watermark == clock.now()
     assert len([d for d in fake.db()["price_bars"].docs.values() if d["res"] == "1m"]) == 10
     db.close()
+
+
+@pytest.mark.parametrize("age", [14, 3])
+async def test_engine_prunes_only_expired_raw_recordings(tmp_path: Path, age: int) -> None:
+    from tests.fakes.market import FakeMarket, engine_settings, make_engine
+
+    clock = FakeClock(T0)
+    root = tmp_path / "recordings"
+    cutoff = T0.date() - timedelta(days=age)
+    expired = root / (cutoff - timedelta(days=1)).isoformat()
+    keep = root / cutoff.isoformat()
+    for folder in (expired, keep, root / "fixture-day"):
+        folder.mkdir(parents=True)
+        (folder / "edgar.jsonl").touch()
+    (expired / "alpaca.jsonl.gz").touch()
+    (expired / "summaries.jsonl").touch()
+    (expired / "notes.txt").touch()
+    (root / "2020-01-01").symlink_to(keep, target_is_directory=True)
+    cfg = engine_settings(
+        app={"record": True, "recordings_dir": str(root)},
+        retention={} if age == 14 else {"recordings_days": age},
+    )
+    eng = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    await eng.start()
+    await clock.run_until(T0 + timedelta(minutes=1))
+    assert sorted(p.name for p in expired.iterdir()) == ["notes.txt", "summaries.jsonl"]
+    assert (root / "fixture-day" / "edgar.jsonl").exists()
+    assert (keep / "edgar.jsonl").exists()
+    await eng.stop()
