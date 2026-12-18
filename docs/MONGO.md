@@ -73,7 +73,24 @@ Try the outage path by hand: `docker stop ne-mongo`, watch `/health` go to
 `mongo_degraded` with a growing `outbox_depth` while `/state` and `/alerts` keep answering,
 then `docker start ne-mongo` and watch the depth drain to 0.
 
+### Engine inside Docker
+
+Use Docker Compose 2.24+ for the optional `env_file.required` setting. Inside the engine
+container, `localhost` points to the container itself. For MongoDB published on the laptop,
+set this in the engine's `.env` on Docker Desktop (keep the localhost URI for host commands).
+
+```
+MONGODB_URI=mongodb://host.docker.internal:27017/?directConnection=true
+```
+
+On native Linux, add `host.docker.internal:host-gateway` under the service's `extra_hosts`
+if Docker does not resolve the hostname.
+
 ## 2. Atlas (the real thing)
+
+In Atlas Network Access, check the **IP Access List** for the laptop's current public IP,
+including after a VPN or network change. Atlas can pause an idle free cluster. If it is
+paused, resume it in Atlas and wait for it to become available before running setup.
 
 1. Atlas: create a database user and add your laptop's IP to the access list.
 2. Put the `mongodb+srv://...` string in `.env` as `MONGODB_URI` (never in config.toml).
@@ -112,8 +129,47 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   `state/local.sqlite3` so it never blocks the queue. `/health` shows `dead_letters`;
   inspect with `sqlite3 state/local.sqlite3 'select op, error from outbox_dead'`, fix the
   cause, then `python -m newsengine db replay-dead` puts them back in the queue.
-- The connect at start (index check + loading the last 72 h into memory) has its own,
-  longer limit, `storage.init_timeout_s` (60 s); if it fails, the engine starts degraded
-  and retries it with backoff.
+- The API serves local data immediately. Mongo retries, loading the last 72 h and seeding
+  closes share one startup budget, `storage.init_timeout_s` (60 s by default). If Mongo
+  is still unavailable, polling and alerts start with the snapshot, local event log,
+  recent SQLite alert rows and pending writes. Check the store and pollers in `/health`.
+- With no local price history, the first dated move may already have alerted. While
+  Mongo is down, the engine holds that price-only step until a live reset or
+  reconciliation (a change of sign alone is not a reset, as in normal running). `/health` lists it under `held_moves` (ticker and signed ladder step)
+  and the log has `engine.initial_move_held`. The hold is saved in `state/local.sqlite3`,
+  so restarts during the outage keep it. New crossings, higher steps and news use the
+  usual gates. An alert made before Mongo history is read gets its own key (a raised
+  re-arm counter), so it is stored next to any earlier alert, never over it. A step
+  that the SQLite alert cache shows as already sent stays sent until the move really
+  drops under the re-arm level; a drop seen during the outage is saved in SQLite and
+  still counts after Mongo history is read (owner decision D-24 for the hold). When
+  Mongo returns with the alert for a held move, the hold ends. When it returns without
+  one, the hold stays in `held_moves` until a live quote under the re-arm level: the
+  alert may have been sent by a run whose local files are gone. A price only resets
+  steps that fired before its own date, so a snapshot or stale price never re-arms a
+  later alert, and a Mongo row from before a reset does not end the hold. An alert that the snapshot, event log or SQLite cache
+  knows and Mongo lacks is queued for Mongo at start and on recovery. If
+  `state/local.sqlite3` itself is lost during the outage, the new file cannot vouch for
+  what was sent, so every ticker starts with unknown history again even when the
+  snapshot survived: a standing move is held and a new crossing gets a new key. Delivered
+  and held state is put together in one place at every start and recovery: delivered
+  steps are the union of the snapshot, event log, SQLite cache and Mongo, and a hold is
+  the highest level that SQLite or the snapshot's copy has, so a missing source never
+  lowers one. A reset saved in SQLite still ends an older copy of a hold. History is
+  known when Mongo answers or the SQLite file has seen Mongo history; a missing
+  snapshot alone changes nothing, and a step above every delivered one alerts as usual.
+  The local alert cache is trimmed and the hot window evicted only after Mongo has been
+  compared with every local alert, however old, so an alert Mongo lacks is written
+  before it can be dropped. Two more
+  starts are treated the same way on purpose, because the file cannot prove what was
+  sent: the first start after upgrading from a version without the history mark, if
+  Mongo is down at that moment, and a restart during an outage after the session day
+  has changed. Both clear on the first start or recovery that reaches Mongo, except for
+  a move already standing with no Mongo row, which waits for a live reset (D-24). A
+  first quote under the first step but at or over the re-arm level holds the first
+  step, since such a move has not reset. A failed
+  or timed-out seed query does not extend the startup budget. The outbox
+  retries with backoff. On recovery it merges prices, watermarks and alert history,
+  rebuilds the gates and checks pending digest items before draining queued writes.
 - A missing or failing vector index is checked again every 10 minutes, so creating it
   while the engine runs is picked up without a restart.

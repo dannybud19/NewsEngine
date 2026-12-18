@@ -19,6 +19,7 @@ import json
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -265,6 +266,7 @@ def make_engine(
     state_dir: Any = None,
     summariser: Any = None,
     event_log: Any = None,
+    localdb: Any = None,
 ) -> Any:
     """A full Engine on the fake market: in-memory store, memory event log, the lexical
     embedder and the scripted FakeSummariser."""
@@ -274,8 +276,16 @@ def make_engine(
     from newsengine.store.memory import InMemoryStore
     from newsengine.summarise import FakeSummariser
 
+    cfg = cfg or engine_settings()
+    # Serve-mode retention runs even with capture off. A relative directory (the default,
+    # or the one config.toml sets when tests run from the repo root) would resolve to the
+    # owner's real recordings, so it moves inside the test's temporary state tree.
+    # Retention fixtures pass an absolute temporary path, which is kept.
+    if state_dir is not None and not Path(cfg.app.recordings_dir).is_absolute():
+        app = cfg.app.model_copy(update={"recordings_dir": str(Path(state_dir) / "recordings")})
+        cfg = cfg.model_copy(update={"app": app})
     return Engine.build(
-        cfg or engine_settings(),
+        cfg,
         clock,
         store if store is not None else InMemoryStore(),
         transport=market.transport,
@@ -283,6 +293,7 @@ def make_engine(
         embedder=HashingEmbedder(),
         event_log=event_log or MemoryEventLog(),
         state_dir=state_dir,
+        localdb=localdb,
     )
 
 

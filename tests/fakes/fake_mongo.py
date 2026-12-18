@@ -215,22 +215,42 @@ class FakeCollection:
     created: bool = False
     options: dict[str, Any] = field(default_factory=dict)
     _auto_id: int = 0
+    # unique index name -> {key tuple: _id}; kept in step with ``docs`` so the duplicate
+    # check is O(1) instead of a scan of the collection per write (test speed, H2)
+    _uniq: dict[str, dict[tuple[str, ...], Any]] = field(default_factory=dict)
 
     # ------------------------------------------------------------ helpers
     def _log(self, op: str, **args: Any) -> None:
         self.server.check(op, self.name)
         self.server.calls.append((op, self.name, args))
 
+    @staticmethod
+    def _ukey(doc: Mapping[str, Any], keys: list[tuple[str, int]]) -> tuple[str, ...]:
+        return tuple(repr(get_path(doc, p)) for p, _ in keys)
+
+    def _unique_indexes(self) -> list[tuple[str, list[tuple[str, int]]]]:
+        return [(n, k) for n, (k, o) in self.indexes.items() if o.get("unique")]
+
     def _check_unique(self, doc: Mapping[str, Any], skip_id: Any = _MISSING) -> None:
-        for name, (keys, opts) in self.indexes.items():
-            if not opts.get("unique"):
-                continue
-            key = tuple(repr(get_path(doc, p)) for p, _ in keys)
-            for other_id, other in self.docs.items():
-                if other_id == skip_id:
-                    continue
-                if tuple(repr(get_path(other, p)) for p, _ in keys) == key:
-                    raise DuplicateKeyError(f"E11000 duplicate key {name} {key}", 11000)
+        for name, keys in self._unique_indexes():
+            other_id = self._uniq.get(name, {}).get(self._ukey(doc, keys), _MISSING)
+            if other_id is not _MISSING and other_id != skip_id:
+                key = self._ukey(doc, keys)
+                raise DuplicateKeyError(f"E11000 duplicate key {name} {key}", 11000)
+
+    def _unindex(self, doc_id: Any) -> None:
+        old = self.docs.get(doc_id)
+        if old is None:
+            return
+        for name, keys in self._unique_indexes():
+            m = self._uniq.get(name, {})
+            k = self._ukey(old, keys)
+            if m.get(k, _MISSING) == doc_id:
+                del m[k]
+
+    def _index(self, doc: Mapping[str, Any]) -> None:
+        for name, keys in self._unique_indexes():
+            self._uniq.setdefault(name, {})[self._ukey(doc, keys)] = doc["_id"]
 
     def _validate(self, doc: Mapping[str, Any]) -> None:
         missing = [f for f in self.required if f not in doc]
@@ -247,10 +267,15 @@ class FakeCollection:
                 raise DuplicateKeyError(f"E11000 duplicate key _id {stored['_id']}", 11000)
             self._check_unique(stored, skip_id)
             self._validate(stored)
+        self._unindex(stored["_id"])
         self.docs[stored["_id"]] = stored
+        self._index(stored)
         return stored["_id"]
 
     def _find(self, query: Mapping[str, Any]) -> list[dict[str, Any]]:
+        if len(query) == 1 and "_id" in query and not isinstance(query["_id"], Mapping):
+            d = self.docs.get(query["_id"])  # primary-key lookup, like the server
+            return [d] if d is not None else []
         return [d for d in self.docs.values() if matches(d, query)]
 
     # ------------------------------------------------------------ index admin
@@ -261,6 +286,13 @@ class FakeCollection:
         if old is not None and (old[0] != list(keys) or old[1] != opts):
             raise OperationFailure(f"index {name} exists with different options", 85)
         self.indexes[name] = (list(keys), dict(opts))
+        if opts.get("unique"):
+            m = self._uniq.setdefault(name, {})
+            for d in self.docs.values():
+                k = self._ukey(d, list(keys))
+                if k in m and m[k] != d["_id"]:
+                    raise DuplicateKeyError(f"E11000 duplicate key {name} {k}", 11000)
+                m[k] = d["_id"]
         return str(name)
 
     async def index_information(self) -> dict[str, Any]:
@@ -343,6 +375,7 @@ class FakeCollection:
         self._log("delete_many", filter=dict(query))
         found = self._find(query)
         for d in found:
+            self._unindex(d["_id"])
             del self.docs[d["_id"]]
         return Result(deleted_count=len(found))
 

@@ -78,7 +78,8 @@ async def test_run_periodic_runs_on_cadence_and_sleeps_through_close() -> None:
     task = asyncio.ensure_future(
         run_periodic(clock, job, Cadence.price(), CAL, rng=random.Random(3), max_runs=4)
     )
-    await clock.run_until(datetime(2026, 12, 28, 4, 10, tzinfo=NY))
+    # Only one task and a synchronous callback body. One idle yield per 5 s chunk suffices.
+    await clock.run_until(datetime(2026, 12, 28, 4, 10, tzinfo=NY), quiet_rounds=1)
     assert task.result() == 4
     ny = [r.astimezone(NY) for r in runs]
     assert ny[0] == datetime(2026, 12, 24, 16, 58, tzinfo=NY)

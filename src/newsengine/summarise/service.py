@@ -32,6 +32,7 @@ import structlog
 from newsengine.clock import Clock
 from newsengine.config import Settings
 from newsengine.localdb import LocalDB
+from newsengine.recording.recorder import Recorder
 from newsengine.reliability.breaker import CircuitBreaker
 from newsengine.summarise.base import (
     GuardFailure,
@@ -82,6 +83,7 @@ class SummaryService:
         *,
         hard_timeout_s: float = 45.0,
         disabled_reason: str | None = None,
+        recorder: Recorder | None = None,
     ) -> None:
         self.primary = primary
         self.fallback = fallback
@@ -92,19 +94,24 @@ class SummaryService:
         self.deadline_s = deadline_s
         self.hard_timeout_s = hard_timeout_s
         self.disabled_reason = disabled_reason or (None if primary is not None else "no_primary")
+        self.recorder = recorder
         self.api_calls = 0
+        self.unsummarised_fallbacks = 0
         self._pending: dict[Key, asyncio.Task[tuple[SummaryResult | None, tuple[str, ...]]]] = {}
 
     # ------------------------------------------------------------ public
     async def summarise(self, req: SummaryRequest) -> SummaryResult:
         """A reason for ``req`` within ``deadline_s``. Never raises."""
         try:
-            return await self._summarise(req)
+            result = await self._summarise(req)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # last line of defence: an alert must still ship
             _log.exception("summariser_internal_error", story_id=req.story_id)
-            return self.fallback.build(req, errors=(f"internal:{type(exc).__name__}",))
+            result = self.fallback.build(req, errors=(f"internal:{type(exc).__name__}",))
+        if not result.is_model_output:
+            self.unsummarised_fallbacks += 1
+        return result
 
     async def late_result(self, req: SummaryRequest) -> SummaryResult | None:
         """After a deadline miss: wait for the call still running (bounded by the hard timeout)
@@ -127,6 +134,7 @@ class SummaryService:
     async def _summarise(self, req: SummaryRequest) -> SummaryResult:
         hit = self.cache.lookup(req, self.clock.now())
         if hit is not None:
+            self._record(req, hit)  # may be a new day or story version
             return hit
         if self.primary is None or self.disabled_reason is not None:
             return self._fallback(req, f"disabled:{self.disabled_reason or 'no_primary'}")
@@ -201,6 +209,8 @@ class SummaryService:
                     update={"created_at": self.clock.now(), "errors": (*errors, *res.errors)}
                 )
                 self.cache.put(req.story_id, req.story_version, res, self.clock.now())
+                # Record here so late model replies are available for replay too.
+                self._record(req, res)
                 return res, ()
             self._settle(reservation, err.usage)
             errors.append(f"{err.code}:{err.detail}")
@@ -216,6 +226,21 @@ class SummaryService:
                 self._on_failure(err, req)
                 return None, tuple(errors)
         return None, tuple(errors)  # pragma: no cover (loop always returns)
+
+    def _record(self, req: SummaryRequest, result: SummaryResult) -> None:
+        if self.recorder is None or not result.is_model_output:
+            return
+        try:
+            self.recorder.append(
+                req.as_of,
+                {
+                    "story_id": req.story_id,
+                    "story_version": req.story_version,
+                    "result": result.model_dump(mode="json", exclude={"errors"}),
+                },
+            )
+        except OSError as exc:
+            _log.warning("summary_recording_failed", error=type(exc).__name__)
 
     def _settle(self, reservation: Reservation | None, usage: Usage | None) -> None:
         if self.budget is not None and reservation is not None:
@@ -250,6 +275,7 @@ def build_summary_service(
     localdb: LocalDB,
     *,
     client: object | None = None,
+    record: bool = False,
     summariser: Summariser | None = None,
 ) -> SummaryService:
     """Wire the live stack. No key (or ``summariser.enabled=false``) means fallback only, one
@@ -269,6 +295,7 @@ def build_summary_service(
             primary = ClaudeSummariser(cfg, client, api_key=key, clock=clock)
     return SummaryService(
         primary=primary,
+        recorder=Recorder.from_settings(settings, clock, "summaries") if record else None,
         fallback=HeadlineFallbackSummariser(max_words=cfg.max_words, clock=clock),
         cache=SummaryCache(localdb, resummarise_after=timedelta(minutes=cfg.resummarise_after_min)),
         budget=BudgetGuard(localdb, clock, cfg),

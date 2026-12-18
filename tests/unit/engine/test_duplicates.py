@@ -85,6 +85,7 @@ async def test_wake_with_persisting_move_no_refire() -> None:
     await eng.stop()
 
 
+@pytest.mark.slow
 async def test_earnings_after_hours_into_premarket() -> None:
     """Fixture day MSFT: ``alert_deferred`` at 21:3x UK, one digest item at 09:00 UK, no
     interrupt at 04:00 ET with +6% pre-market against the pre-earnings close [O-41]."""

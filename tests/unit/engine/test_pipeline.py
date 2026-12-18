@@ -35,6 +35,7 @@ def _pushes(run: fixture_day.DayRun) -> list[tuple[str, str, tuple[str, ...]]]:
     ]
 
 
+@pytest.mark.slow
 async def test_fixture_day_end_to_end() -> None:
     run = await fixture_day.cached_day()
     assert run.misses == 0  # every request the engine made was in the recordings
@@ -98,6 +99,7 @@ def _canon(run: fixture_day.DayRun) -> list[Any]:
     return [events, rows]
 
 
+@pytest.mark.slow
 async def test_fixture_day_deterministic() -> None:
     a = await fixture_day.replay_day(until=et(*D1, 17, 0))
     b = await fixture_day.replay_day(until=et(*D1, 17, 0))
@@ -148,13 +150,31 @@ async def test_summary_sweeper_patches_unsummarised() -> None:
     alerts = await bus_events(eng, "alert")
     assert len(alerts) == 1
     first = alerts[0].payload
+    assert first["seq"] == alerts[0].seq
     assert first["reason_status"] == ReasonStatus.UNSUMMARISED.value  # headline fallback
     summariser.mode = "ok"  # the API is back
     await clock.run_until(et(*D1, 10, 10))  # breaker cooldown (5 min) + sweeper period
     updated = await bus_events(eng, "alert_updated")
     assert len(updated) == 1
     u = updated[0].payload
+    assert u["seq"] == first["seq"]  # the alert cursor survives reason updates
     assert u["id"] == first["id"] and u["reason_status"] == ReasonStatus.SUMMARISED.value
     stored = next(a for a in await eng.store.alerts(limit=10) if a.id == first["id"])
     assert stored.reason_status is ReasonStatus.SUMMARISED and stored.seq == alerts[0].seq
+    await eng.stop()
+
+
+async def test_start_warns_about_hashing_even_when_explicitly_selected() -> None:
+    from structlog.testing import capture_logs
+
+    clock = FakeClock(et(*D1, 9, 40))
+    eng = make_engine(clock, FakeMarket(clock))
+    with capture_logs() as logs:
+        await eng.start()
+    assert any(
+        row["log_level"] == "warning"
+        and row.get("embedder") == "hashing"
+        and "ML=1" in row.get("action", "")
+        for row in logs
+    )
     await eng.stop()

@@ -286,6 +286,7 @@ class ApiSettings(_Section):
 
 
 class RetentionSettings(_Section):
+    recordings_days: int = Field(default=14, ge=1)
     enabled: bool = True
     interval_min: int = 15
 

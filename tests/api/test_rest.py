@@ -285,7 +285,11 @@ async def test_events_endpoint_lists_bus_events(news_engine: Engine) -> None:
     assert gap.status_code == 410
 
 
-async def test_lifespan_builds_and_stops_engine(clean_env: Path) -> None:
+async def test_lifespan_builds_and_stops_engine(
+    clean_env: Path, respx_mock: respx.MockRouter
+) -> None:
+    # Keyless RSS polls can start as soon as the lifespan yields. Keep them offline.
+    respx_mock.route().mock(side_effect=httpx.ConnectError("offline"))
     cfg = Settings(_env_file=None, app={"state_dir": str(clean_env / "state")})  # type: ignore[call-arg]
     app = create_app(cfg, clock=FakeClock(START), store=InMemoryStore())
     async with LifespanManager(app):
@@ -318,3 +322,60 @@ async def test_empty_digest_says_why() -> None:
     body = d.json()
     assert body["items"] == [] and "already pushed" in body["note"]
     await eng.stop()
+
+
+async def test_health_tracks_summary_fallbacks_and_active_embedder() -> None:
+    from newsengine.cluster.embedder import MiniLMEmbedder
+    from newsengine.summarise.base import SummaryRequest
+
+    clock, _, eng = await _running(minutes=1)
+    svc = eng.summary_service
+    async with _client(eng) as client:
+        before = (await client.get("/health")).json()
+        assert before["embedder"] == "hashing"
+        assert before["summariser"]["unsummarised_fallbacks"] == 0
+        eng.clusterer.embedder = MiniLMEmbedder()
+        svc.breaker.trip(retry_after=60)
+        req = SummaryRequest(
+            ticker="NVDA",
+            company="Nvidia",
+            session=Session.REGULAR,
+            as_of=clock.now(),
+            story_id="test",
+            story_version="one",
+        )
+        await svc.summarise(req)
+        after = (await client.get("/health")).json()
+        assert after["embedder"] == "minilm"
+        summary = after["summariser"]
+        assert summary["unsummarised_fallbacks"] == 1
+        assert summary["breaker"] == "open"
+        assert summary["spend_today_usd"] == 0
+    await eng.stop()
+
+
+async def test_placeholder_edgar_contact_blocks_polling_and_explains_why() -> None:
+    from dotenv import dotenv_values
+
+    from newsengine.cli import enabled_providers
+    from tests.conftest import REPO_ROOT
+
+    ua = dotenv_values(REPO_ROOT / ".env.example")["SEC_USER_AGENT"]
+    assert ua
+    cfg = engine_settings(sec_user_agent=ua, providers={"news": {"primaries": ["edgar"]}})
+    clock = FakeClock(START)
+    market = FakeMarket(clock)
+    eng = make_engine(clock, market, cfg=cfg)
+    await eng.start()
+    await clock.run_until(START + timedelta(minutes=5))
+    async with _client(eng) as client:
+        health = (await client.get("/health")).json()
+    await eng.stop()
+    assert market.requests and not any("sec.gov" in req.url.host for req in market.requests)
+    assert not enabled_providers(cfg)["news"]["edgar"]
+    status = next(p for p in health["providers"] if p["name"] == "edgar")
+    assert not status["enabled"]
+    assert (
+        "SEC_USER_AGENT" in status["disabled_reason"] and "placeholder" in status["disabled_reason"]
+    )
+    assert ua not in str(health)

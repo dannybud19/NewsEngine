@@ -52,7 +52,9 @@ def _service() -> dict[str, Any]:
 
 def test_compose_publishes_localhost_only() -> None:
     svc = _service()
-    assert svc["ports"] == ["127.0.0.1:8787:8787"]  # O-29: never the host's LAN
+    assert svc["ports"] == [
+        "127.0.0.1:${NE_API__PORT:-8787}:${NE_API__PORT:-8787}"
+    ]  # O-29: never the host's LAN
     assert svc["environment"]["NE_API__HOST"] == "0.0.0.0"
     assert svc["restart"] == "unless-stopped"
     assert {"path": ".env", "required": False} in svc["env_file"]
@@ -85,7 +87,7 @@ def test_dockerfile_non_root_healthcheck_and_base() -> None:
     users = [rest for op, rest in ins if op == "USER"]
     assert users and users[-1].split(":")[0] not in ("root", "0")
     health = [rest for op, rest in ins if op == "HEALTHCHECK"]
-    assert len(health) == 1 and "http://127.0.0.1:8787/healthz" in health[0]
+    assert len(health) == 1 and "http://127.0.0.1:{load_settings().api.port}/healthz" in health[0]
     assert any(op == "EXPOSE" and rest == "8787" for op, rest in ins)
     vols = " ".join(rest for op, rest in ins if op == "VOLUME")
     assert "/app/state" in vols and "/app/data" in vols
@@ -116,3 +118,31 @@ def test_env_example_has_no_values_for_secrets() -> None:
         assert name in SECRET_ENV, name
         if name != "SEC_USER_AGENT":  # a placeholder, not a value
             assert value == "", f"{name} must be empty in .env.example"
+
+
+def test_mongo_guide_distinguishes_container_and_host() -> None:
+    guide = (REPO_ROOT / "docs/MONGO.md").read_text()
+    assert "MONGODB_URI=mongodb://localhost:27017/?directConnection=true" in guide
+    assert "MONGODB_URI=mongodb://host.docker.internal:27017/?directConnection=true" in guide
+    assert "Compose 2.24+" in guide  # env_file.required
+    assert "IP Access List" in guide
+    assert "pause" in guide and "resume" in guide
+
+
+def test_healthchecks_follow_server_port(monkeypatch: Any) -> None:
+    from unittest.mock import patch
+
+    health = next(rest for op, rest in _instructions() if op == "HEALTHCHECK")
+    image = yaml.safe_load(health.split("CMD ", 1)[1])
+    compose = _service()["healthcheck"]["test"][1:]
+    for port in (8787, 9991):
+        monkeypatch.setenv("NE_API__PORT", str(port))
+        for argv in (image, compose):
+            assert argv[:2] == ["python", "-c"]
+            with patch("urllib.request.urlopen") as urlopen:
+                urlopen.return_value.status = 200
+                try:
+                    exec(argv[2], {})
+                except SystemExit as exc:
+                    assert exc.code == 0
+                urlopen.assert_called_once_with(f"http://127.0.0.1:{port}/healthz", timeout=4)

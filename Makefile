@@ -5,13 +5,15 @@ BIN    := $(VENV)/bin
 PY     := $(BIN)/python
 UV     := $(shell command -v uv 2>/dev/null || echo $(HOME)/.local/bin/uv)
 
-.PHONY: install lint format typecheck test test-integration check secrets run demo replay-demo compare-demo feed docker-lint clean
+.PHONY: install lint format typecheck test test-fast test-integration check check-all secrets run demo replay-demo compare-demo feed docker-lint clean
 
 install:
 	@if [ -x "$(UV)" ]; then \
-		$(UV) venv $(VENV) && $(UV) pip install --python $(PY) -e ".[dev]"; \
+		[ -x "$(PY)" ] || "$(UV)" venv "$(VENV)" || exit 1; \
+		"$(UV)" pip install --python "$(PY)" -e ".[dev]"; \
 	else \
-		python3 -m venv $(VENV) && $(PY) -m pip install -U pip && $(PY) -m pip install -e ".[dev]"; \
+		[ -x "$(PY)" ] || python3 -m venv "$(VENV)" || exit 1; \
+		"$(PY)" -m pip install -U pip && "$(PY)" -m pip install -e ".[dev]"; \
 	fi
 
 lint:
@@ -27,8 +29,10 @@ typecheck:
 
 # Unit + contract(memory) tests, sockets disabled (D-23). Integration tests run separately
 # with loopback only; exit code 5 (no tests collected) is fine until P8 adds some.
-test:
-	$(BIN)/pytest -q -m "not integration" --disable-socket --allow-unix-socket \
+# Keep each module together so replay tests can share their cached day.
+TEST_WORKERS ?= 4
+test test-fast:
+	$(BIN)/pytest -q -n $(TEST_WORKERS) --dist loadfile -m "$(TEST_FILTER)" --disable-socket --allow-unix-socket \
 		--cov=newsengine --cov-report=term --cov-fail-under=85
 	$(MAKE) test-integration
 
@@ -36,7 +40,14 @@ test-integration:
 	$(BIN)/pytest -q -m integration --allow-unix-socket --allow-hosts=127.0.0.1 -p no:cacheprovider \
 		|| [ $$? -eq 5 ]
 
-check: lint typecheck test
+TEST_FILTER := not integration
+# Keep full-day fake-clock simulations and the 60-day retention run in check-all.
+test-fast: TEST_FILTER := not integration and not slow
+check: lint
+	$(MAKE) -j2 typecheck test-fast
+
+check-all: lint
+	$(MAKE) -j2 typecheck test
 
 secrets:
 	$(PY) scripts/check_secrets.py
@@ -65,7 +76,8 @@ feed:
 # `docker compose up -d --build` on the laptop.
 docker-lint:
 	@if [ -x "$(BIN)/hadolint" ]; then $(BIN)/hadolint Dockerfile; \
-	else $(UV) tool run --from hadolint-bin hadolint Dockerfile; fi
+	elif command -v hadolint >/dev/null 2>&1; then hadolint Dockerfile; \
+	else echo "Skipping Dockerfile lint: install hadolint in $(BIN) or on PATH."; fi
 
 clean:
 	rm -rf .pytest_cache .mypy_cache .ruff_cache .coverage htmlcov

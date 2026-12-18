@@ -43,7 +43,7 @@ def engine() -> Iterator[Engine]:
 
 
 def _client(eng: Engine) -> httpx.AsyncClient:
-    app = create_app(eng.settings, engine=eng)
+    app = create_app(eng.settings, engine=eng, test_mode=True)
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ne")
 
 
@@ -382,3 +382,52 @@ def _views(engine: Engine) -> Any:
 
 async def _collect(gen: AsyncIterator[Frame]) -> list[Frame]:
     return [f async for f in gen]
+
+
+@pytest.mark.parametrize("disconnected", [True, False])
+async def test_broken_stream_resource_only_silenced_after_disconnect(
+    engine: Engine, disconnected: bool
+) -> None:
+    import anyio
+
+    app = create_app(engine.settings, engine=engine)
+
+    async def producer(scope: Any, receive: Any, send: Any) -> None:
+        await receive()
+        raise ExceptionGroup("SSE producer", [anyio.BrokenResourceError()])
+
+    async def receive() -> dict[str, str]:
+        return {"type": "http.disconnect" if disconnected else "http.request"}
+
+    async def send(message: Any) -> None:
+        pass
+
+    app.router = producer
+    scope = {"type": "http", "path": "/stream", "method": "GET", "headers": []}
+    if disconnected:
+        await app(scope, receive, send)
+    else:
+        with pytest.raises(ExceptionGroup, match="SSE producer"):
+            await app(scope, receive, send)
+
+
+async def test_filtered_stream_can_resume_from_hello_before_first_match(engine: Engine) -> None:
+    await _publish_n(engine.bus, 2)
+    frames = stream_frames(engine.bus, _views(engine), engine.clock, types=frozenset({"alert"}))
+    hello = await anext(frames)
+    await frames.aclose()
+    assert hello.id == "2" and hello.retry == 3000 and hello.data is None
+    await _publish_n(engine.bus, 1)
+    events = await _events(engine, "/stream?types=alert&limit=1", {"Last-Event-ID": hello.id})
+    assert [e.id for e in events] == ["3"]
+
+
+async def test_limit_ignored_by_default_app(engine: Engine) -> None:
+    from fastapi import Request
+
+    from newsengine.api.stream import StreamParams
+
+    app = create_app(engine.settings, engine=engine)
+    request = Request({"type": "http", "app": app, "query_string": b"limit=1"})
+    params = StreamParams(request, limit=1)
+    assert params.limit is None
