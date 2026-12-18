@@ -14,16 +14,11 @@ import pytest
 
 from newsengine.clock import FakeClock
 from tests.unit.engine.test_outage_cache import lose, seven_percent_run
-from tests.unit.engine.test_outage_merge import HOWS, SLOW, new_alerts, restart
+from tests.unit.engine.test_outage_merge import HOW_NAMES, KEPT, new_alerts, restart, spread
 from tests.unit.engine.test_outage_restart import MIN
 from tests.unit.store.test_durable import NOW, remote_on
 
-MINUTES = [3, 8, pytest.param(11.5, marks=SLOW), 12, pytest.param(30, marks=SLOW)]
-LOST = pytest.mark.parametrize(
-    ("snapshot", "sqlite"),
-    [(True, True), (False, True), (True, False)],
-    ids=["both", "sqlite", "snapshot"],
-)
+MINUTES = [3, 8, 11.5, 12, 30]
 
 
 async def real_reset_case(
@@ -61,9 +56,9 @@ async def real_reset_case(
         await box.stop()
 
 
-@pytest.mark.parametrize("recover_min", MINUTES)
-@pytest.mark.parametrize("how", HOWS)
-@LOST
+@pytest.mark.parametrize(
+    ("snapshot", "sqlite", "how", "recover_min"), spread(KEPT, HOW_NAMES, MINUTES, every=7)
+)
 async def test_locally_known_step_fires_again_only_after_a_real_reset(
     tmp_path: Path, snapshot: bool, sqlite: bool, how: str, recover_min: float
 ) -> None:

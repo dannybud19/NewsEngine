@@ -8,6 +8,7 @@ and a step that local evidence proves fired stays fired until a real reset.
 
 from __future__ import annotations
 
+import itertools
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,25 @@ DAYS = [
 ]
 # The fast suite runs the corners of each matrix; ``make check-all`` runs all of it.
 SLOW = pytest.mark.slow
-HOWS = ["none", pytest.param("stop", marks=SLOW), "crash"]
+# How the engine restarts mid-outage. ``wipe`` keeps the snapshot and loses the shared
+# SQLite file; ``crash_wipe`` loses both, so the next start has no local state at all.
+HOW_NAMES = ["none", "stop", "crash", "wipe", "crash_wipe"]
+HOWS = [pytest.param(h, marks=SLOW) if h == "stop" else h for h in HOW_NAMES]
+# Which local sources survive a loss: (snapshot, sqlite).
+KEPT = [(True, True), (False, True), (True, False)]
+
+
+def spread(*axes: list[Any], every: int = 0) -> list[Any]:
+    """The full product of ``axes``. The fast suite keeps one case in every ``every``
+    (default: the length of the last axis) on a diagonal, so each value of each axis and
+    each restart mode stays in ``make check``; the rest run in ``make check-all``."""
+    out = []
+    for combo in itertools.product(*(range(len(axis)) for axis in axes)):
+        values = [axis[i] for axis, i in zip(axes, combo, strict=True)]
+        flat = [v for value in values for v in (value if isinstance(value, tuple) else (value,))]
+        marks = [] if sum(combo) % (every or len(axes[-1])) == 0 else [SLOW]
+        out.append(pytest.param(*flat, marks=marks, id="-".join(str(v) for v in flat)))
+    return out
 
 
 def new_alerts(events: list[Any]) -> list[Any]:
@@ -38,25 +57,16 @@ def new_alerts(events: list[Any]) -> list[Any]:
 
 async def restart(box: Box, how: str) -> None:
     if how != "none":
-        await box.stop(crash=how == "crash")
+        await box.stop(crash=how.startswith("crash"))
+        if how.endswith("wipe"):
+            box.lose_sqlite()
         await box.start()
 
 
 # ------------------------------------------------- finding 1: an observed reset survives
-@pytest.mark.parametrize("how", HOWS)
 @pytest.mark.parametrize(
-    "recover_s",
-    [
-        pytest.param(180, marks=SLOW),
-        330,
-        490,
-        605,
-        620,
-        pytest.param(650, marks=SLOW),
-        700,
-        pytest.param(760, marks=SLOW),
-        840,
-    ],
+    ("recover_s", "how"),
+    spread([180, 330, 490, 605, 620, 650, 700, 760, 840], HOW_NAMES, every=5),
 )
 async def test_observed_reset_survives_recovery_at_any_moment(
     tmp_path: Path, recover_s: int, how: str

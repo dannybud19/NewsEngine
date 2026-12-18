@@ -266,6 +266,7 @@ def make_engine(
     state_dir: Any = None,
     summariser: Any = None,
     event_log: Any = None,
+    localdb: Any = None,
 ) -> Any:
     """A full Engine on the fake market: in-memory store, memory event log, the lexical
     embedder and the scripted FakeSummariser."""
@@ -292,6 +293,7 @@ def make_engine(
         embedder=HashingEmbedder(),
         event_log=event_log or MemoryEventLog(),
         state_dir=state_dir,
+        localdb=localdb,
     )
 
 

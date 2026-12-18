@@ -142,7 +142,11 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   re-arm counter), so it is stored next to any earlier alert, never over it. A step
   that the SQLite alert cache shows as already sent stays sent until the move really
   drops under the re-arm level; a drop seen during the outage is saved in SQLite and
-  still counts after Mongo history is read (owner decision D-24 for the hold). A failed
+  still counts after Mongo history is read (owner decision D-24 for the hold). If
+  `state/local.sqlite3` itself is lost during the outage, the new file cannot vouch for
+  what was sent, so every ticker starts with unknown history again even when the
+  snapshot survived: a standing move is held and a new crossing gets a new key. The
+  snapshot keeps a copy of the holds and seen drops for that case. A failed
   or timed-out seed query does not extend the startup budget. The outbox
   retries with backoff. On recovery it merges prices, watermarks and alert history,
   rebuilds the gates and checks pending digest items before draining queued writes.

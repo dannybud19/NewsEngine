@@ -13,18 +13,16 @@ from pathlib import Path
 import pytest
 
 from newsengine.clock import FakeClock
-from tests.unit.engine.test_outage_merge import HOWS, SLOW, restart
+from tests.unit.engine.test_outage_merge import HOW_NAMES, new_alerts, restart, spread
 from tests.unit.engine.test_outage_restart import MIN, Box, mongo_with_nvda_alert, nvda_market
 from tests.unit.store.test_durable import NOW, remote_on
 
 # ------------------------------------------------- finding 1: an observed reset survives
 
 
-@pytest.mark.parametrize("how", HOWS)
 @pytest.mark.parametrize(
-    "recover_s", [pytest.param(180, marks=SLOW), 490, 605, pytest.param(840, marks=SLOW)]
+    ("dip", "how", "recover_s"), spread([None, 3.2], HOW_NAMES, [180, 490, 605, 840], every=4)
 )
-@pytest.mark.parametrize("dip", [None, 3.2])
 async def test_without_a_reset_recovery_never_repeats_the_stored_alert(
     tmp_path: Path, dip: float | None, recover_s: int, how: str
 ) -> None:
@@ -49,8 +47,22 @@ async def test_without_a_reset_recovery_never_repeats_the_stored_alert(
                 await restart(box, how)
         await clock.run_until(start + 20 * MIN)
         assert await box.store.ping() and box.store.outbox_depth() == 0
-        assert await box.events() == []
-        assert await remote_on(fake).alerts() == [prior]
+        rows = {a.id: a for a in await remote_on(fake).alerts()}
+        assert rows[prior.id] == prior  # never rewritten
+        if dip is not None and how == "crash_wipe":
+            # Nothing local survived: this is a first start whose first quote (+3.2%) is
+            # under every step, so nothing is held [D-24] and the 2.5% digest row is new.
+            del rows[prior.id]
+            pushes = new_alerts(await box.events())
+            if recover_s > 700:  # Mongo still away at publication: a new, distinct id
+                [push] = pushes
+                assert rows.pop(push.payload["id"]).ladder_level == 4
+            else:  # history arrived first: the stored alert covers the crossing
+                assert pushes == []
+            assert [a.ladder_level for a in rows.values()] == [0][: len(rows)]
+        else:
+            assert await box.events() == []
+            assert list(rows) == [prior.id]
     finally:
         await box.stop()
 

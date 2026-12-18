@@ -16,7 +16,7 @@ import pytest
 from newsengine.clock import FakeClock
 from newsengine.scoring.gates import UNRECONCILED_ARM_BASE
 from tests.fakes.market import FakeMarket
-from tests.unit.engine.test_outage_merge import HOWS, SLOW, new_alerts, restart
+from tests.unit.engine.test_outage_merge import HOW_NAMES, KEPT, new_alerts, restart, spread
 from tests.unit.engine.test_outage_restart import MIN, Box
 from tests.unit.store.test_durable import NOW, remote_on
 
@@ -42,21 +42,14 @@ def FakeMongo_() -> Any:
 
 
 def lose(box: Box, *, snapshot: bool, sqlite: bool) -> None:
-    from newsengine.store.snapshot import SNAPSHOT_FILE
-
     if snapshot:
-        (box.state / SNAPSHOT_FILE).unlink(missing_ok=True)
+        box.lose_snapshot()
     if sqlite:
-        for f in box.outbox.parent.glob(box.outbox.name + "*"):
-            f.unlink()
+        box.lose_sqlite()
 
 
-@pytest.mark.parametrize("recover_min", [pytest.param(8, marks=SLOW), 12, 30])
-@pytest.mark.parametrize("how", HOWS)
 @pytest.mark.parametrize(
-    ("snapshot", "sqlite"),
-    [(True, True), (False, True), (True, False)],
-    ids=["both", "sqlite", "snapshot"],
+    ("snapshot", "sqlite", "how", "recover_min"), spread(KEPT, HOW_NAMES, [8, 12, 30], every=5)
 )
 async def test_locally_known_step_stays_fired_without_a_reset(
     tmp_path: Path, snapshot: bool, sqlite: bool, how: str, recover_min: int

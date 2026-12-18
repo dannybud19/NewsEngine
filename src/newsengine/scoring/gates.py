@@ -285,17 +285,25 @@ class AlertGates:
         return out
 
     def raise_arm(
-        self, ticker: str, floor: int, now: datetime, reset_at: datetime | None = None
+        self,
+        ticker: str,
+        floor: int,
+        now: datetime,
+        reset_at: datetime | None = None,
+        *,
+        renew: bool = False,
     ) -> None:
         """Start a ticker with unknown stored history on an arm no stored alert can hold.
 
         Steps that local evidence proves fired stay in force until a real reset: with
         any of those on the current arm, the jump to ``floor`` waits for that reset
-        (``reset_at`` is one already seen while the history was unknown) [O-41, O-51]."""
+        (``reset_at`` is one already seen while the history was unknown). ``renew``
+        replaces an arm raised earlier: the record of what fired on it is lost
+        [O-41, O-51]."""
         self._roll(now)
         lad = self._lad(ticker)
-        if lad.arm >= UNRECONCILED_ARM_BASE:  # an arm raised earlier in this outage stays
-            return
+        if lad.arm >= UNRECONCILED_ARM_BASE and not renew:
+            return  # an arm raised earlier in this outage stays
         if self._live_before(lad, reset_at):
             lad.floor = floor
         else:
@@ -804,7 +812,10 @@ class AlertGates:
                     self._fire_ladder(self._lad(tk), self.first_rung, d, alert.id)
         elif alert.ladder_level is not None and d is not None:
             lad = self._lad(alert.tickers[0])
-            if c is None:  # rebuild from stored rows: the arm comes from the row [O-51]
+            # rebuild from stored rows: the arm comes from the row [O-51]. Not from the
+            # 2.5% digest row: it fires once per direction and day whatever the arm, so
+            # one made on a raised arm must not keep that arm in use after recovery.
+            if c is None and alert.ladder_level != DIGEST_ROW_LEVEL:
                 lad.arm = max(lad.arm, alert.arm)
             self._fire_ladder(lad, alert.ladder_level, d, alert.id, alert.arm)
         self._record_rest(alert)

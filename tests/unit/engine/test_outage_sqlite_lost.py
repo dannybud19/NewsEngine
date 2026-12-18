@@ -1,0 +1,148 @@
+"""Fix round 5 (PR #25 review of 9850145): serve mode keeps the outbox, the event log, the
+alert cache and the engine's hold and reset records in ONE ``local.sqlite3``. When that
+file is lost between two degraded starts, nothing local can vouch for what was sent.
+
+One rule, tested through ``Engine.start()`` with the real ``DurableStore``: a SQLite file
+that has neither seen Mongo history nor carries this outage's records makes every ticker's
+history unknown, whatever the snapshot says. A standing move is held [D-24], a new crossing
+gets its own id, and no Mongo row is ever rewritten.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from newsengine.clock import FakeClock
+from tests.fakes.market import FakeMarket
+from tests.unit.engine.test_outage_merge import DAYS, SLOW, new_alerts, restart
+from tests.unit.engine.test_outage_restart import MIN, Box, mongo_with_nvda_alert
+from tests.unit.store.test_durable import remote_on
+
+# The snapshot survives (the reviewer's case) or is lost with the SQLite file, on the
+# default day and in both DST mismatch weeks. Fast: every ``wipe`` day, one ``crash_wipe``.
+LOSSES = [
+    pytest.param(day, how, id=f"{name}-{how}", marks=marks)
+    for how in ("wipe", "crash_wipe")
+    for day, name, marks in zip(
+        DAYS,
+        ["december_17", "march_16", "october_28"],
+        [[], [], []] if how == "wipe" else [[SLOW], [], [SLOW]],
+        strict=True,
+    )
+]
+
+
+def market_at(clock: FakeClock, day: datetime, move: float) -> FakeMarket:
+    market = FakeMarket(clock)
+    market.set_move("NVDA", day, move)
+    return market
+
+
+@pytest.mark.parametrize(("day", "how"), LOSSES)
+@pytest.mark.parametrize("move", [-4.5, pytest.param(4.5, marks=SLOW)])
+async def test_standing_move_is_never_pushed_again_after_sqlite_is_lost(
+    tmp_path: Path, day: datetime, how: str, move: float
+) -> None:
+    """Reviewer probe 1: Mongo holds the NVDA alert, the first degraded start holds the
+    standing move, then the shared SQLite file vanishes and the engine restarts."""
+    clock = FakeClock(day)
+    fake, prior = await mongo_with_nvda_alert(clock, market_at(clock, day, move))
+    fake.down = True
+    start = clock.now()
+    box = Box(tmp_path, fake, clock, market_at(clock, day, move))
+    await box.start()
+    try:
+        await clock.run_until(start + 8 * MIN)
+        step = 4 if move > 0 else -4
+        assert (await box.eng.health())["held_moves"] == {"NVDA": step}
+        await restart(box, how)
+        await clock.run_until(start + 605 * MIN / 60)
+        assert (await box.eng.health())["held_moves"] == {"NVDA": step}
+        fake.down = False
+        await clock.run_until(start + 20 * MIN)
+        assert await box.store.ping() and box.store.outbox_depth() == box.store.dead == 0
+        assert await box.events() == []
+        assert await remote_on(fake).alerts() == [prior]  # same row, not rewritten
+        # history is known from here on: one more loss-free restart stays silent too
+        await restart(box, "crash")
+        await clock.run_until(clock.now() + 5 * MIN)
+        assert await box.events() == []
+        assert await remote_on(fake).alerts() == [prior]
+    finally:
+        await box.stop()
+
+
+@pytest.mark.parametrize(("day", "how"), LOSSES)
+@pytest.mark.parametrize("recover_s", [605, pytest.param(840, marks=SLOW)])
+async def test_fresh_crossing_after_sqlite_is_lost_gets_its_own_id(
+    tmp_path: Path, day: datetime, how: str, recover_s: int
+) -> None:
+    """Reviewer probe 2: the move resets to 0% at +5 min, the shared SQLite file is lost at
+    +8 min, and NVDA crosses again to -4.6% at +10 min. Mongo returns between the crossing
+    and its alert (605 s) or after it: one new alert, a distinct id, both rows kept."""
+    clock = FakeClock(day)
+    fake, prior = await mongo_with_nvda_alert(clock, market_at(clock, day, -4.5))
+    fake.down = True
+    start = clock.now()
+    market = market_at(clock, day, -4.5)
+    market.set_move("NVDA", start + 5 * MIN, 0.0)
+    market.set_move("NVDA", start + 10 * MIN, -4.6)
+    box = Box(tmp_path, fake, clock, market)
+    await box.start()
+    try:
+        await clock.run_until(start + 8 * MIN)
+        await restart(box, how)
+        await clock.run_until(start + recover_s * MIN / 60)
+        fake.down = False
+        await clock.run_until(start + 20 * MIN)
+        assert await box.store.ping() and box.store.outbox_depth() == box.store.dead == 0
+        [push] = new_alerts(await box.events())
+        assert push.payload["tickers"] == ["NVDA"] and push.payload["id"] != prior.id
+        rows = {a.id: a for a in await remote_on(fake).alerts()}
+        assert set(rows) == {prior.id, push.payload["id"]}
+        assert rows[prior.id] == prior  # recovery never rewrites the earlier row
+        # the standing move stays silent after another restart, with or without SQLite
+        await restart(box, how)
+        await clock.run_until(clock.now() + 5 * MIN)
+        assert new_alerts(await box.events()) == [push]
+        assert set(rows) == {a.id for a in await remote_on(fake).alerts()}
+    finally:
+        await box.stop()
+
+
+@pytest.mark.parametrize("how", ["wipe", "crash_wipe"])
+async def test_sqlite_lost_twice_in_one_outage_still_holds(tmp_path: Path, how: str) -> None:
+    """Each new file starts unknown again: an arm raised before the loss is replaced, so
+    whatever fired on it (now forgotten) can never share an id with a later alert."""
+    day = DAYS[0]
+    clock = FakeClock(day)
+    fake, prior = await mongo_with_nvda_alert(clock, market_at(clock, day, -4.5))
+    fake.down = True
+    start = clock.now()
+    market = market_at(clock, day, -4.5)
+    market.set_move("NVDA", start + 5 * MIN, 0.0)
+    market.set_move("NVDA", start + 10 * MIN, -4.6)
+    box = Box(tmp_path, fake, clock, market)
+    await box.start()
+    try:
+        await clock.run_until(start + 8 * MIN)
+        await restart(box, how)
+        await clock.run_until(start + 14 * MIN)
+        [push] = new_alerts(await box.events())  # sent with Mongo still away
+        for _ in range(2):  # the file that knew about ``push`` is lost, twice
+            await restart(box, how)
+            await clock.run_until(clock.now() + 3 * MIN)
+            assert new_alerts(await box.events()) == [push]
+        fake.down = False
+        await clock.run_until(clock.now() + 5 * MIN)
+        assert await box.store.ping() and box.store.outbox_depth() == box.store.dead == 0
+        assert new_alerts(await box.events()) == [push]
+        rows = {a.id: a for a in await remote_on(fake).alerts()}
+        assert rows[prior.id] == prior and push.payload["id"] != prior.id
+        # the alert queued in the lost file never reached Mongo; nothing else was written
+        assert set(rows) <= {prior.id, push.payload["id"]}
+    finally:
+        await box.stop()

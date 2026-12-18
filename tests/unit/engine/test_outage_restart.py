@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from pymongo.errors import ExecutionTimeout, NetworkTimeout, OperationFailure
 
-from newsengine.bus.log import MemoryEventLog
+from newsengine.bus.log import MemoryEventLog, SqliteEventLog
 from newsengine.clock import FakeClock
 from newsengine.localdb import LocalDB
 from newsengine.models import Alert
@@ -30,39 +30,58 @@ MIN = timedelta(minutes=1)
 
 
 class Box:
-    """One machine: a state directory and an outbox file that outlive engine runs."""
+    """One machine laid out like serve mode: a state directory holding the snapshot and
+    ONE ``local.sqlite3`` shared by the outbox, the event log and the engine's own records.
+    """
+
+    TYPES = ("alert", "alert_deferred", "alert_updated")
 
     def __init__(self, tmp_path: Path, fake: FakeMongo, clock: FakeClock, market: FakeMarket):
         self.state, self.fake, self.clock, self.market = tmp_path / "state", fake, clock, market
-        self.outbox = tmp_path / "outbox.sqlite3"
+        self.sqlite = self.state / "local.sqlite3"
         self.pushes: list[Any] = []
+        self.seen = 0  # events of earlier runs that the SQLite event log gave back
         self.eng: Any = None
         self.db: LocalDB | None = None
         self.store: Any = None
 
     async def start(self) -> Any:
-        self.db = LocalDB(self.outbox)
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.db = LocalDB(self.sqlite)
         self.store, _ = durable(self.fake, self.db, self.clock)
         self.eng = make_engine(
             self.clock,
             self.market,
             store=self.store,
             state_dir=self.state,
-            event_log=MemoryEventLog(),
+            localdb=self.db,
+            event_log=SqliteEventLog(self.db),
         )
+        self.seen = len(await bus_events(self.eng, *self.TYPES))
         await self.eng.start()
         return self.eng
 
+    async def _new(self) -> list[Any]:
+        return (await bus_events(self.eng, *self.TYPES))[self.seen :]
+
     async def stop(self, *, crash: bool = False) -> None:
-        self.pushes += await bus_events(self.eng, "alert", "alert_deferred", "alert_updated")
+        self.pushes += await self._new()
         await self.eng.stop()
         assert self.db is not None
         self.db.close()
         if crash:  # nothing written since the last periodic snapshot survives; drop it all
             (self.state / SNAPSHOT_FILE).unlink(missing_ok=True)
 
+    def lose_sqlite(self) -> None:
+        """The shared file and its sidecars vanish, as a wiped or replaced disk would."""
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            Path(f"{self.sqlite}{suffix}").unlink(missing_ok=True)
+
+    def lose_snapshot(self) -> None:
+        (self.state / SNAPSHOT_FILE).unlink(missing_ok=True)
+
     async def events(self) -> list[Any]:
-        return self.pushes + await bus_events(self.eng, "alert", "alert_deferred", "alert_updated")
+        return self.pushes + await self._new()
 
 
 async def mongo_with_nvda_alert(clock: FakeClock, market: FakeMarket) -> tuple[FakeMongo, Alert]:
