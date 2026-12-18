@@ -54,6 +54,11 @@ INTERRUPT = [
     ("AAPL", BERKSHIRE, "Buffett's Berkshire Hathaway to buy Apple for $3 trillion"),
     ("NVDA", BUY, "Microsoft To Acquire Nvidia For $40 Billion"),
     ("NVDA", BUY, "Microsoft to buy chipmaker Nvidia"),
+    (
+        "NVDA",
+        "a consortium led by AMD to Buy Nvidia",
+        "Nvidia to Be Acquired by a consortium led by AMD",
+    ),
 ]
 
 CHIPS = (
@@ -333,7 +338,95 @@ QUALIFIED = (
 )
 
 
+SINGLE = [
+    ("NVDA", "Consortium to buy Nvidia", "Nvidia to be acquired by Consortium"),
+    ("NVDA", "Consortium to Buy Nvidia", "Nvidia to Be Acquired by Consortium"),
+    ("MSFT", "Microsoft to buy GPUs", "GPUs to be bought by Microsoft"),
+    ("MSFT", "Microsoft to Buy Shares", "Shares to Be Bought by Microsoft"),
+    ("MSFT", "Microsoft to buy Chipmaker", "Chipmaker to be bought by Microsoft"),
+    ("AAPL", "Apple to buy Stake", "Stake to be bought by Apple"),
+    ("AMZN", "Amazon to acquire Warehouses", "Warehouses to be acquired by Amazon"),
+]
+
+AMBIGUOUS = (
+    [
+        ("NVDA", f"{buyer} to Buy Nvidia", f"Nvidia to Be Acquired by {buyer}")
+        for buyer in ("A Consortium Led By Intel", "Intel Group")
+    ]
+    + [
+        ("MSFT", f"Microsoft to buy {target}", f"{target} to be bought by Microsoft")
+        for target in (
+            "shares",
+            "activision",
+            *(
+                f"{name} {item}"
+                for name in ("AMD", "Nvidia")
+                for item in ("GPUs", "Shares", "Stake", "Unit")
+            ),
+        )
+    ]
+    + [
+        ("MSFT", f"Microsoft to buy AMD {item}", f"Nvidia {item} to be bought by Microsoft")
+        for item in ("GPUs", "shares", "stake", "unit")
+    ]
+)
+
+DEALS = [pair for pair in MERGES if "earnings" not in pair[1]] + SINGLE
+CONFLICTS = [
+    (
+        symbols,
+        active if "$" in active else active + " for $40 billion",
+        passive + " for $70 billion",
+    )
+    for symbols, active, passive in DEALS
+]
+OFFERS = (
+    "Intel leads a $40 billion offer for Nvidia.",
+    "AMD leads a $70 billion offer for Nvidia.",
+)
+SNIPPETS = [(pair, OFFERS) for pair in DEALS]
+
+# Generated independently of the metric parser. Only the direct forms
+# with a matching direction are allowed to differ from the baseline.
+EPS_FORMS = {
+    **{
+        text: "neutral"
+        for label in ("EPS", "adjusted EPS", "diluted EPS")
+        for text in (f"{label} $0.81", f"{label} of $0.81", f"$0.81 {label}")
+    },
+    "EPS $0.81 beats estimates": "beat",
+    "EPS $0.81 misses estimates": "miss",
+    "EPS $0.81 for the quarter": None,
+    "earnings per share $0.81": None,
+    "forecast EPS $0.81": None,
+    "year-ago EPS $0.81": None,
+    "EPS $0.81, revenue misses estimates": None,
+}
+REVENUE_FORMS = {
+    "revenue $35 billion": "neutral",
+    "revenue of $35 billion": "neutral",
+    "$35 billion revenue": "neutral",
+    "$35 billion in revenue": "neutral",
+    "revenue $35 billion beats estimates": "beat",
+    "revenue $35 billion misses estimates": "miss",
+    "total revenue $35 billion": None,
+    "net sales $35 billion": None,
+    "insider sales $35 billion": None,
+    "cost of revenue $35 billion": None,
+    "revenue $35 billion last year": None,
+    "projected revenue $35 billion": None,
+    "revenue $35 billion shortfall": None,
+    "revenue $35 billion vs $30 billion": None,
+}
+EARNINGS_GRID = {
+    ("NVDA", Q3 + eps, Q3 + revenue): direction is not None and direction == other
+    for eps, direction in EPS_FORMS.items()
+    for revenue, other in REVENUE_FORMS.items()
+}
+
 PAIRS = [
+    *AMBIGUOUS,
+    *CONFLICTS,
     *QUALIFIED,
     *INTERRUPT,
     CHIPS,
@@ -359,6 +452,7 @@ async def outcome(
     order=None,
     middle="local",
     gap=None,
+    snippets=None,
 ):
     symbols, first, second = pair
     if reverse:
@@ -366,7 +460,7 @@ async def outcome(
     tickers = symbols.split()
     clock = FakeClock(et(2026, 12, 16, 10, 0))
     cfg = engine_settings()
-    if configured and pair in MERGES and "Electronic Arts" in first:
+    if configured and pair in [*MERGES, *CONFLICTS] and "Electronic Arts" in first:
         cfg.tickers = [
             *cfg.tickers,
             *(TickerConfig(symbol=s, company=name) for s, name in EXTRA_COMPANIES.items()),
@@ -409,7 +503,12 @@ async def outcome(
             if triple and outlet == "reuters" and order[:2] == (1, 0):
                 delay = clock.now() - now
             article = make_article(
-                title, tickers, clock.now() - delay, outlet=outlet, seen_after=delay
+                title,
+                tickers,
+                clock.now() - delay,
+                outlet=outlet,
+                seen_after=delay,
+                snippet=snippets[pair[1:].index(title)] if snippets else None,
             )
             ids[article.id] = title
             await engine.on_news([article])
@@ -431,7 +530,27 @@ async def outcome(
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("pair", [*INTERRUPT, *SPLIT, *QUALIFIED, INTERVAL, *MERGES])
+@pytest.mark.parametrize("pair,snippets", SNIPPETS)
+async def test_distinct_offers(pair, snippets, reverse):
+    result = await outcome(pair, reverse, snippets=snippets)
+    assert len(result["stories"]) == 2 * len(pair[0].split())
+    assert not result["pushes"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("pair", SINGLE)
+async def test_single_word_role_matches(pair, reverse):
+    result = await outcome(pair, reverse)
+    [story] = result["stories"]
+    assert story["corroboration"] == "confirmed"
+    assert len(story["article_ids"]) == 2
+    assert [p["kind"] for p in result["pushes"]] == (["critical_news"] if pair[0] == "NVDA" else [])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "pair", [*INTERRUPT, *SPLIT, *QUALIFIED, INTERVAL, *MERGES, *AMBIGUOUS, *CONFLICTS]
+)
 async def test_delivery(pair, reverse):
     result = await outcome(pair, reverse)
     stories = result["stories"]
@@ -441,8 +560,8 @@ async def test_delivery(pair, reverse):
         assert story["corroboration"] == "confirmed"
         [push] = result["pushes"]
         assert push["kind"] == "critical_news"
-    elif pair in SPLIT or pair in QUALIFIED:
-        assert len(stories) == 2 and not result["pushes"]
+    elif pair in SPLIT or pair in QUALIFIED or pair in AMBIGUOUS or pair in CONFLICTS:
+        assert len(stories) == 2 * len(pair[0].split()) and not result["pushes"]
         if all(s["event_type"] == "earnings" for s in stories):
             assert len(result["digest"]) == 2
     elif pair == INTERVAL:
@@ -691,6 +810,29 @@ async def differential(record, compare):
     baseline = json.loads(compare.read_text()) if compare else {}
     results = {}
     failures = []
+    for pair in [*SINGLE, *EARNINGS_GRID]:
+        for reverse in (False, True):
+            key = json.dumps(["generated", pair, reverse])
+            result = await outcome(pair, reverse)
+            results[key] = result
+            if record:
+                continue
+            before = baseline[key]
+            if pair in SINGLE or EARNINGS_GRID[pair]:
+                assert len(before["stories"]) == 2, key
+                assert before["types"] == result["types"], key
+                [story] = result["stories"]
+                assert story["corroboration"] == "confirmed", key
+                assert len(story["article_ids"]) == 2, key
+            else:
+                compare_exact(before, result)
+    for pair, snippets in SNIPPETS:
+        for reverse in (False, True):
+            key = json.dumps([pair, reverse, snippets])
+            result = await outcome(pair, reverse, snippets=snippets)
+            results[key] = result
+            if compare:
+                compare_exact(baseline[key], result)
     for pair in PAIRS:
         for reverse in (False, True):
             for enrich in [False, True] if pair[2] == OTHER_BID else [False]:

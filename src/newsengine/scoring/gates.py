@@ -12,9 +12,8 @@ Order (each gate can stop the candidate or lower its tier)::
     price hold     a confirmed price_only candidate waits ``price_only_hold_polls`` more poll
                    [O-40]; then the peer check: 2+ other watched tickers past 0.75 x trigger,
                    same direction, crossed within 10 min -> one market_wide alert (later
-                   members update it) [O-24, O-50]. The group covers every rung below the
-                   7% escalation step, so a member never gets its own same-step alert;
-                   7% and 10% still push per ticker [O-40, O-49, O-71(f)]
+                   members update it) [O-24, O-50]. Groups cover the first rung only.
+                   A later step can still push per ticker [O-40, O-49, O-71(f)]
     one per story  a story alerts once per tier; one DIGEST -> INTERRUPT upgrade; a ladder
                    step above the story's last pushed step may push again; a digested story
                    needs one more ladder step [O-41]
@@ -96,6 +95,8 @@ NEWS_CONDITIONS = frozenset({AlertKind.EARLY_MOVE, AlertKind.CRITICAL_NEWS})  # 
 DIGEST_DELIVERED = "digest"  # Alert.delivered key the digest builder stamps (P6b)
 # Persist hidden group participants for cooldown replay, including a store-only restart.
 GROUP_COOLDOWN = "market_wide:cooldown:"
+GROUP_PENDING = "market_wide:pending:"
+GROUP_STEP = "market_wide:step:"
 
 
 @dataclass
@@ -189,13 +190,6 @@ class AlertGates:
         self.max_hour = a.max_interrupts_per_hour
         self.max_day = a.max_interrupts_per_day
         self.exempt_pct = a.hourly_cap_exempt_ladder_pct
-        # rungs a market-wide group covers: every rung below the escalation step (7%), and at
-        # least the first. At the default 4% trigger that is only 4%; at a 3% trigger it is 3%
-        # and 4%, so a member never gets its own sub-7% alert next to the group [O-71(f)]
-        self.group_rungs: tuple[int, ...] = tuple(
-            r for r in self.rungs if r == self.first_rung or r < self.exempt_pct
-        )
-        self.group_top = max(self.group_rungs)
         self.breakthrough = {x.strip().lower() for x in a.quiet_hours_breakthrough}
         self.breakthrough_pct = a.quiet_breakthrough_pct
         self._reset_day(None)
@@ -398,7 +392,7 @@ class AlertGates:
             row = self.alerts[staged.id]
             row.members, row.tickers = staged.members, staged.tickers
             row.updated_at, row.gate_trace = staged.updated_at, staged.gate_trace
-            self._fire_ladder(self._lad(c.ticker), self.group_top, direction, row.id)
+            self._fire_ladder(self._lad(c.ticker), self.first_rung, direction, row.id)
             res.alert = row
         elif res.story_attachment and res.alert is not None:
             self.alerts[res.alert.id] = res.alert
@@ -436,12 +430,7 @@ class AlertGates:
             elif (c.ladder_level, d, lad.arm) in lad.fired:
                 existing_id = lad.alert_ids.get((c.ladder_level, d, lad.arm))
                 existing = self.alerts.get(existing_id) if existing_id else None
-                if (
-                    c.story_id
-                    and existing is not None
-                    and existing.kind is AlertKind.PRICE_ONLY
-                    and existing.story_id is None
-                ):
+                if c.story_id and existing is not None and existing.story_id is None:
                     existing = existing.model_copy(deep=True)
                     existing.story_id = c.story_id
                     existing.updated_at = now
@@ -496,10 +485,7 @@ class AlertGates:
             trace.append("hold:released")
 
         if is_price_interrupt and direction is not None:
-            # only steps below the escalation step can be grouped: 7% and 10% steps always
-            # push on their own (O-24 escalation, O-49 never silenced) [review #18 item 1,
-            # O-71(f)]
-            if c.ladder_level is not None and c.ladder_level not in self.group_rungs:
+            if c.ladder_level is not None and c.ladder_level > self.first_rung:
                 trace.append("peers:skipped, escalation step")
             else:
                 group = self.groups.get(direction.value)
@@ -511,7 +497,7 @@ class AlertGates:
                     return self._join_group(group, c, now, trace)
                 peers = self._peers_with(ticker, direction, now, c.reference_type)
                 if len(peers) + 1 >= self.mw_min:
-                    c = self._market_wide(c, direction, peers, now)
+                    c = self._market_wide(c, direction, peers, now, trace)
                     trace.append(f"market_wide:{'+'.join(c.members)}")
                     trace.extend(GROUP_COOLDOWN + tk for tk in peers if tk not in c.members)
                 else:
@@ -556,16 +542,19 @@ class AlertGates:
         if (
             c.kind is AlertKind.NEWS_AND_MOVE
             and c.origin == "ladder"
-            and c.ladder_level in self.group_rungs
+            and c.ladder_level is not None
             and direction is not None
             and (current := self.groups.get(direction.value)) is not None
             and ticker in current.members
             and now - current.window_start <= self.mw_window
             and self._same_reference(current, c)
-            # A previous arm covered by this group is a different move.
-            and current.alert_id not in lad.alert_ids.values()
+            and self._same_step(c.ladder_level, self.alerts[current.alert_id].created_at, now)
+            and self._uncovered_arm(lad, current)
         ):
-            c = c.with_(ladder_level=None, move_day=None)
+            trace.append(GROUP_STEP + str(c.ladder_level))
+            # Digest ranking and carry-over still need the observed move.
+            # Hide the percentage only when rendering the winning item.
+            c = c.with_(ladder_level=None, move_day=None if tier is Tier.INTERRUPT else c.move_day)
         alert = self._build(c, tier, deferred, exempt_used, now, trace)
 
         # ---- dedupe [O-38]
@@ -585,7 +574,7 @@ class AlertGates:
         move = rows[0]
         if (
             move.kind is not AlertKind.NEWS_AND_MOVE
-            or move.ladder_level not in self.group_rungs
+            or move.ladder_level != self.first_rung
             or self.quiet.is_quiet(now)
         ):
             return False
@@ -695,11 +684,8 @@ class AlertGates:
                     "arm": c.arm if c.origin == "ladder" else row.arm,
                 }
             )
-        if (
-            row.ladder_level is not None
-            and c.ladder_level is not None
-            and c.ladder_level > row.ladder_level
-        ):
+        previous = self._recorded_step(row)
+        if previous is not None and c.ladder_level is not None and c.ladder_level > previous:
             row.ladder_level = c.ladder_level
         row.updated_at = now
         row.gate_trace.append(f"deferred update step {c.ladder_level} move {c.move_day}")
@@ -774,26 +760,58 @@ class AlertGates:
         return GateResult("update", existing, [*trace, "story:already alerted, update"])
 
     # ------------------------------------------------------------ market-wide
-    def _individual_step(self, ticker: str, direction: Direction) -> bool:
+    def _uncovered_arm(self, lad: _Ladder, group: _Group) -> bool:
+        """A group may present a ticker's first crossing only once, even after re-arm."""
+        for (level, direction, arm), aid in lad.alert_ids.items():
+            if level != self.first_rung or direction != group.direction or arm == lad.arm:
+                continue
+            prior = self.alerts.get(aid)
+            if prior is not None and prior.created_at >= self.alerts[group.alert_id].created_at:
+                return False
+        return True
+
+    def _same_step(self, level: int, created: datetime, now: datetime) -> bool:
+        # One observation can cross both 3% and 4%. Its individual row
+        # already presents that crossing. A later 4% move is a new step.
+        return level == self.first_rung or (created == now and level < self.exempt_pct)
+
+    def _individual_step(self, ticker: str, direction: Direction, now: datetime) -> Alert | None:
         lad = self._lad(ticker)
         fired = lad.alert_ids.get((self.first_rung, direction.value, lad.arm))
         prior = self.alerts.get(fired) if fired else None
-        if prior is None or prior.ladder_level not in self.group_rungs:
-            return False
+        if (
+            prior is None
+            or prior.ladder_level is None
+            or not self._same_step(prior.ladder_level, prior.created_at, now)
+        ):
+            return None
         # The digest skips rows for stories that already interrupted. Such
         # a row cannot stand in for a step in a later group.
         story = self.stories.get(prior.story_id) if prior.story_id else None
-        return (
-            prior.tier is Tier.INTERRUPT or story is None or story.rank < TIER_RANK[Tier.INTERRUPT]
-        )
+        if prior.tier is Tier.INTERRUPT or story is None or story.rank < TIER_RANK[Tier.INTERRUPT]:
+            return prior
+        return None
 
     def _market_wide(
-        self, c: AlertCandidate, direction: Direction, peers: list[str], now: datetime
+        self,
+        c: AlertCandidate,
+        direction: Direction,
+        peers: list[str],
+        now: datetime,
+        trace: list[str],
     ) -> AlertCandidate:
         leader = c.ticker.upper()
         # Count all eligible movers for formation and the 7% cap exemption.
         # Omit an already delivered individual step only from presentation.
-        members = (leader, *(p for p in peers if not self._individual_step(p, direction)))
+        visible = [leader]
+        for peer in peers:
+            prior = self._individual_step(peer, direction, now)
+            if prior is None:
+                visible.append(peer)
+            elif prior.deferred and prior.ladder_level == self.first_rung:
+                # This exact row can still move up a rung before wake.
+                trace.append(GROUP_PENDING + prior.id)
+        members = tuple(visible)
         states = self.peers()
         moves = [c.move_day] + [self._adjusted_move(tk, states[tk]) for tk in peers if tk in states]
         top = max((m for m in moves if m is not None), key=abs, default=None)
@@ -906,6 +924,14 @@ class AlertGates:
                 lad.fired.add((r, d, arm))
                 lad.alert_ids.setdefault((r, d, arm), alert_id)
 
+    def _recorded_step(self, alert: Alert) -> int | None:
+        """The accepted step, including one presented on a group instead of this row."""
+        if alert.ladder_level is None and alert.kind is AlertKind.NEWS_AND_MOVE:
+            for level in self.rungs:
+                if GROUP_STEP + str(level) in alert.gate_trace:
+                    return level
+        return alert.ladder_level
+
     def _record(self, alert: Alert, c: AlertCandidate | None = None) -> None:
         """Remember a new (or stored, on rebuild) alert in every piece of gate state."""
         self.keys.add(alert.dedupe_key)
@@ -916,27 +942,21 @@ class AlertGates:
             members = list(alert.members or alert.tickers)
             self.groups[d] = _Group(d, alert.window_start, alert.id, members)
             if c is not None:
-                self._fire_ladder(self._lad(c.ticker), self.group_top, d, alert.id)
-            else:  # rebuild: every member, at the grouped rungs only
-                for tk in members:  # a group only ever holds sub-escalation steps
+                self._fire_ladder(self._lad(c.ticker), self.first_rung, d, alert.id)
+            else:  # rebuild: a group only covers the first step
+                for tk in members:
                     lad = self._lad(tk)
                     self._set_reference(tk, lad, alert.reference_type)
-                    self._fire_ladder(lad, self.group_top, d, alert.id)
-        elif alert.ladder_level is not None and d is not None:
+                    self._fire_ladder(lad, self.first_rung, d, alert.id)
+        elif d is not None and (level := self._recorded_step(alert)) is not None:
             lad = self._lad(alert.tickers[0])
             if c is None:  # rebuild from stored rows: the arm comes from the row [O-51]
                 lad.arm = max(lad.arm, alert.arm)
                 lad.ref_type = alert.reference_type.value  # rows are replayed in time order
-            self._fire_ladder(lad, alert.ladder_level, d, alert.id, alert.arm)
-        elif (
-            c is not None
-            and c.origin == "ladder"
-            and c.ladder_level in self.group_rungs
-            and d is not None
-        ):
-            # The accepted story left its step on an existing group. Live
-            # coverage now matches what replay restores from that group.
-            self._fire_ladder(self._lad(c.ticker), self.group_top, d, self.groups[d].alert_id)
+            self._fire_ladder(lad, level, d, alert.id, alert.arm)
+            if alert.ladder_level is None:
+                # On replay replace the provisional link from the group.
+                lad.alert_ids[level, d, alert.arm] = alert.id
         self._record_rest(alert)
 
     def _record_rest_story(self, alert: Alert) -> None:
@@ -951,7 +971,7 @@ class AlertGates:
             st.alert_id = alert.id
         if alert.tier is Tier.INTERRUPT:
             st.max_ladder = max(
-                st.max_ladder, alert.ladder_level or 0, self.rung_of(alert.move_pct)
+                st.max_ladder, self._recorded_step(alert) or 0, self.rung_of(alert.move_pct)
             )
         self.story_alerts[alert.id] = alert
 
@@ -968,7 +988,7 @@ class AlertGates:
                 st.alert_id = alert.id
             if alert.tier is Tier.INTERRUPT:
                 st.max_ladder = max(
-                    st.max_ladder, alert.ladder_level or 0, self.rung_of(alert.move_pct)
+                    st.max_ladder, self._recorded_step(alert) or 0, self.rung_of(alert.move_pct)
                 )
                 if st.digested_at is not None:
                     st.baseline = max(st.baseline or 0, self.rung_of(alert.move_pct))

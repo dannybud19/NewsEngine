@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import random
 from datetime import timedelta
 from itertools import permutations, product
 from pathlib import Path
@@ -20,6 +21,7 @@ DAY = (2026, 12, 16)
 TICKERS = ("AAPL", "MSFT", "NVDA")
 PRODUCT = "Apple unveils new iPhone lineup"
 CEO = "Apple CEO Tim Cook resigns"
+TAKEOVER = "Oracle to acquire Apple for $400 billion"
 CASES = list(
     product(
         ("critical", "ceo", "product", "none"),
@@ -28,6 +30,19 @@ CASES = list(
         (-1, 1),
         (False, True),  # reversal after a group
         (False, True),  # quiet
+        permutations(TICKERS),
+    )
+)
+
+
+STEP_CASES = list(
+    product(
+        (3, 4),
+        (3.5, 4.0, 4.5),
+        (False, True),  # continue to the next rung
+        [(None, 0), *product((PRODUCT, CEO), (0, 2, 4))],
+        (-1, 1),
+        (False, True),
         permutations(TICKERS),
     )
 )
@@ -105,6 +120,10 @@ async def outcome(news, cap, peers, sign, reversal, quiet, order):
         await poll_group(engine, clock, {**flat, "AAPL": move}, 4)
     peer = 100 + sign * {"below": 3.2, "at": 4.0, "later": 4.5}[peers]
     await poll_group(engine, clock, {**dict.fromkeys(order, peer), "AAPL": move}, 5)
+    return await deliveries(engine)
+
+
+async def deliveries(engine):
     digest = await engine.build_digest("wake")
     rows = {a.id: a for a in await engine.store.alerts()}
     pushes = [dict(e.payload) for e in await bus_events(engine, "alert")]
@@ -131,10 +150,170 @@ async def outcome(news, cap, peers, sign, reversal, quiet, order):
                 ),
             )
             for item in digest.items
-        ],
+        ]
+        if digest
+        else [],
     }
     await engine.stop()
     return result
+
+
+async def steps(trigger, initial, climb, news, sign, quiet, order):
+    clock = FakeClock(et(*DAY, 14 if quiet else 10, 0))
+    cfg = engine_settings(price={"trigger_pct": trigger})
+    by_symbol = {t.symbol: t for t in cfg.tickers}
+    cfg.tickers = [by_symbol[t] for t in order]
+    engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    await engine.start(run_children=False)
+    await poll_group(engine, clock, dict.fromkeys(order, 100.0), 1)
+    prices = dict.fromkeys(order, 100 + sign * initial)
+    headline, polls = news
+    await poll_group(engine, clock, prices, polls)
+    if headline:
+        await send_news(engine, clock, "AAPL", headline)
+    await poll_group(engine, clock, prices, 4 - polls)
+    fired = {tk: sorted(engine.gates.ladders[tk].fired) for tk in order}
+    if climb:
+        prices = dict.fromkeys(order, 100 + sign * (4.5 if initial < 4 else 7.5))
+    await poll_group(engine, clock, prices, 5)
+    final = {tk: sorted(engine.gates.ladders[tk].fired) for tk in order}
+    result = await deliveries(engine)
+    result["fired"] = json.loads(json.dumps([fired, final]))
+    return result
+
+
+async def send_news(engine, clock, ticker, headline):
+    outlets = ["reuters", "bloomberg"] if headline == TAKEOVER else ["reuters"]
+    await engine.on_news(
+        [make_article(headline, ticker, clock.now(), outlet=outlet) for outlet in outlets]
+    )
+
+
+async def random_headlines(seed):
+    """Reproduce a poll and news schedule independently of hash or iteration order."""
+    rng = random.Random(seed)
+    start = rng.choice([(9, 30), (10, 0), (12, 56), (14, 0), (16, 0)])
+    clock = FakeClock(et(*DAY, *start))
+    cfg = engine_settings(price={"trigger_pct": rng.choice([3, 4])})
+    order = [*TICKERS, *rng.sample(["GOOGL", "AMZN"], rng.randrange(3))]
+    rng.shuffle(order)
+    by_symbol = {t.symbol: t for t in cfg.tickers}
+    cfg.tickers = [by_symbol[t] for t in order]
+    engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    await engine.start(run_children=False)
+    await poll_group(engine, clock, dict.fromkeys(order, 100.0), 1)
+    sign = rng.choice([-1, 1])
+    prices = dict.fromkeys(order, 100 + sign * rng.choice([3.2, 3.5, 4.0, 4.5, 7.5]))
+    reverse = rng.choice([None, None, 5, 7])
+    apple_poll = rng.randrange(9)
+    apple = rng.choice([PRODUCT, CEO, TAKEOVER, "Apple Q3 earnings beat estimates"])
+    microsoft_poll = rng.choice([None, 5, 7, 8])
+    for poll in range(10):
+        if poll == apple_poll:
+            await send_news(engine, clock, "AAPL", apple)
+        if poll == microsoft_poll:
+            await send_news(engine, clock, "MSFT", "Microsoft CEO resigns")
+        if poll == reverse:
+            sign *= -1
+            prices = dict.fromkeys(order, 100 + sign * 4.5)
+        for ticker in order:
+            if rng.random() < 0.2:
+                prices[ticker] = 100 + sign * rng.choice([0, 3.2, 3.5, 4.0, 4.5, 7.5])
+        await poll_group(engine, clock, prices, 1)
+    # Also compare each price-only delivery, so an extra interrupt
+    # displacing an unrelated move from the hourly budget fails the test.
+    wake = await engine.build_digest("wake")
+    rows = {a.id: a for a in await engine.store.alerts()}
+    pushes = [event.payload for event in await bus_events(engine, "alert")]
+    result = {
+        "pushes": [
+            [p["kind"], p["tickers"][0], p["story_id"], p["reason"] if p["story_id"] else ""]
+            for p in pushes
+        ],
+        "digest": sorted(
+            [
+                rows[item.alert_id].kind.value,
+                item.ticker,
+                item.story_id or "",
+                item.headline if item.story_id else "",
+            ]
+            for item in wake.items
+        ),
+        "fired": {
+            tk: [list(step) for step in sorted(engine.gates.ladders[tk].fired)] for tk in order
+        },
+    }
+    await engine.stop()
+    return result
+
+
+async def test_group_preserves_digest_selection_on_reversal():
+    result = await random_headlines(198)
+    [company] = [row for row in result["digest"] if row[2]]
+    assert company[:2] == ["news_and_move", "MSFT"]
+    assert company[3] == "Microsoft CEO resigns"
+
+
+async def test_group_does_not_hide_rearmed_step():
+    result = await random_headlines(2938)
+    assert result["fired"]["AAPL"] == [[4, "up", 0], [4, "up", 1]]
+
+
+@pytest.mark.parametrize("headline", [PRODUCT, CEO, TAKEOVER])
+@pytest.mark.parametrize("quiet", [True, False])
+@pytest.mark.parametrize("sign", [-1, 1])
+async def test_news_after_group(headline, quiet, sign):
+    result = await steps(4, 4.5, False, (headline, 4), sign, quiet, TICKERS)
+    [group] = result["digest" if quiet else "pushes"]
+    assert group["kind"] == "market_wide" and set(group["tickers"]) == set(TICKERS)
+    assert group["move_pct"] == sign * 4.5
+    if quiet:
+        assert group["headline"] == headline and group["story_id"]
+        assert not result["pushes"]
+    else:
+        assert not result["digest"]
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+async def test_direct_second_rung_is_individual(sign):
+    result = await steps(3, 4.5, False, (None, 0), sign, False, TICKERS)
+    assert [push["tickers"] for push in result["pushes"]] == [["AAPL"], ["MSFT"]]
+    [last] = result["digest"]
+    assert last["tickers"] == ["NVDA"]
+    assert all(row["ladder_level"] == 4 for row in [*result["pushes"], last])
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+async def test_deferred_headline_climbs_before_wake(sign):
+    result = await steps(3, 3.5, True, (CEO, 0), sign, True, TICKERS)
+    assert not result["pushes"]
+    headline, *peers, group = result["digest"]
+    assert headline["headline"] == CEO and headline["move_pct"] == sign * 4.5
+    assert [row["ticker"] for row in peers] == ["MSFT", "NVDA"]
+    assert all(row["ladder_level"] == 4 for row in [headline, *peers])
+    assert group["tickers"] == ["MSFT", "AAPL", "NVDA"]
+    assert group["move_pct"] == pytest.approx(sign * 3.5)
+    assert "MSFT, AAPL, NVDA" in group["headline"]
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+async def test_group_does_not_spend_next_step(sign):
+    result = await steps(3, 3.5, True, (CEO, 4), sign, False, TICKERS)
+    assert all([level for level, _, _ in fired] == [3] for fired in result["fired"][0].values())
+    group, apple = result["pushes"]
+    assert group["kind"] == "market_wide" and group["move_pct"] == pytest.approx(sign * 3.5)
+    assert apple["tickers"] == ["AAPL"] and CEO in apple["reason"]
+    assert apple["move_pct"] == sign * 4.5 and apple["ladder_level"] == 4
+
+
+@pytest.mark.parametrize("trigger,initial", [(3, 3.5), (4, 4.5)])
+async def test_deferred_headline_climbing_before_wake(trigger, initial):
+    result = await steps(trigger, initial, True, (PRODUCT, 0), 1, True, TICKERS)
+    [group] = [row for row in result["digest"] if row["kind"] == "market_wide"]
+    [apple] = [row for row in result["digest"] if row["headline"] == PRODUCT]
+    assert "AAPL" in group["headline"] and set(group["tickers"]) == set(TICKERS)
+    assert group["move_pct"] == pytest.approx(initial)
+    assert apple["ladder_level"] > trigger
 
 
 @pytest.mark.parametrize("news", ["ceo", "product"])
@@ -153,7 +332,8 @@ async def test_capped_apple_with_subtrigger_peers(news, sign):
 
 @pytest.mark.parametrize("sign", [-1, 1])
 @pytest.mark.parametrize("order", list(permutations(TICKERS)))
-async def test_group_before_company_confirmation(sign, order):
+@pytest.mark.parametrize("climb", [False, True])
+async def test_group_before_company_confirmation(sign, order, climb):
     clock = FakeClock(et(*DAY, 14, 0))
     cfg = engine_settings()
     by_symbol = {t.symbol: t for t in cfg.tickers}
@@ -167,11 +347,16 @@ async def test_group_before_company_confirmation(sign, order):
     assert group.deferred and set(group.members) == set(order)
     await engine.on_news([make_article(PRODUCT, "AAPL", clock.now())])
     await poll_group(engine, clock, prices, 4)
+    if climb:
+        await poll_group(engine, clock, {**prices, "AAPL": 100 + sign * 7.5}, 4)
     digest = await engine.build_digest("wake")
     assert not await bus_events(engine, "alert")
     [headline, move] = digest.items
     assert headline.headline == PRODUCT and headline.story_id
-    assert headline.move_pct is None
+    if climb:
+        assert headline.move_pct == sign * 7.5
+    else:
+        assert headline.move_pct is None
     assert move.alert_id == group.id and "AAPL" in move.headline and move.move_pct == sign * 4.5
     await engine.stop()
 
@@ -248,7 +433,7 @@ async def test_group_competes_for_last_slot(order, sign, used):
     await engine.stop()
 
 
-def without_duplicate(result):
+def without_duplicate(result, trigger=4):
     """All movers count toward group formation. Display an individual step only once."""
     rows = result["pushes"] + result["digest"]
     for group in rows:
@@ -257,7 +442,7 @@ def without_duplicate(result):
         covered = {
             row["tickers"][0]
             for row in rows
-            if row["ladder_level"] == 4 and row["direction"] == group["direction"]
+            if row["ladder_level"] == trigger and row["direction"] == group["direction"]
         }
         original = group["tickers"]
         members = [t for t in original if t not in covered]
@@ -276,6 +461,17 @@ def without_duplicate(result):
 async def differential(record, compare):
     baseline = json.loads(compare.read_text()) if compare else {}
     results = {}
+    for seed in range(3000):
+        key = f"random-{seed}"
+        results[key] = await random_headlines(seed)
+        if compare:
+            assert results[key] == baseline[key], key
+    for case in STEP_CASES:
+        key = json.dumps(case)
+        result = await steps(*case)
+        results[key] = result
+        if compare:
+            assert without_duplicate(baseline[key], case[0]) == result, case
     for case in CASES:
         key = json.dumps(case)
         result = await outcome(*case)

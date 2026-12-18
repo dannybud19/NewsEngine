@@ -46,7 +46,7 @@ from newsengine.classify.rules import RUMOUR_FLAG, classify
 from newsengine.clock import Clock
 from newsengine.cluster.deals import company_ids, deal_side
 from newsengine.cluster.embedder import Embedder, HashingEmbedder, embed_text
-from newsengine.cluster.guards import Features, hard_conflict, is_roundup, money_match
+from newsengine.cluster.guards import Features, hard_conflict, is_roundup, money_match, parse_money
 from newsengine.cluster.shingles import copy_similarity
 from newsengine.config import ClusteringSettings, EmbedderThresholds
 from newsengine.logging import get_logger
@@ -637,10 +637,21 @@ class Clusterer:
         assert fa is not None
         opposite = False
         ordinary: list[Features] = []
+        # The ordinary title guard has no access to a bid quoted only in
+        # the snippet. Require one consistent price across the entire deal
+        # before adding a match that the ordinary paths did not find.
+        prices = set(fa.money)
+        if s.event_type is not EventType.EARNINGS:
+            prices.update(parse_money(a.snippet or ""))
         for mid in s.article_ids:
             fb = self._feat(mid, s.ticker)
             if fb is None:
                 return False
+            if s.event_type is not EventType.EARNINGS:
+                prices.update(fb.money)
+                prices.update(parse_money(self._articles[mid].snippet or ""))
+                if len(prices) > 1:
+                    return False
             other = self._side(mid, s)
             if other is None or other[0] != side[0]:
                 return False

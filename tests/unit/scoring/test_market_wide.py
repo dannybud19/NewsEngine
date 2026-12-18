@@ -199,10 +199,8 @@ def test_market_wide_not_exempt_when_members_small() -> None:
     assert res.alert.tier is Tier.DIGEST_PRIORITY
 
 
-def test_three_percent_trigger_member_gets_no_own_same_step_alert() -> None:
-    """O-71(f): at a 3% trigger AAPL (-4.3%, the 4% rung) and MSFT/GOOGL (-3.3%) sell off in
-    the same poll. Before the fix AAPL pushed its own 4% price-only alert AND was listed in the
-    market-wide alert. Every rung below the 7% escalation step is covered by the group."""
+def test_three_percent_trigger_same_poll_keeps_both_pushes() -> None:
+    """The 4% alert already covers AAPL's first crossing. Only its peers need listing."""
     from tests.fakes.scenarios import settings
 
     cfg = settings()
@@ -213,14 +211,14 @@ def test_three_percent_trigger_member_gets_no_own_same_step_alert() -> None:
         cfg=cfg,
     )
     pushes = [p.alert for p in rig.pushes() if p.alert]
-    assert [a.kind for a in pushes] == [AlertKind.MARKET_WIDE]
-    assert set(pushes[0].members) == {"AAPL", "MSFT", "GOOGL"}
-    assert len(rig.gates.interrupts) == 1
+    own, group = pushes
+    assert own.kind is AlertKind.PRICE_ONLY and own.tickers == ["AAPL"] and own.ladder_level == 4
+    assert group.kind is AlertKind.MARKET_WIDE and group.members == ["MSFT", "GOOGL"]
+    assert len(rig.gates.interrupts) == 2
 
 
-def test_three_percent_trigger_member_climbing_to_four_stays_grouped() -> None:
-    """O-71(f): a member that joined at 3% and climbs to the 4% rung inside the group is still
-    covered by the group (no own sub-7% alert); its 7% step still pushes [O-40, O-49]."""
+def test_three_percent_trigger_member_climbing_to_four_keeps_both_escalations() -> None:
+    """A 3% group does not spend the later 4% or 7% steps [O-40, O-49]."""
     from tests.fakes.scenarios import settings
 
     cfg = settings()
@@ -237,9 +235,11 @@ def test_three_percent_trigger_member_climbing_to_four_stays_grouped() -> None:
     pushes = [p.alert for p in rig.pushes() if p.alert]
     assert [(a.kind, a.ladder_level) for a in pushes] == [
         (AlertKind.MARKET_WIDE, None),
+        (AlertKind.PRICE_ONLY, 4),
         (AlertKind.PRICE_ONLY, 7),
     ]
-    assert pushes[1].tickers == ["AAPL"]
+    assert pushes[1].tickers == pushes[2].tickers == ["AAPL"]
+    assert set(pushes[0].members) == {"AAPL", "MSFT", "GOOGL"}
 
 
 def test_default_trigger_same_poll_no_double_alert_any_order() -> None:
