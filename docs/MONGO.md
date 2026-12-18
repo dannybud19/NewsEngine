@@ -142,7 +142,12 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   re-arm counter), so it is stored next to any earlier alert, never over it. A step
   that the SQLite alert cache shows as already sent stays sent until the move really
   drops under the re-arm level; a drop seen during the outage is saved in SQLite and
-  still counts after Mongo history is read (owner decision D-24 for the hold). If
+  still counts after Mongo history is read (owner decision D-24 for the hold). When
+  Mongo returns with the alert for a held move, the hold ends. When it returns without
+  one, the hold stays in `held_moves` until a live quote under the re-arm level: the
+  alert may have been sent by a run whose local files are gone. A snapshot or stale
+  price never counts as a reset. An alert that the snapshot, event log or SQLite cache
+  knows and Mongo lacks is queued for Mongo at start and on recovery. If
   `state/local.sqlite3` itself is lost during the outage, the new file cannot vouch for
   what was sent, so every ticker starts with unknown history again even when the
   snapshot survived: a standing move is held and a new crossing gets a new key. The

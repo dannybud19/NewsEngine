@@ -221,9 +221,10 @@ async def test_held_first_move_survives_restarts_during_outage(tmp_path: Path, c
 
 
 async def test_hold_is_dropped_when_restart_finds_mongo(tmp_path: Path) -> None:
-    """A saved hold must not outlive the outage: with history back, Mongo's rows decide."""
+    """A saved hold must not outlive the outage when Mongo's rows can decide: the row is
+    there, so the hold is answered, nothing is pushed and nothing stays saved."""
     clock = FakeClock(NOW)
-    fake = FakeMongo()  # no earlier alert: the move is really new
+    fake, prior = await mongo_with_nvda_alert(clock, nvda_market(clock))
     fake.down = True
     box = Box(tmp_path, fake, clock, nvda_market(clock))
     await box.start()
@@ -234,10 +235,44 @@ async def test_hold_is_dropped_when_restart_finds_mongo(tmp_path: Path) -> None:
     eng = await box.start()
     try:
         await clock.run_until(clock.now() + 4 * MIN)
-        [push] = await box.events()
-        assert push.payload["tickers"] == ["NVDA"] and push.payload["arm"] == 0
+        assert await box.events() == []
+        assert await remote_on(fake).alerts() == [prior]
         assert (await eng.health())["held_moves"] == {}
         assert eng.localdb.kv_get("engine:initial_moves") == ""
+    finally:
+        await box.stop()
+
+
+async def test_hold_without_a_mongo_row_waits_for_a_live_reset(tmp_path: Path) -> None:
+    """D-24 as extended in round 6. Until then this case expected a push once a restart
+    found Mongo with no row. The engine cannot tell a really new move from one whose
+    alert was pushed by a run whose files are gone and never reached Mongo, so the hold
+    stays, saved and visible, until a live reset; the next crossing then alerts."""
+    clock = FakeClock(NOW)
+    fake = FakeMongo()  # no earlier row
+    fake.down = True
+    market = nvda_market(clock)
+    box = Box(tmp_path, fake, clock, market)
+    await box.start()
+    await clock.run_until(clock.now() + 4 * MIN)
+    assert await box.events() == []
+    await box.stop(crash=True)
+    fake.down = False
+    eng = await box.start()
+    try:
+        await clock.run_until(clock.now() + 4 * MIN)
+        assert await box.events() == []
+        assert (await eng.health())["held_moves"] == {"NVDA": 4}
+        assert "NVDA" in eng.localdb.kv_get("engine:initial_moves")
+        market.set_move("NVDA", clock.now(), 0.0)
+        await clock.run_until(clock.now() + 2 * MIN)
+        assert (await eng.health())["held_moves"] == {}
+        assert eng.localdb.kv_get("engine:initial_moves") == ""
+        market.set_move("NVDA", clock.now(), 4.6)
+        await clock.run_until(clock.now() + 5 * MIN)
+        [push] = await box.events()
+        assert push.payload["tickers"] == ["NVDA"]
+        assert [a.id for a in await remote_on(fake).alerts()] == [push.payload["id"]]
     finally:
         await box.stop()
 

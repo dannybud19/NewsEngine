@@ -62,6 +62,7 @@ markers = [
     "integration: may open 127.0.0.1 sockets (run by make test-integration)",
     "mongo: needs a real MongoDB (skipped unless MONGODB_URI is set)",
     "needs_model: needs a downloaded embedding model (skipped offline)",
+    "real_fsync: keep the real snapshot fsync that the suite otherwise stubs",
 ]
 
 # ---------------------------------------------------------------- ruff

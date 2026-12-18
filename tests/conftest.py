@@ -52,9 +52,12 @@ def _reset_structlog() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
-def _no_snapshot_fsync(monkeypatch: pytest.MonkeyPatch) -> None:
+def _no_snapshot_fsync(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Snapshots are saved thousands of times per run and no test cuts the power, so the
-    disk flush only adds wall time (a lot on a slow disk). The atomic replace stays."""
+    disk flush only adds wall time (a lot on a slow disk). The atomic replace stays.
+    A test marked ``real_fsync`` keeps the real flush."""
+    if request.node.get_closest_marker("real_fsync") is not None:
+        return
     monkeypatch.setattr("newsengine.store.snapshot.os.fsync", lambda fd: None)
 
 

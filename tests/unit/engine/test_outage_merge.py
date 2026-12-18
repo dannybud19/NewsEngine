@@ -37,18 +37,19 @@ HOWS = [pytest.param(h, marks=SLOW) if h == "stop" else h for h in HOW_NAMES]
 KEPT = [(True, True), (False, True), (True, False)]
 
 
-def spread(*axes: list[Any], fast: int = 0) -> list[Any]:
+def spread(*axes: list[Any], fast: int = 0, keep: Any = ()) -> list[Any]:
     """The full product of ``axes``. The fast suite keeps a diagonal through it: case ``t``
     takes value ``t`` of every axis, wrapping round the short ones, for ``fast`` cases
     (default: the longest axis). So each value of each axis, restart modes included, stays
-    in ``make check``; the rest of the product runs in ``make check-all``."""
+    in ``make check``; the rest of the product runs in ``make check-all``. ``keep`` names
+    further cases (by their values) that stay fast: the ones that alone catch a fix."""
     count = fast or max(len(axis) for axis in axes)
     diagonal = {tuple(t % len(axis) for axis in axes) for t in range(count)}
     out = []
     for combo in itertools.product(*(range(len(axis)) for axis in axes)):
         values = [axis[i] for axis, i in zip(axes, combo, strict=True)]
         flat = [v for value in values for v in (value if isinstance(value, tuple) else (value,))]
-        marks = [] if combo in diagonal else [SLOW]
+        marks = [] if combo in diagonal or tuple(flat) in keep else [SLOW]
         out.append(pytest.param(*flat, marks=marks, id="-".join(str(v) for v in flat)))
     return out
 

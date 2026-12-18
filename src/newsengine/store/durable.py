@@ -366,6 +366,7 @@ class DurableStore:
         for a in alerts:
             await self.hot.restore_alert(a)
             self._cache_alert(a.id)
+        self._queue_missing_alerts(alerts, await self.hot.alerts(since=cutoff, limit=WARM_LIMIT))
         stories = await r.stories(cutoff, limit=WARM_LIMIT)
         for s in stories:
             if await self.hot.get_story(s.id) is None:
@@ -379,6 +380,21 @@ class DurableStore:
             await self.hot.add_ticks(await r.ticks(t, cutoff, now))
         self._warmed = list_states is not None
         log.info("store.warmed", alerts=len(alerts), stories=len(stories), tickers=len(tickers))
+
+    def _queue_missing_alerts(self, stored: list[Alert], local: list[Alert]) -> None:
+        """An alert that local evidence knows and Mongo lacks is queued, whatever became
+        of its outbox row (a lost SQLite file takes the row with it). Mongo's own rows
+        are never touched: an id or dedupe key it already has is left alone [O-41]."""
+        have = {a.id for a in stored} | {a.dedupe_key for a in stored}
+        rows = self.localdb.fetch_sync(
+            "SELECT doc FROM outbox WHERE op IN ('add_alert', 'update_alert')"
+        )
+        have |= {json.loads(doc).get("id") for (doc,) in rows}
+        missing = [a for a in local if a.id not in have and a.dedupe_key not in have]
+        for a in sorted(missing, key=lambda a: (a.created_at, a.id)):
+            self._enqueue("alerts", "add_alert", a.model_dump(mode="python"))
+        if missing:
+            log.info("store.alerts_queued_for_mongo", alerts=len(missing))
 
     async def _replay_pending_into_hot(self) -> None:
         rows = self.localdb.fetch_sync("SELECT id, op, doc FROM outbox ORDER BY id")

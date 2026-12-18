@@ -250,7 +250,7 @@ class AlertGates:
         lad = self._lad(ticker)
         if abs(move) < self.rearm:
             current = [f for f in lad.fired if f[2] == lad.arm and f[0] >= self.first_rung]
-            if current:
+            if current and self._seen_after(lad, current, state.observed_at):
                 lad.arm = max(lad.arm + 1, lad.floor or 0)
                 lad.floor = None
                 rearmed = True
@@ -265,6 +265,23 @@ class AlertGates:
         ):
             self.split_holds.discard(ticker)
         return rearmed
+
+    def _seen_after(
+        self, lad: _Ladder, steps: list[tuple[int, str, int]], observed_at: datetime | None
+    ) -> bool:
+        """Only a price dated after a step fired can end it. A price left over from before
+        (a stale snapshot, a quote that stopped updating) is not a reset [O-51]."""
+        if observed_at is None:
+            return False
+        for f in steps:
+            alert = self.alerts.get(lad.alert_ids.get(f, ""))
+            if alert is not None and observed_at <= alert.created_at:
+                return False
+        return True
+
+    def step_fired(self, ticker: str, level: int, direction: str) -> bool:
+        """True when known history has this ladder step fired today, on any arm."""
+        return any(f[0] >= level and f[1] == direction for f in self._lad(ticker).fired)
 
     def below_rearm(self, ticker: str, state: PriceState) -> bool:
         """True when this observation is a reset: the move is under the re-arm level."""

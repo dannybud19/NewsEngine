@@ -143,7 +143,10 @@ async def test_sqlite_lost_twice_in_one_outage_still_holds(tmp_path: Path, how: 
         assert new_alerts(await box.events()) == [push]
         rows = {a.id: a for a in await remote_on(fake).alerts()}
         assert rows[prior.id] == prior and push.payload["id"] != prior.id
-        # the alert queued in the lost file never reached Mongo; nothing else was written
+        # nothing else was written; while the snapshot survives it still knows the alert,
+        # so the row queued in the lost file is queued again and reaches Mongo
         assert set(rows) <= {prior.id, push.payload["id"]}
+        if how == "wipe":
+            assert set(rows) == {prior.id, push.payload["id"]}
     finally:
         await box.stop()
