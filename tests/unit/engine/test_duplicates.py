@@ -443,28 +443,28 @@ async def test_pending_reject_replay_preserves_both_histories(tmp_path: Path, le
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
-    "other",
+    "other, msft_count, nvda_count, pushes",
     [
-        "Nvidia rival AMD agrees to be acquired by Microsoft",
-        "Microsoft to buy Nvidia competitor, AMD",
-        "Microsoft to acquire a rival of Nvidia",
-        "Rival of Nvidia agrees to be acquired by Microsoft",
-        "Microsoft to acquire AMD, a rival of Nvidia",
-        "AMD, backed by Nvidia, agrees to be acquired by Microsoft",
-        "Microsoft to acquire Nvidia-backed CoreWeave",
-        "Microsoft to buy AI startup backed by Nvidia",
-        "Microsoft to buy AMD after Nvidia retreats",
-        "Microsoft to buy Nvidia chip supplier",
-        "Microsoft to buy NVDA's rival",
-        "Microsoft to buy Jensen Huang",
-        "Nvidia receives a $40 chip offer from Microsoft",
-        "Microsoft to acquire AMD from Nvidia",
-        "Microsoft to acquire AMD from rival Nvidia",
-        "Microsoft to acquire AMD, beating rival Nvidia",
-        "AMD to be acquired by Nvidia rival Microsoft",
+        ("Nvidia rival AMD agrees to be acquired by Microsoft", 2, 2, 0),
+        ("Microsoft to buy Nvidia competitor, AMD", 1, 1, 1),
+        ("Microsoft to acquire a rival of Nvidia", 2, 1, 1),
+        ("Rival of Nvidia agrees to be acquired by Microsoft", 2, 2, 0),
+        ("Microsoft to acquire AMD, a rival of Nvidia", 2, 2, 0),
+        ("AMD, backed by Nvidia, agrees to be acquired by Microsoft", 2, 2, 0),
+        ("Microsoft to acquire Nvidia-backed CoreWeave", 2, 2, 0),
+        ("Microsoft to buy AI startup backed by Nvidia", 2, 2, 0),
+        ("Microsoft to buy AMD after Nvidia retreats", 2, 2, 0),
+        ("Microsoft to buy Nvidia chip supplier", 1, 1, 1),
+        ("Microsoft to buy NVDA's rival", 2, 2, 0),
+        ("Microsoft to buy Jensen Huang", 2, 2, 0),
+        ("Nvidia receives a $40 chip offer from Microsoft", 2, 1, 1),
+        ("Microsoft to acquire AMD from Nvidia", 2, 2, 0),
+        ("Microsoft to acquire AMD from rival Nvidia", 2, 2, 0),
+        ("Microsoft to acquire AMD, beating rival Nvidia", 2, 2, 0),
+        ("AMD to be acquired by Nvidia rival Microsoft", 1, 2, 0),
     ],
 )
-async def test_only_target_can_confirm_takeover(other: str, reverse: bool) -> None:
+async def test_bystander_keeps_main_confirmation(other, msft_count, nvda_count, pushes, reverse):
     clock = FakeClock(et(*DAY, 10, 0))
     engine = make_engine(clock, FakeMarket(clock))
     await engine.start(run_children=False)
@@ -475,13 +475,15 @@ async def test_only_target_can_confirm_takeover(other: str, reverse: bool) -> No
     for title, outlet in zip(pair, ("reuters", "bloomberg"), strict=True):
         await engine.on_news([make_article(title, ("MSFT", "NVDA"), clock.now(), outlet=outlet)])
         clock.advance(60)
-    assert not await bus_events(engine, "alert")
-    assert len(engine.clusterer.stories("MSFT")) == 2
+    assert len(await bus_events(engine, "alert")) == pushes
+    assert len(engine.clusterer.stories("MSFT")) == msft_count
     nvda = engine.clusterer.stories("NVDA")
-    [target] = [s for s in nvda if s.event_type is EventType.TAKEOVER_TARGET]
-    assert target.corroboration is Corroboration.SINGLE_SOURCE
-    assert all(s.event_type is not EventType.MA_ACQUIRER for s in nvda)
-    # A second actual report still interrupts at a flat price.
+    assert len(nvda) == nvda_count
+    expected = Corroboration.CONFIRMED if pushes else Corroboration.SINGLE_SOURCE
+    assert all(s.corroboration is expected for s in nvda)
+    # The explicit active/passive pair confirms. Main discounts a later
+    # takeover as a follow-up when a separate same-type story came first.
+    follows = reverse and len(nvda) == 2 and nvda[0].event_type is EventType.TAKEOVER_TARGET
     await engine.on_news(
         [
             make_article(
@@ -489,8 +491,16 @@ async def test_only_target_can_confirm_takeover(other: str, reverse: bool) -> No
             )
         ]
     )
-    [push] = await bus_events(engine, "alert")
-    assert push.payload["kind"] == "critical_news" and push.payload["tickers"] == ["NVDA"]
+    [confirmed] = [
+        s for s in engine.clusterer.stories("NVDA") if s.corroboration is Corroboration.CONFIRMED
+    ]
+    assert confirmed.event_type is EventType.TAKEOVER_TARGET
+    events = await bus_events(engine, "alert")
+    if follows:
+        assert not events
+    else:
+        [push] = events
+        assert push.payload["kind"] == "critical_news" and push.payload["tickers"] == ["NVDA"]
     await engine.stop()
 
 
@@ -512,7 +522,7 @@ async def test_priced_bid_confirms_the_named_target(reverse: bool) -> None:
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-async def test_bid_for_assets_does_not_confirm_a_takeover(reverse: bool) -> None:
+async def test_division_bids_keep_main_confirmation(reverse: bool) -> None:
     clock = FakeClock(et(*DAY, 10, 0))
     engine = make_engine(clock, FakeMarket(clock))
     await engine.start(run_children=False)
@@ -526,10 +536,10 @@ async def test_bid_for_assets_does_not_confirm_a_takeover(reverse: bool) -> None
     for title, outlet in zip(pair, ("reuters", "bloomberg"), strict=True):
         await engine.on_news([make_article(title, "NVDA", clock.now(), outlet=outlet)])
         clock.advance(60)
-    assert not await bus_events(engine, "alert")
-    assert all(
-        s.event_type is not EventType.TAKEOVER_TARGET for s in engine.clusterer.stories("NVDA")
-    )
+    [push] = await bus_events(engine, "alert")
+    assert push.payload["kind"] == "critical_news"
+    [story] = engine.clusterer.stories("NVDA")
+    assert story.event_type is EventType.TAKEOVER_TARGET
     await engine.stop()
 
 

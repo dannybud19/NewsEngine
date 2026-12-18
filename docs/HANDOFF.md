@@ -27,6 +27,12 @@ Paste `docs/devin/PROMPT.md` into a new Devin session. It is self-contained.
 
 O-71(f) market-wide member double alert; O-76 after-hours measured from today's close; O-64(c) active/passive deal headlines merge; O-64(d) EPS vs revenue not split; O-60(a) remember future-dated rejects; O-60(b) EDGAR limiter per request; dedupe keys survive restart; O-74 T3 rule only if no forever field is dropped.
 
+### Alert-quality follow-ups from baseline comparisons
+
+- Investigate false NVDA takeover interrupts on two chip or share purchase lists, division bids, and bystander references. The existing classifier and singleton match can confirm those reports even at flat prices.
+- Check deal conflicts before enrichment attaches an article. A Microsoft $40 billion Nvidia bid and an Apple $70 billion bid can confirm one story through the enrichment callback.
+- Distinguish current EPS from comparisons. A matching prior-year EPS or shared revenue can confirm stories with conflicting current EPS.
+
 ## H2 scope (runtime and ops)
 
 API serves immediately while Mongo connects in background; `make check` back under 60 s (was 6m40s); O-72 (h) to (n); O-64(e) `make install`; O-71(g) `summaries.jsonl`; `/health` shows embedder, summariser breaker and fallback count, spend; Docker `ML=1` or loud warning; `host.docker.internal` docs; prune old recordings; EDGAR blocked with a clear message if `SEC_USER_AGENT` is the placeholder.

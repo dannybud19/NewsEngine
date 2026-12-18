@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from newsengine.cluster.deals import company_ids, deal_side
 from newsengine.cluster.guards import (
     Features,
     counterparty,
@@ -123,23 +124,20 @@ def test_counterparty() -> None:
 
 
 def test_counterparty_seen_from_the_watched_company() -> None:
-    """O-64(c): the passive headline names the same counterparty as the active one."""
-    own = ["MSFT", "Microsoft", "Satya Nadella"]
+    names = company_ids({"MSFT": ["Microsoft", "Satya Nadella"], "ATVI": ["Activision"]})
     active = "Microsoft to acquire Activision for $69 billion"
     passive = "Activision agrees to be acquired by Microsoft"
-    assert counterparty(active, own) == counterparty(passive, own) == "activision"
-    assert counterparty("EXCLUSIVE: Activision to be bought by Microsoft, sources say", own) == (
-        "activision"
-    )
-    assert counterparty("UPDATE 2-Activision Blizzard to be taken over by Microsoft", own) == (
-        "activision"
-    )
-    # seen from the target, both name the buyer
-    target = ["ATVI", "Activision"]
-    assert counterparty(active, target) == counterparty(passive, target) == "microsoft"
-    # without a subject there is no counterparty, never the watched company itself
-    assert counterparty("The deal with Microsoft is off", own) is None
-    # no own names: unchanged
+    for title, voice in [(active, False), (passive, True)]:
+        assert deal_side(title, "MSFT", E.MA_ACQUIRER, names) == ("ATVI", voice)
+        assert deal_side(title, "ATVI", E.TAKEOVER_TARGET, names) == ("MSFT", voice)
+    for partial in (
+        "EXCLUSIVE: Activision to be bought by Microsoft, sources say",
+        "UPDATE 2-Activision Blizzard to be taken over by Microsoft",
+        "The deal with Microsoft is off",
+        "Microsoft to acquire Nvidia, AMD chips for AI servers",
+        "Microsoft to buy Nvidia, Intel chips for data centers",
+    ):
+        assert deal_side(partial, "MSFT", E.MA_ACQUIRER, names) is None
     assert counterparty(passive) == "microsoft"
 
 
@@ -200,7 +198,12 @@ def test_money_metric_labels() -> None:
 
 def test_eps_and_revenue_figures_do_not_conflict() -> None:
     ft = Features.of_text
-    assert hard_conflict(ft(EPS, EventType.EARNINGS), ft(REVENUE, EventType.EARNINGS)) is None
+    assert (
+        hard_conflict(
+            ft(EPS, EventType.EARNINGS), ft(REVENUE, EventType.EARNINGS), cross_metric=True
+        )
+        is None
+    )
     both = "Nvidia earns $0.81 a share on sales of $35.1B"
     assert hard_conflict(ft(both), ft(EPS)) is None
     assert hard_conflict(ft(both), ft(REVENUE)) is None
@@ -231,7 +234,19 @@ def test_metric_label_stops_at_a_comma() -> None:
     ]
     ft = Features.of_text
     a = ft("Nvidia Q3 earnings beat estimates, EPS of $0.81, revenue tops forecasts")
-    assert hard_conflict(a, ft("Nvidia Q3 earnings beat estimates, revenue $35.1 billion")) is None
+    revenue = "Nvidia Q3 earnings beat estimates, revenue $35.1 billion"
+    assert hard_conflict(a, ft(revenue)) == "money"
+    assert (
+        hard_conflict(
+            ft(
+                "Nvidia Q3 earnings beat estimates, EPS of $0.81, revenue tops forecasts",
+                E.EARNINGS,
+            ),
+            ft(revenue, E.EARNINGS),
+            cross_metric=True,
+        )
+        is None
+    )
     b = ft("Nvidia Q3 earnings beat estimates, EPS of $0.62, revenue tops forecasts")
     assert hard_conflict(a, b) == "money"
     assert hard_conflict(ft(REVENUE), ft("Nvidia Q3 revenue $30.0 billion")) == "money"

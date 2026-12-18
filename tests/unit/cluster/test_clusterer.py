@@ -409,7 +409,7 @@ ALIASES = {"MSFT": ["Microsoft"], "NVDA": ["Nvidia"], "AAPL": ["Apple"]}
             "MSFT",
             "Microsoft to acquire AI startup Perplexity",
             "Perplexity agrees to be acquired by Microsoft",
-            True,
+            False,
         ),
         (
             "MSFT",
@@ -421,19 +421,19 @@ ALIASES = {"MSFT": ["Microsoft"], "NVDA": ["Nvidia"], "AAPL": ["Apple"]}
             "MSFT",
             "Microsoft to buy Triller",
             "TikTok rival, Triller, to be acquired by Microsoft",
-            True,
+            False,
         ),
         (
             "MSFT",
             "Microsoft to acquire Sony rival, Nintendo",
             "Nintendo to be bought by Microsoft",
-            True,
+            False,
         ),
         (
             "MSFT",
             "Microsoft to buy Call of Duty maker Activision",
             "Video game maker Activision to be bought by MSFT",
-            True,
+            False,
         ),
         ("NVDA", "Nvidia buys Run:ai", "Run:ai to be acquired by NVDA", True),
         ("MSFT", "Microsoft buys Slack", "Microsoft to buy a rival of Slack", False),
@@ -442,7 +442,7 @@ ALIASES = {"MSFT": ["Microsoft"], "NVDA": ["Nvidia"], "AAPL": ["Apple"]}
             "MSFT",
             "Microsoft buys Activision, the latest game studio to be acquired",
             "Activision agrees to be acquired by MSFT",
-            True,
+            False,
         ),
         ("MSFT", "Microsoft buys AMD", "Microsoft to acquire AMD from rival Nvidia", True),
         ("MSFT", "Microsoft buys AMD", "Microsoft to acquire Intel from AMD", False),
@@ -452,37 +452,37 @@ ALIASES = {"MSFT": ["Microsoft"], "NVDA": ["Nvidia"], "AAPL": ["Apple"]}
             "Microsoft buys SoftBank",
             False,
         ),
-        ("MSFT", "Microsoft buys AMD", "Nvidia rival AMD agrees to be bought by Microsoft", True),
+        ("MSFT", "Microsoft buys AMD", "Nvidia rival AMD agrees to be bought by Microsoft", False),
         (
             "MSFT",
             "Microsoft to buy Uber rival Via for as much as $2 billion",
             "Via to be acquired by Microsoft",
-            True,
+            False,
         ),
         (
             "GOOGL",
             "Alphabet to buy Via",
             "Alphabet to acquire Uber rival Via in a definitive agreement",
-            True,
+            False,
         ),
         (
             "GOOGL",
             "Alphabet to buy Via",
             "Alphabet to acquire Uber rival Via for as much as $2 billion",
-            True,
+            False,
         ),
         (
             "GOOGL",
             "Google buys Uber competitor, Via, for roughly $3 billion",
             "Alphabet to buy Via",
-            True,
+            False,
         ),
         ("GOOGL", "Google buys Uber rival via debt financing", "Alphabet to buy Via", False),
         (
             "AMZN",
             "Amazon buys ASOS competitor, ABOUT YOU",
             "ABOUT YOU to be bought by Amazon",
-            True,
+            False,
         ),
         ("AMZN", "Amazon to buy Next for $15 a share", "Next to be acquired by AMZN", True),
         ("AMZN", "Amazon to acquire One Medical", "One Equity to be acquired by Amazon", False),
@@ -490,9 +490,9 @@ ALIASES = {"MSFT": ["Microsoft"], "NVDA": ["Nvidia"], "AAPL": ["Apple"]}
             "AMZN",
             "AI startup One Medical to be acquired by Amazon",
             "AI startup One Equity to be acquired by Amazon",
-            False,
+            True,
         ),
-        ("AAPL", "Apple to buy tech startup Orbit", "Orbit to be acquired by AAPL", True),
+        ("AAPL", "Apple to buy tech startup Orbit", "Orbit to be acquired by AAPL", False),
         ("MSFT", "Microsoft buys music startup", "Microsoft buys payments startup", False),
     ],
 )
@@ -503,12 +503,16 @@ async def test_deal_party_spans(ticker, first, second, same, reverse) -> None:
     titles = (second, first) if reverse else (first, second)
     for i, title in enumerate(titles):
         (update,) = await feed(cl, clock, make_article(title, ticker, T0 + i * M))
-        assert update.story.event_type is EventType.MA_ACQUIRER
+        # Main assigns the passive role on a second predicate in the same title.
+        expected = (
+            EventType.TAKEOVER_TARGET if title.endswith("to be acquired") else EventType.MA_ACQUIRER
+        )
+        assert update.story.event_type is expected
     assert len(cl.stories(ticker)) == (1 if same else 2)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-async def test_similarity_is_not_takeover_evidence(reverse: bool) -> None:
+async def test_similarity_retains_main_classification_and_confirmation(reverse: bool) -> None:
     titles = ["Microsoft to buy Nvidia", "Microsoft to buy Nvidia rival AMD"]
     if reverse:
         titles.reverse()
@@ -517,9 +521,9 @@ async def test_similarity_is_not_takeover_evidence(reverse: bool) -> None:
     for i, title in enumerate(titles):
         await feed(cl, clock, make_article(title, "NVDA", T0 + i * M, outlet=("reuters", "wsj")[i]))
     [story] = cl.stories("NVDA")
-    assert story.event_type is EventType.TAKEOVER_TARGET
-    assert story.corroboration is Corroboration.SINGLE_SOURCE
-    assert story.headline == "Microsoft to buy Nvidia"
+    assert story.event_type is EventType.MA_ACQUIRER
+    assert story.corroboration is Corroboration.CONFIRMED
+    assert story.headline == titles[0]
     await cl.attach(
         story.id,
         [
@@ -528,7 +532,7 @@ async def test_similarity_is_not_takeover_evidence(reverse: bool) -> None:
             )
         ],
     )
-    assert cl.stories("NVDA")[0].corroboration is Corroboration.SINGLE_SOURCE
+    assert cl.stories("NVDA")[0].corroboration is Corroboration.CONFIRMED
 
 
 async def test_deal_type_is_per_ticker() -> None:
@@ -657,14 +661,14 @@ async def test_passive_headline_for_another_target_stays_split() -> None:
         "Alphabet to acquire Uber rival Via",
     ],
 )
-async def test_named_rival_at_end_of_subject(headline: str) -> None:
+async def test_rival_descriptor_retains_main_split(headline: str) -> None:
     clock = FakeClock(T0)
     cl = Clusterer(
         InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=FULL_ALIASES
     )
     await feed(cl, clock, make_article("Alphabet to buy Via", "GOOGL", T0))
     (up,) = await feed(cl, clock, make_article(headline, "GOOGL", T0 + M))
-    assert not up.is_new and up.story.event_type is EventType.MA_ACQUIRER
+    assert up.is_new and up.story.event_type is EventType.MA_ACQUIRER
 
 
 @pytest.mark.parametrize(
@@ -688,7 +692,7 @@ async def test_financing_method_does_not_join_via(method: str) -> None:
     assert up.is_new and up.story.event_type is EventType.MA_ACQUIRER
 
 
-async def test_rival_name_starting_with_a_preposition() -> None:
+async def test_rival_name_starting_with_a_preposition_retains_main_split() -> None:
     clock = FakeClock(T0)
     cl = Clusterer(
         InMemoryStore(),
@@ -701,7 +705,7 @@ async def test_rival_name_starting_with_a_preposition() -> None:
     (up,) = await feed(
         cl, clock, make_article("Amazon to buy ASOS rival ABOUT YOU", "AMZN", T0 + M)
     )
-    assert not up.is_new and up.story.event_type is EventType.MA_ACQUIRER
+    assert up.is_new and up.story.event_type is EventType.MA_ACQUIRER
 
 
 @pytest.mark.parametrize(
@@ -741,7 +745,7 @@ async def test_unnamed_title_case_rivals_do_not_match(connector: str) -> None:
         ("After Talks", "After Plans"),
     ],
 )
-async def test_unnamed_passive_rivals_do_not_match(first: str, second: str) -> None:
+async def test_passive_pair_keeps_legacy_match(first: str, second: str) -> None:
     clock = FakeClock(T0)
     cl = Clusterer(
         InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=FULL_ALIASES
@@ -753,7 +757,7 @@ async def test_unnamed_passive_rivals_do_not_match(first: str, second: str) -> N
         ]
     ):
         (up,) = await feed(cl, clock, make_article(headline, "GOOGL", T0 + i * M))
-        assert up.is_new and up.story.event_type is EventType.MA_ACQUIRER
+        assert up.is_new is (i == 0) and up.story.event_type is EventType.MA_ACQUIRER
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -765,7 +769,7 @@ async def test_unnamed_passive_rivals_do_not_match(first: str, second: str) -> N
         "Microsoft to acquire TikTok rival Triller",
     ],
 )
-async def test_rival_is_not_the_target(headline: str, reverse: bool) -> None:
+async def test_rival_descriptor_keeps_main_counterparty(headline: str, reverse: bool) -> None:
     clock = FakeClock(T0)
     cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
     pair = ["Microsoft to acquire TikTok", headline]
@@ -773,49 +777,52 @@ async def test_rival_is_not_the_target(headline: str, reverse: bool) -> None:
         pair.reverse()
     for i, title in enumerate(pair):
         (up,) = await feed(cl, clock, make_article(title, "MSFT", T0 + i * M))
-        assert up.is_new and up.story.event_type is EventType.MA_ACQUIRER
+        assert up.is_new is (i == 0 or not headline.startswith("Microsoft"))
+        assert up.story.event_type is EventType.MA_ACQUIRER
     (up,) = await feed(cl, clock, make_article("Microsoft to buy Triller", "MSFT", T0 + 2 * M))
-    assert not up.is_new
-    assert len(cl.stories("MSFT")) == 2
+    assert up.is_new
+    assert len(cl.stories("MSFT")) == (2 if headline.startswith("Microsoft") else 3)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("other", ["EPS $0.62", "revenue $35 billion"])
 @pytest.mark.parametrize(
-    "phrase,metric",
+    "phrase,eps_stories,revenue_stories",
     [
-        ("strong sales drive $0.81 EPS", "EPS"),
-        ("EPS rose to $0.81 Revenue Beats Estimates", "EPS"),
-        ("revenue rose to $41 billion EPS misses estimates", "revenue"),
-        ("EPS was $0.81", "EPS"),
-        ("up from $0.48 in diluted EPS to $0.62", ""),
-        ("up from $30 billion in sales to $35 billion", ""),
-        ("revenue rose 20% from $30 billion to $36 billion", ""),
-        ("EPS climbed 18.5% from $0.72 to $0.85", "EPS"),
-        ("revenue totals $41 billion", "revenue"),
-        ("$35 billion in revenue was $2 billion above estimates", ""),
-        ("$0.62 in EPS was $0.12 above estimates", ""),
-        ("higher EPS from $41 billion revenue this quarter", "revenue"),
-        ("higher sales from $0.81 EPS this quarter", "EPS"),
-        ("sales shortfall $4 billion", ""),
-        ("EPS excludes $0.20", ""),
-        ("revenue hit $41 billion", "revenue"),
-        ("sales drive $4 billion buyback", ""),
-        ("higher sales lead to $0.81 EPS", "EPS"),
-        ("revenue growth lifts earnings to $0.81 a share", "EPS"),
-        ("improved sales lift $0.81 adjusted EPS", "EPS"),
-        ("sales gains drive $0.75 to $0.81 diluted EPS", "EPS"),
-        ("EPS growth accompanies $41 billion revenue", "revenue"),
-        ("EPS beat follows $41B in net sales", "revenue"),
-        ("revenue rose to $41 billion on EPS strength", "revenue"),
-        ("$41 billion in revenue and $0.81 a share", "both"),
-        ("EPS of $0.81 with a $35 billion buyback", "EPS"),
-        ("$0.62 in charges and $41 billion sales", "revenue"),
-        ("sales growth funds a $4 billion buyback", ""),
-        ("a $3 billion charge", ""),
+        ("strong sales drive $0.81 EPS", 2, 1),
+        ("EPS rose to $0.81 Revenue Beats Estimates", 2, 2),
+        ("revenue rose to $41 billion EPS misses estimates", 2, 2),
+        ("EPS was $0.81", 2, 1),
+        ("up from $0.48 in diluted EPS to $0.62", 1, 2),
+        ("up from $30 billion in sales to $35 billion", 2, 1),
+        ("revenue rose 20% from $30 billion to $36 billion", 2, 1),
+        ("EPS climbed 18.5% from $0.72 to $0.85", 2, 2),
+        ("revenue totals $41 billion", 1, 2),
+        ("$35 billion in revenue was $2 billion above estimates", 2, 1),
+        ("$0.62 in EPS was $0.12 above estimates", 1, 2),
+        ("higher EPS from $41 billion revenue this quarter", 1, 2),
+        ("higher sales from $0.81 EPS this quarter", 2, 1),
+        ("sales shortfall $4 billion", 2, 2),
+        ("EPS excludes $0.20", 2, 2),
+        ("revenue hit $41 billion", 1, 2),
+        ("sales drive $4 billion buyback", 2, 2),
+        ("higher sales lead to $0.81 EPS", 2, 1),
+        ("revenue growth lifts earnings to $0.81 a share", 2, 1),
+        ("improved sales lift $0.81 adjusted EPS", 2, 1),
+        ("sales gains drive $0.75 to $0.81 diluted EPS", 2, 2),
+        ("EPS growth accompanies $41 billion revenue", 1, 2),
+        ("EPS beat follows $41B in net sales", 1, 2),
+        ("revenue rose to $41 billion on EPS strength", 1, 2),
+        ("$41 billion in revenue and $0.81 a share", 2, 2),
+        ("EPS of $0.81 with a $35 billion buyback", 2, 1),
+        ("$0.62 in charges and $41 billion sales", 1, 2),
+        ("sales growth funds a $4 billion buyback", 2, 2),
+        ("a $3 billion charge", 2, 2),
     ],
 )
-async def test_earnings_labels_attach_to_their_figure(phrase, metric, other, reverse) -> None:
+async def test_earnings_labels_attach_to_their_figure(
+    phrase, eps_stories, revenue_stories, other, reverse
+) -> None:
     cl, clock = make()
     titles = ["Nvidia Q3 earnings beat estimates as " + phrase, "Nvidia Q3 earnings: " + other]
     if reverse:
@@ -823,36 +830,35 @@ async def test_earnings_labels_attach_to_their_figure(phrase, metric, other, rev
     for i, title in enumerate(titles):
         (up,) = await feed(cl, clock, make_article(title, at=T0 + i * M))
         assert up.story.event_type is EventType.EARNINGS
-    conflict = metric in {"both", other.split()[0]}
-    assert len(cl.stories()) == (2 if conflict else 1)
+    assert len(cl.stories()) == (eps_stories if other.startswith("EPS") else revenue_stories)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
-    "phrase, other",
+    "phrase, other, stories",
     [
-        ("revenue rose 20% from $30 billion to $36 billion", "revenue $42 billion"),
-        ("forecast EPS raised from $0.72-$0.75 to $0.85-$0.90", "EPS $1.10"),
-        ("forecast EPS raised from $0.72-$0.75 to $0.85-$0.90", "EPS $0.72"),
-        ("from $30 billion in sales to $0.85 EPS, the key numbers", "EPS $0.72"),
-        ("from $30 billion in sales to $0.85 EPS, the key numbers", "revenue $42 billion"),
-        ("$0.81 per share up from $0.72", "EPS $0.62"),
-        ("$35 billion revenue up from $30 billion", "revenue $30 billion"),
-        ("up from $0.72 in diluted EPS to $0.85", "EPS $0.72"),
-        ("up from $30 billion in sales to $35 billion", "revenue $30 billion"),
-        ("EPS rose from $0.72 to $0.85", "EPS $0.72"),
-        ("$35 billion in revenue was $2 billion above estimates", "revenue $2 billion"),
-        ("$0.62 in EPS was $0.12 above estimates", "EPS $0.12"),
+        ("revenue rose 20% from $30 billion to $36 billion", "revenue $42 billion", 2),
+        ("forecast EPS raised from $0.72-$0.75 to $0.85-$0.90", "EPS $1.10", 2),
+        ("forecast EPS raised from $0.72-$0.75 to $0.85-$0.90", "EPS $0.72", 1),
+        ("from $30 billion in sales to $0.85 EPS, the key numbers", "EPS $0.72", 2),
+        ("from $30 billion in sales to $0.85 EPS, the key numbers", "revenue $42 billion", 2),
+        ("$0.81 per share up from $0.72", "EPS $0.62", 2),
+        ("$35 billion revenue up from $30 billion", "revenue $30 billion", 1),
+        ("up from $0.72 in diluted EPS to $0.85", "EPS $0.72", 1),
+        ("up from $30 billion in sales to $35 billion", "revenue $30 billion", 1),
+        ("EPS rose from $0.72 to $0.85", "EPS $0.72", 1),
+        ("$35 billion in revenue was $2 billion above estimates", "revenue $2 billion", 1),
+        ("$0.62 in EPS was $0.12 above estimates", "EPS $0.12", 1),
     ],
 )
-async def test_metric_names_the_reported_amount(phrase, other, reverse) -> None:
+async def test_multiple_figures_keep_main_money_comparison(phrase, other, stories, reverse) -> None:
     cl, clock = make()
     titles = [f"Nvidia Q3 earnings: {phrase}", f"Nvidia Q3 earnings: {other}"]
     if reverse:
         titles.reverse()
     for i, title in enumerate(titles):
         await feed(cl, clock, make_article(title, at=T0 + i * M))
-    assert len(cl.stories()) == 2
+    assert len(cl.stories()) == stories
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -874,11 +880,11 @@ async def test_matching_interval_and_guidance_reports(first, second, reverse) ->
     phrases = (second, first) if reverse else (first, second)
     for i, phrase in enumerate(phrases):
         await feed(cl, clock, make_article(f"Nvidia {phrase}", at=T0 + i * M))
-    assert len(cl.stories()) == 1
+    assert len(cl.stories()) == (2 if first.startswith("raises guidance") else 1)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-async def test_unknown_earnings_money_cannot_corroborate_a_semantic_match(reverse: bool) -> None:
+async def test_unknown_earnings_money_keeps_main_semantic_match(reverse: bool) -> None:
     titles = ["Nvidia Q3 earnings include a $2 billion charge", "Nvidia sets aside $2 billion"]
     if reverse:
         titles.reverse()
@@ -893,7 +899,7 @@ async def test_unknown_earnings_money_cannot_corroborate_a_semantic_match(revers
     cl = Clusterer(InMemoryStore(), emb, ClusteringSettings(), clock, aliases=ALIASES)
     for i, title in enumerate(titles):
         await feed(cl, clock, make_article(title, at=T0 + i * M))
-    assert len(cl.stories()) == 2
+    assert len(cl.stories()) == 1
 
 
 @pytest.mark.parametrize("other", ["EPS $0.62", "revenue $21 billion"])
@@ -908,19 +914,19 @@ async def test_following_metric_clause_does_not_steal_label(other: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "metric",
+    "metric, explicit",
     [
-        "EPS climbs to $0.81 on sales growth",
-        "earnings per share rose to $0.81 as revenue grew",
-        "revenue rises to $35 billion on EPS beat",
-        "$0.81 a share on sales growth",
-        "$0.81 adjusted EPS",
-        "EPS rose from $0.52 to $0.81",
-        "revenue climbed from $28 billion to $35 billion",
+        ("EPS climbs to $0.81 on sales growth", True),
+        ("earnings per share rose to $0.81 as revenue grew", True),
+        ("revenue rises to $35 billion on EPS beat", True),
+        ("$0.81 a share on sales growth", False),
+        ("$0.81 adjusted EPS", True),
+        ("EPS rose from $0.52 to $0.81", False),
+        ("revenue climbed from $28 billion to $35 billion", False),
     ],
 )
 @pytest.mark.parametrize("conflict", [False, True])
-async def test_explicit_metric_wins_over_incidental_context(metric: str, conflict: bool) -> None:
+async def test_explicit_metric_wins_over_incidental_context(metric, explicit, conflict) -> None:
     cl, clock = make()
     prefix = "Nvidia Q3 earnings beat estimates as "
     first = make_article(prefix + metric, "NVDA")
@@ -930,7 +936,7 @@ async def test_explicit_metric_wins_over_incidental_context(metric: str, conflic
     else:
         other = "EPS $0.62" if conflict else "revenue $35 billion"
     (up,) = await feed(cl, clock, make_article(prefix + other, "NVDA", T0 + M, outlet="cnbc"))
-    assert up.is_new is conflict
+    assert up.is_new is (conflict or not explicit)
 
 
 @pytest.mark.parametrize(
@@ -939,10 +945,10 @@ async def test_explicit_metric_wins_over_incidental_context(metric: str, conflic
         ("Electronic Arts", EventType.TAKEOVER_TARGET),
         ("Electronic Arts Inc.", EventType.TAKEOVER_TARGET),
         ("EA", EventType.TAKEOVER_TARGET),
-        ("Electronic", EventType.OTHER),
-        ("Electronic Arts competitor Sega", EventType.OTHER),
-        ("Electronic Arts rival", EventType.OTHER),
-        ("FIFA", EventType.OTHER),
+        ("Electronic", EventType.TAKEOVER_TARGET),
+        ("Electronic Arts competitor Sega", EventType.TAKEOVER_TARGET),
+        ("Electronic Arts rival", EventType.TAKEOVER_TARGET),
+        ("FIFA", EventType.TAKEOVER_TARGET),
     ],
 )
 @pytest.mark.parametrize(
@@ -996,6 +1002,22 @@ async def test_eps_and_revenue_earnings_headlines_stay_one_story() -> None:
         ),
     )
     assert up.is_new, "a different EPS figure is still a money conflict"
+
+
+@pytest.mark.parametrize(
+    "first, second, third",
+    [
+        ("revenue $35 billion", "EPS $0.81", "EPS $0.62"),
+        ("EPS $0.81", "revenue $35 billion", "revenue $21 billion"),
+    ],
+)
+async def test_cross_metric_merge_keeps_later_same_metric_conflict(first, second, third):
+    cl, clock = make()
+    for i, phrase in enumerate((first, second, third)):
+        article = make_article("Nvidia Q3 earnings: " + phrase, at=T0 + i * M)
+        (update,) = await feed(cl, clock, article)
+        assert update.is_new is (i != 1)
+    assert [len(s.article_ids) for s in cl.stories()] == [2, 1]
 
 
 # ------------------------------------------------------------ review round 1, findings 5 and 6

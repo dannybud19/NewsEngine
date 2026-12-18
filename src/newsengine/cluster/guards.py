@@ -19,11 +19,10 @@ Percentages alone never conflict: outlets report "up 3%" and "up 4%" for the sam
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Final
 
-from newsengine.classify.deals import Party, deal
 from newsengine.models import Article, Direction
 from newsengine.news.outlets import ROUNDUP_FLAG
 from newsengine.taxonomy import GENERIC_TYPES, ROUNDUP_MIN_TICKERS, EventType
@@ -53,192 +52,55 @@ _MONEY = re.compile(
 )
 
 
-# what a dollar figure in an earnings headline measures [O-64(d)]
-_PER_SHARE = re.compile(
-    r"\beps\b|\bearnings per share\b|\b(?:per|a)[ -]share\b|/share\b", re.IGNORECASE
+def parse_money(text: str) -> list[float]:
+    """Dollar amounts in ``text`` as floats: "$490M" == "$490 million" == "$0.49 billion"."""
+    return [_amount(m) for m in _MONEY.finditer(text)]
+
+
+def _amount(m: re.Match[str]) -> float:
+    value = float(m.group("num").replace(",", ""))
+    unit = (m.group("unit") or "").lower()
+    return round(value * _UNITS.get(unit, 1.0), 2)
+
+
+# A single reported figure with a directly attached label [O-64(d)].
+# A competing label, another amount or an indirect reference leaves the
+# ordinary comparison in charge.
+_LABEL = (
+    r"(?P<eps>(?:adjusted |diluted )?(?:eps|earnings per share))"
+    r"|(?P<revenue>revenue|(?:net )?sales)"
 )
-_TOP_LINE = re.compile(r"\brevenues?\b|\bsales\b", re.IGNORECASE)
-_METRICS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
-    ("eps", _PER_SHARE),
-    ("revenue", _TOP_LINE),
+_BEFORE = re.compile(
+    rf"\b(?:{_LABEL})(?: (?:of|was|hit|totals|(?:climbs?|rose|rises?) to))?[: ]+$", re.I
 )
-# Bind a label only through a grammatical link to an amount. Free prose
-# between them is context, not evidence of the quantity being reported.
-_PREFIX_LINK = re.compile(
-    r"(?:[:=]|of|at|is|are|was|were|hits?|total(?:s|ed)?|"
-    r"(?:\w+\s+(?:\d+(?:\.\d+)?%\s+)?)?(?:to|(?P<source>from)))?",
-    re.I,
-)
-_SUFFIX_LINK = re.compile(
-    r"\s*(?:(?P<preposition>in|of)\s+)?(?:(?:adjusted|diluted|basic|non-gaap|gaap|net|total)\s+)*",
-    re.I,
-)
-_RANGE_LINK = re.compile(r"\s*(?:to|-|vs\.?)\s*", re.I)
-
-
-def _prefix_link(gap: str, *, transition: bool = False) -> bool:
-    link = _PREFIX_LINK.fullmatch(gap)
-    return bool(link and (transition or not link["source"]))
-
-
-def _metric(
-    before: str, after: str, *, has_previous: bool, has_next: bool, transition: bool
-) -> str:
-    """Bind a label to at most one amount. A prepositional suffix belongs
-    to the previous amount even if a comparison with another amount follows.
-    A bare label introducing a figure belongs to that next figure instead.
-    """
-    direct = set()
-    linked = set()
-    trailing = set()
-    for name, pattern in _METRICS:
-        for label in pattern.finditer(before):
-            if has_previous and _quantity_suffix(before[: label.start()]):
-                continue
-            gap = before[label.end() :].strip()
-            if not _prefix_link(gap, transition=transition):
-                continue
-            if not gap or gap in {":", "="}:
-                direct.add(name)
-            else:
-                linked.add(name)
-        for label in pattern.finditer(after):
-            gap = after[: label.start()]
-            if not _SUFFIX_LINK.fullmatch(gap):
-                continue
-            rest = after[label.end() :].strip()
-            if has_next and not _quantity_suffix(gap) and _prefix_link(rest):
-                continue
-            if rest and rest[0].isalpha() and not gap.strip():
-                trailing.add(name)
-            else:
-                direct.add(name)
-    labels = direct or linked or trailing
-    return labels.pop() if len(labels) == 1 else ""
-
-
-def _quantity_suffix(gap: str) -> bool:
-    link = _SUFFIX_LINK.fullmatch(gap)
-    return bool(link and link["preposition"])
-
-
-def _transition(before: str, between: str) -> str | None:
-    """Return the optional metric inside a from/to comparison, or None
-    for independent amounts. Only the destination reports a current value.
-    """
-    if not re.search(r"\bfrom\s*$", before, re.I):
-        return None
-    connector = re.search(r"\bto\s*$", between, re.I)
-    if not connector:
-        return None
-    suffix = between[: connector.start()].rstrip()
-    if not suffix:
-        return ""
-    for name, pattern in _METRICS:
-        for label in pattern.finditer(suffix):
-            if label.end() == len(suffix) and _SUFFIX_LINK.fullmatch(suffix[: label.start()]):
-                return name
-    return None
+_AFTER = re.compile(rf"^ (?:in )?(?:{_LABEL}|(?P<share>(?:a|per) share))\b", re.I)
+_EARNED = re.compile(r"\b(?:earns?|earned|earnings(?: to)?) $", re.I)
+_END_LABEL = re.compile(r"^(?:$|[.,;:]| (?:this|on|as)\b)", re.I)
 
 
 def parse_money_metrics(text: str) -> list[tuple[float, str]]:
-    """Bind labels to dollar amounts or whole ranges within the headline."""
-    amounts = list(_MONEY.finditer(text))
-    out: list[tuple[float, str]] = []
-    i = 0
-    while i < len(amounts):
-        start = i
-        previous_end = amounts[i - 1].end() if i else 0
-        before = text[previous_end : amounts[i].start()]
-        i += 1
-        # A hyphen binds the interval before any comparison between intervals.
-        while i < len(amounts) and text[amounts[i - 1].end() : amounts[i].start()].strip() == "-":
-            i += 1
-        boundary = i
-        interior = None
-        if i < len(amounts):
-            interior = _transition(before, text[amounts[i - 1].end() : amounts[i].start()])
-            if interior is not None:
-                i += 1
-        while i < len(amounts) and _RANGE_LINK.fullmatch(
-            text[amounts[i - 1].end() : amounts[i].start()]
+    result = []
+    for match in _MONEY.finditer(text):
+        left, right = text[: match.start()], text[match.end() :]
+        before, after = _BEFORE.search(left), _AFTER.match(right)
+        labels = {"revenue" if m["revenue"] else "eps" for m in (before, after) if m}
+        # A per-share dividend and a revenue shortfall are not reported EPS/revenue.
+        if after and (
+            not _END_LABEL.match(right[after.end() :])
+            or (after["share"] and not _EARNED.search(left))
         ):
-            i += 1
-        next_start = amounts[i].start() if i < len(amounts) else len(text)
-        after = text[amounts[i - 1].end() : next_start]
-        metric = _metric(
-            before,
-            after,
-            has_previous=start > 0,
-            has_next=i < len(amounts),
-            transition=interior is not None,
-        )
-        # Two explicit labels describe independent metrics. A stated range
-        # also keeps both endpoints. Only a change of the same metric has
-        # historical values, which must never participate in comparisons.
-        initial = interior or metric
-        metric = metric or initial
-        if (
-            interior is not None
-            and initial == metric
-            and not re.search(r"\branges? from\s*$", before, re.I)
-        ):
-            initial = "historical"
-        for index, amount in enumerate(amounts[start:i], start):
-            value = float(amount["num"].replace(",", ""))
-            unit = (amount["unit"] or "").lower()
-            label = initial if index < boundary else metric
-            out.append((round(value * _UNITS.get(unit, 1.0), 2), label))
-    return out
-
-
-def parse_money(text: str) -> list[float]:
-    """Dollar amounts in ``text`` as floats: "$490M" == "$490 million" == "$0.49 billion"."""
-    return [value for value, _ in parse_money_metrics(text)]
-
-
-def _compare_money(
-    a: Iterable[float],
-    b: Iterable[float],
-    tol: float,
-    metrics_a: Sequence[str],
-    metrics_b: Sequence[str],
-    *,
-    earnings: bool,
-) -> bool | None:
-    """True for a matching pair, False for a conflict, None without evidence."""
-    xs, ys = list(a), list(b)
-    ma = metrics_a if len(metrics_a) == len(xs) else [""] * len(xs)
-    mb = metrics_b if len(metrics_b) == len(ys) else [""] * len(ys)
-    result = None
-    for x, kx in zip(xs, ma, strict=True):
-        for y, ky in zip(ys, mb, strict=True):
-            if "historical" in (kx, ky):
-                continue
-            if kx and ky:
-                if kx != ky:
-                    continue
-            elif earnings:
-                continue
-            if money_match(x, y, tol):
-                return True
-            result = False
+            labels.clear()
+        result.append((_amount(match), labels.pop() if len(labels) == 1 else ""))
     return result
 
 
 def money_conflict(
-    a: Iterable[float],
-    b: Iterable[float],
-    tol: float = DEFAULT_MONEY_TOLERANCE,
-    *,
-    metrics_a: Sequence[str] = (),
-    metrics_b: Sequence[str] = (),
+    a: Iterable[float], b: Iterable[float], tol: float = DEFAULT_MONEY_TOLERANCE
 ) -> bool:
-    """True when both sides name comparable amounts and no comparable pair is within ``tol``.
-
-    ``metrics_*`` label each amount (parallel to ``a`` / ``b``). "EPS $0.81" against "revenue
-    $35.1 billion" is one earnings report quoted two ways, not two events [O-64(d)]."""
-    return _compare_money(a, b, tol, metrics_a, metrics_b, earnings=False) is False
+    xs, ys = list(a), list(b)
+    if not xs or not ys:
+        return False
+    return not any(money_match(x, y, tol) for x in xs for y in ys)
 
 
 def money_match(x: float, y: float, tol: float = DEFAULT_MONEY_TOLERANCE) -> bool:
@@ -330,21 +192,20 @@ _SKIP: Final[frozenset[str]] = frozenset(
 )
 
 
-def counterparty(text: str, own: Iterable[str] = ()) -> str | None:
-    """For a watched company use only the other party of a resolved deal.
-    Unscoped text features retain the original lexical object hint.
-    """
-    names = tuple(own)
-    if names:
-        party = deal(text, names)[1]
-        return party.name.split()[0] if party else None
+def counterparty(text: str) -> str | None:
+    """The other company in a deal headline ("to buy Peloton" -> "peloton"), from the original
+    casing: the first capitalised word after a deal verb. None when there is none."""
     for m in _DEAL_LEAD.finditer(text):
-        for raw in text[m.end() :].split()[:4]:
+        rest = text[m.end() :]
+        for raw in rest.split()[:4]:
             word = raw.strip(',.;:!?"()[]')
-            if not word or word.lower() in _SKIP or word.startswith("$") or word[0].isdigit():
+            if not word or word.lower() in _SKIP:
+                continue
+            if word.startswith("$") or word[0].isdigit():
                 continue
             if _CAP_TOKEN.fullmatch(word):
-                return word.lower().removesuffix("'s")
+                key = re.sub(r"'s$", "", word.lower())
+                return key or None
             break
     return None
 
@@ -431,25 +292,24 @@ class Features:
     periods: frozenset[str]
     money: tuple[float, ...]
     direction: Direction | None
-    counterparty: Party | None
+    counterparty: str | None
     roundup: bool = False
     roles: frozenset[str] = frozenset()
     guidance: str | None = None
-    money_metrics: tuple[str, ...] = ()  # parallel to ``money``: "eps", "revenue" or ""
+    metric: str = ""
 
     @classmethod
     def of_text(
         cls, text: str, event_type: EventType | None = None, *, roundup: bool = False
     ) -> Features:
-        money = parse_money_metrics(text)
-        other = counterparty(text)
+        figures = parse_money_metrics(text)
         return cls(
             event_type=event_type,
             periods=fiscal_periods(text),
-            money=tuple(v for v, _ in money),
-            money_metrics=tuple(k for _, k in money),
+            money=tuple(value for value, _ in figures),
+            metric=figures[0][1] if len(figures) == 1 else "",
             direction=direction(text),
-            counterparty=Party(other) if other else None,
+            counterparty=counterparty(text),
             roundup=roundup,
             roles=exec_roles(text),
             guidance=guidance_direction(text),
@@ -461,16 +321,6 @@ class Features:
         return cls.of_text(a.title, a.event_type, roundup=is_roundup(a))
 
 
-def money_evidence(a: Features, b: Features, tol: float) -> bool | None:
-    """Matching, conflicting, or no comparable money evidence. Earnings
-    amounts require the same explicit metric in both directions [O-64(d)].
-    """
-    earnings = EventType.EARNINGS in (a.event_type, b.event_type)
-    return _compare_money(
-        a.money, b.money, tol, a.money_metrics, b.money_metrics, earnings=earnings
-    )
-
-
 def type_conflict(a: EventType | None, b: EventType | None) -> bool:
     if a is None or b is None or a in GENERIC_TYPES or b in GENERIC_TYPES:
         return False
@@ -478,7 +328,11 @@ def type_conflict(a: EventType | None, b: EventType | None) -> bool:
 
 
 def hard_conflict(
-    a: Features | Article, b: Features | Article, money_tol: float = DEFAULT_MONEY_TOLERANCE
+    a: Features | Article,
+    b: Features | Article,
+    money_tol: float = DEFAULT_MONEY_TOLERANCE,
+    *,
+    cross_metric: bool = False,
 ) -> str | None:
     """The first guard that blocks merging ``a`` with ``b``, or None."""
     fa = a if isinstance(a, Features) else Features.of_article(a)
@@ -489,7 +343,11 @@ def hard_conflict(
         return "type"
     if period_conflict(fa.periods, fb.periods):
         return "period"
-    if money_evidence(fa, fb, money_tol) is False:
+    unlike_metrics = fa.event_type is fb.event_type is EventType.EARNINGS and {
+        fa.metric,
+        fb.metric,
+    } == {"eps", "revenue"}
+    if not (cross_metric and unlike_metrics) and money_conflict(fa.money, fb.money, money_tol):
         return "money"
     if fa.direction and fb.direction and fa.direction is not fb.direction:
         return "direction"
@@ -502,6 +360,6 @@ def hard_conflict(
         and (fa.event_type in EXEC_TYPES or fb.event_type in EXEC_TYPES)
     ):
         return "role"
-    if fa.counterparty and fb.counterparty and not fa.counterparty.matches(fb.counterparty):
+    if fa.counterparty and fb.counterparty and fa.counterparty != fb.counterparty:
         return "counterparty"
     return None

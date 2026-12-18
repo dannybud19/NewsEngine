@@ -42,18 +42,13 @@ from typing import Any
 
 import numpy as np
 
-from newsengine.classify.deals import Party, company_name, deal
 from newsengine.classify.rules import RUMOUR_FLAG, classify
 from newsengine.clock import Clock
+from newsengine.cluster.deals import company_ids, deal_side
 from newsengine.cluster.embedder import Embedder, HashingEmbedder, embed_text
-from newsengine.cluster.guards import (
-    Features,
-    hard_conflict,
-    is_roundup,
-    money_evidence,
-)
+from newsengine.cluster.guards import Features, hard_conflict, is_roundup, money_match
 from newsengine.cluster.shingles import copy_similarity
-from newsengine.config import DEFAULT_TICKERS, ClusteringSettings, EmbedderThresholds
+from newsengine.config import ClusteringSettings, EmbedderThresholds
 from newsengine.logging import get_logger
 from newsengine.models import (
     Article,
@@ -130,19 +125,6 @@ def _cos(a: np.ndarray, b: np.ndarray) -> float:
     return float(a @ b) / (na * nb)
 
 
-def _deal_names(ticker: str, names: Sequence[str]) -> set[str]:
-    """Engine supplies the legal company name first, followed by relevance aliases.
-    Only company names and ticker symbols identify the parties to a deal [O-64(c)].
-    """
-    result = {ticker.lower()}
-    if names and names[0].strip():
-        company = company_name(names[0]).lower()
-        result.update((company, company.removesuffix(".com")))
-    if ticker == "GOOGL":
-        result.update(name.lower() for name in names if name.lower() in {"goog", "google"})
-    return result
-
-
 class Clusterer:
     """Online per-ticker clusterer. One instance per engine; not thread safe (one loop)."""
 
@@ -160,22 +142,12 @@ class Clusterer:
         self.cfg = cfg
         self.clock = clock
         self.aliases = {k.upper(): list(v) for k, v in (aliases or {}).items()}
-        companies = (
-            aliases
-            if aliases is not None
-            else {t.symbol: [t.company, *t.aliases] for t in DEFAULT_TICKERS}
-        )
-        self._deal_names = {
-            t.upper(): _deal_names(t.upper(), names) for t, names in companies.items()
-        }
-        self._canon = {name: t.lower() for t, names in self._deal_names.items() for name in names}
+        self._company_ids = company_ids(self.aliases)
         self._stories: dict[str, _Live] = {}
         self._by_ticker: dict[str, list[str]] = {}
         self._articles: dict[str, Article] = {}
         self._features: dict[str, Features] = {}
         self._ptype: dict[tuple[str, str], EventType] = {}  # (article id, ticker) -> type
-        # (article id, ticker) -> deal counterparty seen from that ticker [O-64(c)]
-        self._cparty: dict[tuple[str, str], Party | None] = {}
         self._vectors: dict[str, np.ndarray] = {}
         self._vec_cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self._roundups: dict[date, list[str]] = {}
@@ -253,7 +225,6 @@ class Clusterer:
             if a.id in self._articles:
                 continue
             a = a.model_copy(deep=True)
-            self._classify(a)
             self._articles[a.id] = a
             self._features[a.id] = Features.of_article(a)
             self._join(lv, a, touched, layer="enrich")
@@ -321,8 +292,6 @@ class Clusterer:
                 self._features.pop(aid, None)
                 for key in [k for k in self._ptype if k[0] == aid]:
                     del self._ptype[key]
-                for key in [k for k in self._cparty if k[0] == aid]:
-                    del self._cparty[key]
                 self._vectors.pop(aid, None)
         for day in [d for d in self._roundups if d < ny_date(horizon)]:
             del self._roundups[day]
@@ -341,32 +310,14 @@ class Clusterer:
         base = self._features.get(aid)
         if base is None:
             return None
-        return dataclasses.replace(
-            base, event_type=self._type(aid, ticker), counterparty=self._counterparty(aid, ticker)
-        )
-
-    def _counterparty(self, aid: str, ticker: str) -> Party | None:
-        """The deal counterparty as seen from ``ticker``: never the watched company itself,
-        so "Microsoft to acquire Activision" and "Activision agrees to be acquired by
-        Microsoft" both give "activision" for MSFT [O-64(c)]."""
-        key = (aid, ticker)
-        if key not in self._cparty:
-            a = self._articles.get(aid)
-            own = self._deal_names.get(ticker, {ticker})
-            other = deal(a.title, own)[1] if a is not None else None
-            # another watched company under any of its names is one counterparty:
-            # "Microsoft" and "MSFT", "Google" and "Alphabet"
-            if other and other.name in self._canon:
-                other = Party(self._canon[other.name])
-            self._cparty[key] = other
-        return self._cparty[key]
+        return dataclasses.replace(base, event_type=self._type(aid, ticker))
 
     def _classify(self, a: Article) -> None:
         """Type per ticker, with that ticker's aliases, so "Microsoft to acquire Nvidia" is
         MA_ACQUIRER for MSFT and TAKEOVER_TARGET for NVDA [review #17]. The article-level
         ``event_type`` is the one for its first ticker."""
         tickers = list(dict.fromkeys(t.upper() for t in a.tickers))
-        per = {t: classify(a, aliases=sorted(self._deal_names.get(t, {t}))) for t in tickers}
+        per = {t: classify(a, aliases=[t, *self.aliases.get(t, [])]) for t in tickers}
         for t, ct in per.items():
             self._ptype[(a.id, t)] = ct.event_type
         if a.event_type is not None and a.source_kind is not SourceKind.FILING:
@@ -489,14 +440,9 @@ class Clusterer:
             s = lv.story
             if s.event_type is not et or self._story_conflict(fa, s) is not None:
                 continue
-            if et in {EventType.MA_ACQUIRER, EventType.TAKEOVER_TARGET}:
+            if et is EventType.MA_ACQUIRER:
                 seed = self._feat(s.seed_article_id, ticker)
-                if not (
-                    fa.counterparty
-                    and seed
-                    and seed.counterparty
-                    and seed.counterparty.matches(fa.counterparty)
-                ):
+                if not (fa.counterparty and seed and seed.counterparty == fa.counterparty):
                     continue
             return lv
         return None
@@ -511,9 +457,9 @@ class Clusterer:
             fm = self._feat(mid, s.ticker)
             if fa is None or fm is None:
                 continue
-            if fa.counterparty and fm.counterparty and fa.counterparty.matches(fm.counterparty):
+            if fa.counterparty and fa.counterparty == fm.counterparty:
                 return True
-            if money_evidence(fa, fm, self.cfg.money_tolerance):
+            if any(money_match(x, y, self.cfg.money_tolerance) for x in fa.money for y in fm.money):
                 return True
         return bool(self._salient(a, s.ticker) & lv.salient)
 
@@ -611,7 +557,64 @@ class Clusterer:
         if lv_s is not None:
             self._join(lv_s, a, touched, layer="semantic")
             return
+        # Both O-64 relaxations run only after all ordinary matches fail.
+        extra = self._opposite_voice(a, ticker, stories) or self._cross_metric(a, ticker, stories)
+        if extra is not None:
+            self._join(extra, a, touched, layer="type")
+            return
         self._new_story(a, ticker, stories, touched)
+
+    def _cross_metric(self, a: Article, ticker: str, stories: Sequence[_Live]) -> _Live | None:
+        """An EPS/revenue pair may relax only a money split [O-64(d)].
+
+        Check every member so a revenue seed cannot hide a later EPS conflict.
+        """
+        fa = self._feat(a.id, ticker)
+        if fa is None or fa.event_type is not EventType.EARNINGS or not fa.metric:
+            return None
+        for lv in reversed(stories):
+            s = lv.story
+            if s.event_type is not EventType.EARNINGS or not self._window_ok(s, a.published_at):
+                continue
+            if self._story_conflict(fa, s) != "money":
+                continue
+            for aid in s.article_ids:
+                fb = self._feat(aid, ticker)
+                if fb is None or hard_conflict(fa, fb, self.cfg.money_tolerance, cross_metric=True):
+                    break
+            else:
+                return lv
+        return None
+
+    def _opposite_voice(self, a: Article, ticker: str, stories: Sequence[_Live]) -> _Live | None:
+        """Only rescue an otherwise split active/passive pair [O-64(c)].
+
+        Compare full parties instead of the word after the verb. Keep all
+        other guards, including price, and require both story anchors to agree.
+        """
+        role = self._type(a.id, ticker)
+        if role not in (EventType.MA_ACQUIRER, EventType.TAKEOVER_TARGET):
+            return None
+        side = deal_side(a.title, ticker, role, self._company_ids)
+        if side is None:
+            return None
+        other, passive = side
+        fa = dataclasses.replace(self._features[a.id], event_type=role, counterparty=None)
+        for lv in reversed(stories):
+            s = lv.story
+            if s.event_type is not role or not self._window_ok(s, a.published_at):
+                continue
+            if self._story_conflict(fa, s) is not None:
+                continue
+            for aid in {s.seed_article_id, s.headline_article_id}:
+                anchor = self._articles.get(aid)
+                if anchor is None or self._type(aid, ticker) is not role:
+                    break
+                if deal_side(anchor.title, ticker, role, self._company_ids) != (other, not passive):
+                    break
+            else:
+                return lv
+        return None
 
     # ------------------------------------------------------------ story mutation
     def _source(self, a: Article) -> SourceRef:
@@ -681,8 +684,6 @@ class Clusterer:
         changed = a.content_hash != old.content_hash or a.title != old.title
         self._articles[a.id] = a
         self._features[a.id] = Features.of_article(a)
-        for key in [k for k in self._cparty if k[0] == a.id]:
-            del self._cparty[key]
         for ticker, sid in sorted(a.story_ids.items()):
             lv = self._stories.get(sid)
             if lv is None:
@@ -718,14 +719,9 @@ class Clusterer:
             lv.salient |= self._salient(m, s.ticker)
         if not members:
             return
-        # A semantic match, copy, or enrichment result can mention a deal
-        # without reporting it for this ticker. Only role evidence confirms it.
-        evidence = members
-        if s.event_type in {EventType.MA_ACQUIRER, EventType.TAKEOVER_TARGET}:
-            evidence = [m for m in members if self._ptype.get((m.id, s.ticker)) is s.event_type]
-        head = min(evidence or members, key=self._headline_rank)
+        head = min(members, key=self._headline_rank)
         s.headline_article_id, s.headline, s.one_line = head.id, head.title, head.one_line
-        count = count_outlets(evidence, min(m.seen_at for m in members))
+        count = count_outlets(members, min(m.seen_at for m in members))
         s.outlets = sorted(count.outlets)
         s.weighted_outlets_30m = count.weighted
         s.tier1_outlets_30m = count.tier1_in_window
