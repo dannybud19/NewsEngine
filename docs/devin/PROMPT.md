@@ -77,6 +77,16 @@ If H1 and H2 conflict (both touch shared files), merge whichever is approved fir
 
 Give each child session an ACU limit. If a fix loop on one PR exceeds 3 rounds, stop and report instead of continuing.
 
+### Models (Devin Ultra: Fable and Astra)
+
+Where you can choose the model per session, play to each one's strengths:
+- **Coordinator: Astra.** Strong at subagent coordination and fast. It runs the loop, tracks state, dispatches and merges.
+- **Reviewers: Fable.** The most careful reasoner and editor. It hunts for subtle bugs, checks tests are real, and writes the verdicts. For PR #26 (alert logic) and H2 item 1 (startup availability), use a second, independent reviewer on the other model and merge only if both approve.
+- **Builders: either.** Astra for well-specified mechanical items (O-72, docs, make targets, test speed). Fable for items with subtle logic (H1-1, H1-2, H1-5, H1-6, H2-1).
+- **When stuck:** if a builder fails the same review twice, hand the item to the other model with both review comments attached.
+
+Both are frontier models and Fable in particular can use a lot of tokens, so keep the ACU limits per child and prefer focused briefs over open-ended ones.
+
 ### Builder brief
 You build one PR. Work only on its branch. First `git fetch origin && git merge origin/main`. Fix each assigned item with a regression test that fails before the fix. Small commits, push often. Run `make check` and `make secrets` before reporting; both must pass. If the replay golden output changes, explain every changed line in the PR. Update the PR body: What was fixed (each item) / Why (decision IDs) / Tests / make check result. Report: items done, items not done, test count. Never merge.
 
