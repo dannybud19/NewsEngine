@@ -196,6 +196,11 @@ class InMemoryStore:
         self._alert_keys[key] = a.id
         return True
 
+    def alert_by_id(self, alert_id: str) -> Alert | None:
+        """Return a copy including the merged delivery marks [O-67]."""
+        row = self._alerts.get(alert_id)
+        return _copy(row) if row is not None else None
+
     async def restore_alert(self, a: Alert) -> bool:
         """Combine restart copies by ID. Keep the newest content and earliest delivery
         per channel, including marks missing from a subsequent reason patch [O-67]."""

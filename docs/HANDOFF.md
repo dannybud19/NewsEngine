@@ -31,7 +31,7 @@ O-71(f) market-wide member double alert; O-76 after-hours measured from today's 
 
 API serves immediately while Mongo connects in background; `make check` back under 60 s (was 6m40s); O-72 (h) to (n); O-64(e) `make install`; O-71(g) `summaries.jsonl`; `/health` shows embedder, summariser breaker and fallback count, spend; Docker `ML=1` or loud warning; `host.docker.internal` docs; prune old recordings; EDGAR blocked with a clear message if `SEC_USER_AGENT` is the placeholder.
 
-With Mongo configured, the API serves the local snapshot, event log and pending writes during startup. The supervised outbox retries failed warm-ups with backoff. Polling and alert publication wait for Mongo history and gate reconciliation, including across repeated connection timeouts. Check the store and child status in `/health` to distinguish API availability from active polling.
+The API serves local state immediately. Mongo startup retries and close seeding share one `storage.init_timeout_s` budget (60 s by default). When it expires, polling and alerting start from the snapshot, recent SQLite alerts, event log and pending writes. With no local price history the first ongoing price-only step waits for reconciliation, reset or reversal. New crossings, escalations and news use the usual gates. The outbox retries with backoff and reconciles Mongo history before draining. Check the store and pollers in `/health`. See [Mongo outage handling](MONGO.md) for details.
 
 After merging, run `make check-all` for the golden replay, determinism, full fixture day and one-hour Mongo outage simulations in addition to the fast checks.
 

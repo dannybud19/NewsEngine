@@ -129,8 +129,14 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   `state/local.sqlite3` so it never blocks the queue. `/health` shows `dead_letters`;
   inspect with `sqlite3 state/local.sqlite3 'select op, error from outbox_dead'`, fix the
   cause, then `python -m newsengine db replay-dead` puts them back in the queue.
-- The connect at start (index check + loading the last 72 h into memory) has its own,
-  longer limit, `storage.init_timeout_s` (60 s); if it fails, the engine starts degraded
-  and retries it with backoff.
+- The API serves local data immediately. Mongo retries, loading the last 72 h and seeding
+  closes share one startup budget, `storage.init_timeout_s` (60 s by default). If Mongo
+  is still unavailable, polling and alerts start with the snapshot, local event log,
+  recent SQLite alert rows and pending writes. Check the store and pollers in `/health`.
+- With no local price history, the first dated move may already have alerted. While
+  Mongo is down, the engine holds that price-only step until a reset, reversal or
+  reconciliation. New crossings, higher steps and news use the usual gates. The outbox
+  retries with backoff. On recovery it merges prices, watermarks and alert history,
+  rebuilds the gates and checks pending digest items before draining queued writes.
 - A missing or failing vector index is checked again every 10 minutes, so creating it
   while the engine runs is picked up without a restart.

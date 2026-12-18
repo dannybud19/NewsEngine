@@ -20,8 +20,8 @@ Rules:
   one bad row can never block the queue; ``status()`` counts them.
 - Reads that reach back past the hot window go to Mongo with a timeout and are merged with
   the hot rows (hot wins); while degraded they are answered from the hot store alone.
-- On start, replay pending writes locally, then merge the Mongo window before polling.
-  A pending reason patch may lack a delivery mark already persisted in Mongo.
+- Rebuild local gates from SQLite even if the startup budget expires. Merge remote
+  history before the first drain, including delivery marks missing from pending patches.
 """
 
 from __future__ import annotations
@@ -154,6 +154,18 @@ _MODEL_OPS: Final[dict[str, tuple[str, type[Any]]]] = {
 }
 
 
+def _older_state(candidate: IngestState, current: IngestState | None) -> bool:
+    if current is None:
+        return False
+    if current.watermark is not None:
+        return candidate.watermark is None or candidate.watermark < current.watermark
+    return (
+        candidate.watermark is None
+        and current.last_success is not None
+        and (candidate.last_success is None or candidate.last_success < current.last_success)
+    )
+
+
 class DurableStore:
     """``Store`` that never blocks on Mongo. ``run()`` is the drainer (a supervised child)."""
 
@@ -180,6 +192,7 @@ class DurableStore:
         self.hot_window = timedelta(hours=hot_window_h)
         self.tickers = list(tickers)
         self.on_status = on_status
+        self.on_warm: Callable[[], Awaitable[None]] | None = None
         self.remote_timeout_s = remote_timeout_s  # one hot-path call (drain row, read)
         self.init_timeout_s = init_timeout_s  # connect: index check + window warm-up
         self.batch = batch
@@ -266,6 +279,24 @@ class DurableStore:
         """Serve pending writes immediately, before remote reconciliation."""
         await self.hot.init()
         await self._replay_pending_into_hot()
+        self._trim_alert_cache(self.clock.now())
+        for (doc,) in self.localdb.fetch_sync("SELECT doc FROM recent_alerts"):
+            await self.hot.restore_alert(Alert.model_validate_json(doc))
+
+    def _cache_alert(self, alert_id: str) -> None:
+        row = self.hot.alert_by_id(alert_id)
+        if row is None:  # a different alert already owns the dedupe key
+            return
+        self.localdb.execute_sync(
+            "INSERT OR REPLACE INTO recent_alerts (id, created, doc) VALUES (?, ?, ?)",
+            (row.id, row.created_at.isoformat(), row.model_dump_json()),
+        )
+
+    def _trim_alert_cache(self, now: datetime) -> None:
+        cutoff = now - self.hot_window - EVICT_SLACK
+        self.localdb.execute_sync(
+            "DELETE FROM recent_alerts WHERE created < ?", (cutoff.isoformat(),)
+        )
 
     async def connect(self) -> None:
         """Bound the first warm-up. The drainer retries failures with backoff."""
@@ -274,17 +305,26 @@ class DurableStore:
         except Exception as exc:
             self._degrade(exc)
 
-    async def wait_until_warm(self) -> None:
-        """Keep the API online while the supervised drainer retries startup [D-02]."""
+    async def wait_until_warm(self, deadline: datetime) -> None:
+        """All initial attempts and backoffs share one startup budget [D-02]."""
         delay = 1.0
         while not self._remote_ready:
-            await self.connect()
-            if not self._remote_ready:
-                await self.clock.sleep(delay)
+            remaining = (deadline - self.clock.now()).total_seconds()
+            if remaining <= 0:
+                self._degrade(TimeoutError("Mongo startup deadline reached"))
+                return
+            try:
+                await self._connect(timeout=remaining)
+            except Exception as exc:
+                self._degrade(exc)
+                remaining = (deadline - self.clock.now()).total_seconds()
+                if remaining <= 0:
+                    return
+                await self.clock.sleep(min(delay, remaining))
                 delay = min(delay * 2, self.backoff_max_s)
         self._recover()
 
-    async def _connect(self) -> None:
+    async def _connect(self, *, timeout: float | None = None) -> None:
         """Index check + warm-up; ``_remote_ready`` only once BOTH succeeded, so a failed or
         timed-out warm-up is retried by the next drain."""
         if self._remote_ready:
@@ -294,7 +334,9 @@ class DurableStore:
             await self.remote.init()
             await self._warm(self.clock.now())
 
-        await self.clock.wait_for(connect(), self.init_timeout_s)
+        await self.clock.wait_for(connect(), self.init_timeout_s if timeout is None else timeout)
+        if self.on_warm is not None:
+            await self.on_warm()
         self._remote_ready = True
 
     async def _warm(self, now: datetime) -> None:
@@ -308,14 +350,17 @@ class DurableStore:
         list_states = getattr(r, "all_ingest_states", None)
         if list_states is not None:
             for st in await list_states():
-                if await self.hot.get_ingest_state(st.key) is None:
+                local = await self.hot.get_ingest_state(st.key)
+                if local is None or _older_state(local, st):
                     await self.hot.set_ingest_state(st)
         d = await r.latest_digest()
-        if d is not None and await self.hot.latest_digest() is None:
+        local_digest = await self.hot.latest_digest()
+        if d is not None and (local_digest is None or d.created_at > local_digest.created_at):
             await self.hot.add_digest(d)
         alerts = await r.alerts(since=cutoff, limit=WARM_LIMIT)
         for a in alerts:
             await self.hot.restore_alert(a)
+            self._cache_alert(a.id)
         stories = await r.stories(cutoff, limit=WARM_LIMIT)
         for s in stories:
             if await self.hot.get_story(s.id) is None:
@@ -370,12 +415,27 @@ class DurableStore:
         if self._wake is not None:
             self._wake.set()
 
+    async def _superseded(self, row: LatestPrice | IngestState) -> bool:
+        """Check at enqueue and again at drain, after the Mongo window is merged."""
+        if isinstance(row, LatestPrice):
+            price = await self.hot.latest(row.symbol)
+            return price is not None and row.as_of < price.as_of
+        return _older_state(row, await self.hot.get_ingest_state(row.key))
+
     async def _apply(self, target: Any, op: str, raw: Any, *, hot: bool = False) -> None:
         """Run one outbox row against ``target`` (Mongo, or the hot store on start-up)."""
         data = _dec(raw)
         if op in _MODEL_OPS:
             model = _MODEL_OPS[op][1].model_validate(data)
+            if isinstance(model, (LatestPrice, IngestState)) and await self._superseded(model):
+                return
             if op == "update_alert":
+                if hot:
+                    await self.hot.restore_alert(model)
+                    return
+                current = self.hot.alert_by_id(model.id)
+                if current is not None and current.updated_at > model.updated_at:
+                    model = current
                 try:
                     await target.update_alert(model)
                 except KeyError:  # the add row was dead-lettered or predates the window
@@ -486,7 +546,7 @@ class DurableStore:
             had_rows = self.outbox_depth() > 0
             await self.drain()
             if self.mode is StoreMode.DEGRADED:
-                if not had_rows:
+                if self._remote_ready and not had_rows:
                     await self._probe()
                 if self.mode is StoreMode.DEGRADED:
                     await self.clock.sleep(self._backoff)
@@ -506,6 +566,7 @@ class DurableStore:
         if not self._remote_ready or self.outbox_depth() > 0:
             return  # only rows Mongo already has may leave the hot store
         self._last_evict = now
+        self._trim_alert_cache(now)
         removed = self.hot.evict_before(now - self.hot_window - EVICT_SLACK)
         if removed:
             log.info("store.hot_evicted", rows=removed)
@@ -569,6 +630,8 @@ class DurableStore:
         return sorted(self._merge(remote, hot, lambda b: b.bar_id), key=lambda b: b.t)
 
     async def set_latest(self, p: LatestPrice) -> None:
+        if await self._superseded(p):
+            return
         await self.hot.set_latest(p)
         self._enqueue("latest_prices", "set_latest", p.model_dump(mode="python"))
 
@@ -652,6 +715,7 @@ class DurableStore:
         if not await self.hot.add_alert(a):
             return False
         self._enqueue("alerts", "add_alert", a.model_dump(mode="python"))
+        self._cache_alert(a.id)
         return True
 
     async def update_alert(self, a: Alert) -> None:
@@ -670,6 +734,7 @@ class DurableStore:
             if known is not None:
                 await self.hot.update_alert(a)
         self._enqueue("alerts", "update_alert", a.model_dump(mode="python"))
+        self._cache_alert(a.id)
 
     async def alerts(
         self,
@@ -716,6 +781,8 @@ class DurableStore:
         return remote
 
     async def set_ingest_state(self, s: IngestState) -> None:
+        if await self._superseded(s):
+            return
         await self.hot.set_ingest_state(s)
         self._enqueue("ingest_state", "set_ingest_state", s.model_dump(mode="python"))
 

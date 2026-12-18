@@ -319,6 +319,36 @@ class PriceBook:
         return self.pin_reference(quote.ticker, day, self.candidates_from(quote))
 
     # ------------------------------------------------------------ updates
+    def restore_latest(self, latest: LatestPrice, now: datetime) -> None:
+        """Advance an older snapshot without counting a recovery read as a confirm poll."""
+        st = self._get(latest.symbol)
+        if st.last is not None and st.last.observed_at >= latest.as_of:
+            return
+        day = self.calendar.session_day(now)
+        self._roll_day(st, day)
+        st.last = PriceQuote(
+            ticker=latest.symbol,
+            source=latest.source,
+            price=latest.price,
+            observed_at=latest.as_of,
+            fetched_at=now,
+            session=latest.session,
+            is_extended=latest.extended,
+        )
+        self._remember(st, latest.as_of, latest.price)
+        self._note_own_close(st, st.last)
+        if latest.prev_close is not None and latest.prev_close_time == self.expected_close(day):
+            self._set_ref(
+                st,
+                PinnedRef(
+                    latest.prev_close,
+                    latest.prev_close_time,
+                    latest.ref_source or latest.source,
+                    latest.ref_provisional,
+                    day,
+                ),
+            )
+
     def update(self, quote: PriceQuote) -> PriceState:
         st = self._get(quote.ticker)
         now = quote.fetched_at

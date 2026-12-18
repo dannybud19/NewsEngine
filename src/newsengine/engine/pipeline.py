@@ -302,6 +302,8 @@ class Engine:
         self._fingerprints: dict[str, tuple[Any, ...]] = {}
         self._fsp_at: dict[str, datetime] = {}  # story id -> first_seen its price belongs to
         self._stale: dict[str, bool] = {}
+        # Unknown at cold start, then the signed rung already in progress [O-41].
+        self._initial_moves: dict[str, int | None] = {}
         self._summary_tried: dict[str, datetime] = {}  # alert id -> last sweeper attempt
         self.started_at: datetime | None = None
         self.last_price_poll: datetime | None = None
@@ -440,8 +442,14 @@ class Engine:
         """The drainer owns Mongo startup. A drainer restart skips reconciliation."""
         assert isinstance(self.store, DurableStore)
         if not self.running:
-            await self.store.wait_until_warm()
-            await self._resume(data)
+            deadline = self.clock.now() + timedelta(seconds=self.store.init_timeout_s)
+            await self.store.wait_until_warm(deadline)
+            if not await self.store.ping():
+                self.store.on_warm = self._reconcile_after_outage
+                self._initial_moves = {
+                    sym: None for sym in self.symbols if self.book.state(sym).price is None
+                }
+            await self._resume(data, deadline=deadline)
             self._add_children()
         await self.store.run()
 
@@ -452,28 +460,56 @@ class Engine:
             return self.store.hot
         return self.store
 
-    async def _resume(self, data: dict[str, Any] | None) -> None:
+    async def _resume(
+        self, data: dict[str, Any] | None, *, deadline: datetime | None = None
+    ) -> None:
         now = self.clock.now()
         if data is not None:
             await self._restore_ingest(data)
-        await self._seed_closes(now)
-        st = await self.store.get_ingest_state(PRICE_WATERMARK_KEY)
+        if deadline is None:
+            await self._seed_closes(now)
+        elif deadline > now:
+            try:
+                await self.clock.wait_for(self._seed_closes(now), (deadline - now).total_seconds())
+            except TimeoutError:
+                log.warning("engine.close_seed_timeout")
+        await self._reconcile(self.read_store)
+        self._request_catch_up(CatchUp(DigestReason.RESTART, self.clock.now()))
+        self.running = True
+        log.info("engine.started", tickers=self.symbols, snapshot=data is not None)
+
+    async def _reconcile_after_outage(self) -> None:
+        """Join remote and local history between polls, before the first drain."""
+        assert isinstance(self.store, DurableStore)
+        async with self._lock:
+            await self._reconcile(self.store.hot)
+            self._initial_moves.clear()
+            if self._catchup is None:
+                await self.digest_if_due(self.clock.now(), restarted=True)
+            self.store.on_warm = None
+
+    async def _reconcile(self, store: Store) -> None:
+        now = self.clock.now()
+        for price in await store.all_latest():
+            self.book.restore_latest(price, now)
+        st = await store.get_ingest_state(PRICE_WATERMARK_KEY)
         if (
             st is not None
             and st.watermark is not None
             and (self.last_price_poll is None or self.last_price_poll < st.watermark)
         ):
             self.last_price_poll = st.watermark
-        await self.clusterer.load_active(now)
-        await self.gates.rebuild(self.store, now)
+        await self.clusterer.load_active(now, source=store)
+        await self.gates.rebuild(store, now)
         for a in list(self.gates.alerts.values()) + list(self.gates.story_alerts.values()):
             self._fingerprints[a.id] = _fingerprint(a)
+        latest = await store.latest_digest()
+        if latest is not None and (
+            self.last_digest_at is None or latest.created_at > self.last_digest_at
+        ):
+            self.last_digest_at = latest.created_at
         if self.last_digest_at is None:
-            latest = await self.store.latest_digest()
-            self.last_digest_at = latest.created_at if latest is not None else now
-        self._request_catch_up(CatchUp(DigestReason.RESTART, now))
-        self.running = True
-        log.info("engine.started", tickers=self.symbols, snapshot=data is not None)
+            self.last_digest_at = now
 
     def _add_children(self) -> None:
         sup = self.supervisor
@@ -573,9 +609,17 @@ class Engine:
         """Expose log and snapshot alerts locally before Mongo reconciliation [O-38, O-41]."""
         found: dict[str, Alert] = {}
         first_seq: dict[str, int] = {}
+        digested: dict[str, datetime] = {}
         last = self.event_log.last_seq()
         events = await self.event_log.since(max(0, last - REHYDRATE_EVENTS)) if last else []
         for ev in events or []:
+            if ev.type == "digest":
+                try:
+                    digest = Digest.model_validate(ev.payload)
+                except ValueError:
+                    continue
+                for alert_id in digest.alert_ids:
+                    digested.setdefault(alert_id, digest.created_at)
             if ev.type not in ALERT_EVENT_TYPES:
                 continue
             try:
@@ -591,6 +635,13 @@ class Engine:
                 a = a.model_copy(update={"seq": first_seq[a.id]})
             if await restore(a):
                 added += 1
+        # Older logs may be the only local evidence of a digest after a crash.
+        if isinstance(store, InMemoryStore):
+            for alert_id, stamp in digested.items():
+                row = store.alert_by_id(alert_id)
+                if row is not None:
+                    row.delivered["digest"] = stamp
+                    await store.restore_alert(row)
         if added:
             log.info("engine.alerts_rehydrated", added=added)
 
@@ -781,10 +832,36 @@ class Engine:
         now = now or self.clock.now()
         await self.digest_if_due(now)
         self.observe_all(now)
+        self._observe_initial_moves()
         for sym in self.symbols:
             await self.gates.observe_persist(sym, self._states[sym], now, self.store)
         for sym in self.symbols:
             await self.evaluate(sym, now)
+
+    def _observe_initial_moves(self) -> None:
+        """Without history a move on the first quote could already have alerted.
+        Wait for history only for that rung. A reset or reversal ends the ambiguity.
+        """
+        if not self._initial_moves:
+            return
+        if self.started_at and self.calendar.session_day(
+            self.started_at
+        ) != self.calendar.session_day(self.clock.now()):
+            self._initial_moves.clear()
+            return
+        for sym, baseline in list(self._initial_moves.items()):
+            state = self._states[sym]
+            move = state.move_day
+            if move is None or state.ref_provisional:
+                continue
+            if baseline is None:
+                rung = self.gates.rung_of(move)
+                if rung:
+                    self._initial_moves[sym] = rung if move > 0 else -rung
+                    continue
+            elif abs(move) >= self.gates.rearm and move * baseline > 0:
+                continue
+            del self._initial_moves[sym]
 
     def observe_all(self, now: datetime) -> dict[str, PriceState]:
         self._states = {sym: self.book.state(sym, now) for sym in self.symbols}
@@ -885,6 +962,15 @@ class Engine:
         by_id = {s.id: s for s in stories}
         out: list[GateResult] = []
         for c in self.decider.evaluate(ticker, now, ps, stories):
+            baseline = self._initial_moves.get(ticker)
+            if (
+                baseline
+                and c.kind is AlertKind.PRICE_ONLY
+                and c.ladder_level is not None
+                and c.ladder_level <= abs(baseline)
+                and (c.move_day or 0) * baseline > 0
+            ):
+                continue
             if is_backfill:
                 c = c.with_(is_backfill=True)
             if divert is not None and divert(c):

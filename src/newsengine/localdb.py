@@ -35,6 +35,12 @@ SCHEMA = (
         ts      TEXT NOT NULL,
         payload TEXT NOT NULL
     )""",
+    # Keep recent gate evidence after successful drain, even between snapshots.
+    """CREATE TABLE IF NOT EXISTS recent_alerts (
+        id      TEXT PRIMARY KEY,
+        created TEXT NOT NULL,
+        doc     TEXT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS outbox (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
         collection TEXT NOT NULL,
