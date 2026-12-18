@@ -386,7 +386,7 @@ async def test_classifies_and_upgrades_generic_story_type() -> None:
     assert fu.story.event_type is EventType.EARNINGS and fu.story.has_primary_source
 
 
-ALIASES = {"MSFT": ["Microsoft"], "NVDA": ["Nvidia"], "AAPL": ["Apple"]}
+ALIASES = {"MSFT": ["Microsoft"], "NVDA": ["Nvidia"], "AAPL": ["Apple"], "ATVI": ["Activision"]}
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -499,6 +499,7 @@ ALIASES = {"MSFT": ["Microsoft"], "NVDA": ["Nvidia"], "AAPL": ["Apple"]}
 async def test_deal_party_spans(ticker, first, second, same, reverse) -> None:
     clock = FakeClock(T0)
     aliases = {t.symbol: [t.company, *t.aliases] for t in DEFAULT_TICKERS}
+    aliases.update({"RUN": ["Run:ai"], "NXT": ["Next"]})
     cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=aliases)
     titles = (second, first) if reverse else (first, second)
     for i, title in enumerate(titles):

@@ -75,7 +75,10 @@ _BEFORE = re.compile(
 )
 _AFTER = re.compile(rf"^ (?:in )?(?:{_LABEL}|(?P<share>(?:a|per) share))\b", re.I)
 _EARNED = re.compile(r"\b(?:earns?|earned|earnings(?: to)?) $", re.I)
-_END_LABEL = re.compile(r"^(?:$|[.,;:]| (?:this|on|as)\b)", re.I)
+_END_LABEL = re.compile(r"^(?:$|[.,;:]| (?:this|on|as|beats?|tops?)\b)", re.I)
+# Only a standalone revenue clause establishes the company's reported total.
+_TOTAL = re.compile(r"(?:^|[,;:]|\b(?:q[1-4]|earnings|as|reports?|posts?|share on))\s*$", re.I)
+_MISS = re.compile(r"\bmiss(?:ed|es)?\b", re.I)
 
 
 def parse_money_metrics(text: str) -> list[tuple[float, str]]:
@@ -84,6 +87,10 @@ def parse_money_metrics(text: str) -> list[tuple[float, str]]:
         left, right = text[: match.start()], text[match.end() :]
         before, after = _BEFORE.search(left), _AFTER.match(right)
         labels = {"revenue" if m["revenue"] else "eps" for m in (before, after) if m}
+        if before and before["revenue"] and not _TOTAL.search(left[: before.start()]):
+            labels.clear()
+        if before and not after and not _END_LABEL.match(right):
+            labels.clear()
         # A per-share dividend and a revenue shortfall are not reported EPS/revenue.
         if after and (
             not _END_LABEL.match(right[after.end() :])
@@ -307,7 +314,7 @@ class Features:
             event_type=event_type,
             periods=fiscal_periods(text),
             money=tuple(value for value, _ in figures),
-            metric=figures[0][1] if len(figures) == 1 else "",
+            metric=figures[0][1] if len(figures) == 1 and not _MISS.search(text) else "",
             direction=direction(text),
             counterparty=counterparty(text),
             roundup=roundup,

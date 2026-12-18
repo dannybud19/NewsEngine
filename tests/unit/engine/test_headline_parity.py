@@ -11,8 +11,9 @@ from pathlib import Path
 import pytest
 
 from newsengine.clock import FakeClock
+from newsengine.config import TickerConfig
 from newsengine.scoring.enrich import EnrichmentTrigger
-from tests.fakes.market import FakeMarket, bus_events, make_engine
+from tests.fakes.market import FakeMarket, bus_events, engine_settings, make_engine
 from tests.fakes.prices import et, quote
 from tests.unit.cluster.helpers import make_article
 from tests.unit.scoring.test_enrich import FakeEnricher, gnews
@@ -59,6 +60,13 @@ CHIPS = (
     "Microsoft to buy Nvidia, Intel chips for data centers",
 )
 SPLIT = [
+    ("MSFT", "Microsoft to buy Nvidia Chips", "Nvidia Chips to be acquired by Microsoft"),
+    ("MSFT", "Microsoft to buy Intel Shares", "Intel Shares to be bought by Microsoft"),
+    ("NVDA", EPS, Q3 + "insider stock sales hit $2 billion"),
+    ("NVDA", EPS, Q3 + "cost of revenue was $14 billion"),
+    ("NVDA", EPS, Q3 + "tax on sales was $2 billion"),
+    ("NVDA", REVENUE, Q3 + "EPS $0.10 below expectations"),
+    ("NVDA", "Nvidia Q3 earnings miss: EPS $0.40", REVENUE),
     (
         "MSFT",
         "Microsoft to acquire Snap",
@@ -277,13 +285,22 @@ PAIRS = [
 ]
 
 
-async def outcome(pair, reverse, *, enrich=False):
+EXTRA_COMPANIES = {"ATVI": "Activision", "EA": "Electronic Arts", "NXT": "Next", "RUN": "Run:ai"}
+
+
+async def outcome(pair, reverse, *, enrich=False, configured=True):
     symbols, first, second = pair
     if reverse:
         first, second = second, first
     tickers = symbols.split()
     clock = FakeClock(et(2026, 12, 16, 10, 0))
-    engine = make_engine(clock, FakeMarket(clock))
+    cfg = engine_settings()
+    if configured and pair in MERGES:
+        cfg.tickers = [
+            *cfg.tickers,
+            *(TickerConfig(symbol=s, company=name) for s, name in EXTRA_COMPANIES.items()),
+        ]
+    engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
     await engine.start(run_children=False)
     now = clock.now()
     close = engine.book.expected_close(engine.calendar.session_day(now)).date()
@@ -334,11 +351,23 @@ async def test_delivery(pair, reverse):
         assert push["kind"] == "critical_news"
     elif pair in SPLIT:
         assert len(stories) == 2 and not result["pushes"]
+        if all(s["event_type"] == "earnings" for s in stories):
+            assert len(result["digest"]) == 2
     elif pair == INTERVAL:
         assert len(stories) == len(result["alerts"]) == len(result["digest"]) == 1
     else:
         assert len(stories) == len(pair[0].split())
         assert all(len(s["article_ids"]) == 2 for s in stories)
+
+
+@pytest.mark.parametrize(
+    "pair", [p for p in MERGES if any(n in p[1] for n in EXTRA_COMPANIES.values())]
+)
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_unconfigured_party_follows_ordinary_match(pair, reverse):
+    result = await outcome(pair, reverse, configured=False)
+    assert len(result["stories"]) == 2
+    assert not result["pushes"]
 
 
 async def differential(record, compare):
