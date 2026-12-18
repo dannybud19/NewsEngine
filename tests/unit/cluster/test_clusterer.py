@@ -504,6 +504,8 @@ async def test_passive_headline_for_another_target_stays_split() -> None:
         "Alphabet to acquire Uber rival Via in a $2 billion deal",
         "Alphabet to acquire Uber rival Via for an undisclosed sum",
         "Alphabet to acquire Uber rival Via for more than $2 billion",
+        "Alphabet to acquire Uber rival Via for 40 euros a share",
+        "Alphabet to acquire Uber rival Via at 25 USD per share",
         "Alphabet to acquire Uber rival Via for an undisclosed fee",
         "Alphabet to acquire Uber rival Via with a mix of cash and stock",
         "Alphabet to acquire Uber rival Via in an undisclosed deal",
@@ -524,7 +526,14 @@ async def test_named_rival_at_end_of_subject(headline: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "method", ["As Yet Undisclosed Financing", "In House Funding", "At Market Financing"]
+    "method",
+    [
+        "As Yet Undisclosed Financing",
+        "In House Funding",
+        "At Market Financing",
+        "In House Cash Reserves",
+        "At Market Stock Sales",
+    ],
 )
 async def test_financing_method_does_not_join_via(method: str) -> None:
     clock = FakeClock(T0)
