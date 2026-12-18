@@ -134,8 +134,8 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   is still unavailable, polling and alerts start with the snapshot, local event log,
   recent SQLite alert rows and pending writes. Check the store and pollers in `/health`.
 - With no local price history, the first dated move may already have alerted. While
-  Mongo is down, the engine holds that price-only step until a reset, reversal or
-  reconciliation. `/health` lists it under `held_moves` (ticker and signed ladder step)
+  Mongo is down, the engine holds that price-only step until a live reset or
+  reconciliation (a change of sign alone is not a reset, as in normal running). `/health` lists it under `held_moves` (ticker and signed ladder step)
   and the log has `engine.initial_move_held`. The hold is saved in `state/local.sqlite3`,
   so restarts during the outage keep it. New crossings, higher steps and news use the
   usual gates. An alert made before Mongo history is read gets its own key (a raised
@@ -151,8 +151,16 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   knows and Mongo lacks is queued for Mongo at start and on recovery. If
   `state/local.sqlite3` itself is lost during the outage, the new file cannot vouch for
   what was sent, so every ticker starts with unknown history again even when the
-  snapshot survived: a standing move is held and a new crossing gets a new key. The
-  snapshot is not asked what was held: it may be older than the last alert. Two more
+  snapshot survived: a standing move is held and a new crossing gets a new key. Delivered
+  and held state is put together in one place at every start and recovery: delivered
+  steps are the union of the snapshot, event log, SQLite cache and Mongo, and a hold is
+  the highest level that SQLite or the snapshot's copy has, so a missing source never
+  lowers one. A reset saved in SQLite still ends an older copy of a hold. History is
+  known when Mongo answers or the SQLite file has seen Mongo history; a missing
+  snapshot alone changes nothing, and a step above every delivered one alerts as usual.
+  The local alert cache is trimmed and the hot window evicted only after Mongo has been
+  compared with every local alert, however old, so an alert Mongo lacks is written
+  before it can be dropped. Two more
   starts are treated the same way on purpose, because the file cannot prove what was
   sent: the first start after upgrading from a version without the history mark, if
   Mongo is down at that moment, and a restart during an outage after the session day

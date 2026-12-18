@@ -14,7 +14,6 @@ from typing import Any
 import pytest
 
 from newsengine.clock import FakeClock
-from newsengine.scoring.gates import UNRECONCILED_ARM_BASE
 from tests.fakes.market import FakeMarket
 from tests.unit.engine.test_outage_merge import HOW_NAMES, KEPT, new_alerts, restart, spread
 from tests.unit.engine.test_outage_restart import MIN, Box
@@ -97,7 +96,9 @@ async def test_reviewer_probe_cached_seven_percent_alert(tmp_path: Path) -> None
         await clock.run_until(start + 20 * MIN)
         lad = box.eng.gates.ladders["NVDA"]
         assert lad.arm == 0 and (7, "up", 0) in lad.fired
-        assert lad.floor is not None and lad.floor >= UNRECONCILED_ARM_BASE
+        # Round 7: this file has seen Mongo history, so the history is known and no raised
+        # counter waits for the next reset (until then the test expected one here).
+        assert lad.floor is None and "NVDA" not in box.eng._unreconciled
         assert new_alerts(await box.events()) == [first]
     finally:
         await box.stop()

@@ -7,6 +7,15 @@ and recovery must keep, each checked as a property over the matrix through
 (ii)  A Mongo alert row is never overwritten with a different alert.
 (iii) Only a live dated quote can re-arm a fired step: a snapshot or stale price cannot.
 (iv)  Unknown history means held until a live reset, even after Mongo returns [D-24].
+
+Fix round 7 (review of dad06f5) adds the rules of the one merge of all sources:
+
+(v)    Joining sources never lowers or drops a hold: it is the highest any source has.
+(vi)   A hold ends only on a live dated quote under the re-arm level, as a fired step
+       does. A change of sign without such a quote ends nothing.
+(vii)  History is known when one surviving source vouches for it: a step above every
+       delivered one then alerts as usual. A missing snapshot alone changes nothing.
+(viii) An alert that Mongo does not have yet is never evicted or trimmed away.
 """
 
 from __future__ import annotations
@@ -24,6 +33,8 @@ from newsengine.clock import FakeClock
 from newsengine.models import Alert
 from newsengine.store.snapshot import SNAPSHOT_FILE
 from tests.fakes.fake_mongo import FakeMongo
+from tests.fakes.prices import et
+from tests.fakes.scenarios import make_rig, price_path
 from tests.unit.engine.test_outage_merge import DAYS, HOW_NAMES, new_alerts, restart, spread
 from tests.unit.engine.test_outage_restart import MIN, Box, mongo_with_nvda_alert
 from tests.unit.engine.test_outage_sqlite_lost import PatchyMarket, market_at
@@ -312,3 +323,50 @@ async def test_real_snapshot_and_sqlite_writes_survive_a_restart(
         assert [a.id for a in await remote_on(fake).alerts()] == [push.payload["id"]]
     finally:
         await box.stop()
+
+
+# =========================================================================== round 7
+# What is lost at a restart: nothing, the snapshot, the shared SQLite file, or both.
+LOSSES = HOW_NAMES[1:]  # stop, crash, wipe, crash_wipe
+NOTHING_LEFT = "crash_wipe"
+
+
+async def held(box: Box) -> dict[str, Any]:
+    return dict((await box.eng.health())["held_moves"])
+
+
+def up_hold(moves: dict[str, Any]) -> int:
+    """The held upward step of NVDA in ``/health`` (one level, or one per direction)."""
+    got = moves.get("NVDA", 0)
+    return max([0, *(got if isinstance(got, list) else [got])])
+
+
+def test_joining_sources_only_raises_a_hold_and_only_a_later_reset_ends_it() -> None:
+    """Rules (v) and (vi) on the one function, without an engine."""
+    gates = make_rig().gates
+    t = DAYS[1]
+    day = gates.calendar.session_day(t)
+    gates.merge_history(day, holds=[("NVDA", "up", 7, t + MIN)])
+    gates.merge_history(day, holds=[("NVDA", "up", 4, t), ("NVDA", "down", 4, t)])
+    assert gates.standing_level("NVDA", "up") == 7 and gates.standing_level("NVDA", "down") == 4
+    gates.merge_history(day)  # a source that knows nothing takes nothing away
+    assert gates.standing_level("NVDA", "up") == 7
+    assert not gates.apply_reset("NVDA", None)  # an undated price ends nothing
+    assert gates.standing_level("NVDA", "down") == 4
+    gates.apply_reset("NVDA", t + MIN / 2)  # dated after one hold, before the other
+    assert gates.standing_level("NVDA", "up") == 7 and gates.standing_level("NVDA", "down") == 0
+    gates.apply_reset("NVDA", t + 2 * MIN)
+    assert gates.standing == {}
+    gates.merge_history(day, holds=[("NVDA", "up", 7, t + MIN)])  # a stale copy of it
+    assert gates.standing == {}
+
+
+def test_normal_running_does_not_reset_on_a_change_of_sign() -> None:
+    """The rule on main that (vi) copies: +7.5% to -3.5% and back, with no quote under
+    3%, is one alert. Only the quote under 3% re-arms."""
+    t = et(2026, 12, 17, 10, 0)
+    rig = make_rig()
+    price_path(rig, "NVDA", t, [7.5, 7.5, 7.5, -3.5, -3.5, 7.5, 7.5, 7.5])
+    assert len(rig.pushes()) == 1
+    price_path(rig, "NVDA", t + 70 * MIN, [2.9, 7.5, 7.5, 7.5])
+    assert len(rig.pushes()) == 2

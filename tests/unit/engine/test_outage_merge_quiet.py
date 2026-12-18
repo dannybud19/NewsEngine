@@ -26,7 +26,13 @@ from tests.unit.store.test_durable import NOW, remote_on
         "how",
         "recover_s",
     ),  # 3.2-crash_wipe-605 alone catches a 2.5% digest row restoring a raised re-arm counter.
-    spread([None, 3.2], HOW_NAMES, [180, 490, 605, 840], fast=6, keep={(3.2, "crash_wipe", 605)}),
+    spread(
+        [None, 3.2],
+        HOW_NAMES,
+        [180, 490, 605, 840],
+        fast=6,
+        keep={(3.2, "crash_wipe", 605), (3.2, "crash_wipe", 840)},
+    ),
 )
 async def test_without_a_reset_recovery_never_repeats_the_stored_alert(
     tmp_path: Path, dip: float | None, recover_s: int, how: str
