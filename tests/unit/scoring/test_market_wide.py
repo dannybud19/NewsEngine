@@ -239,3 +239,58 @@ def test_default_trigger_seven_percent_member_keeps_its_own_step() -> None:
     pushes = [p.alert for p in rig.pushes() if p.alert]
     kinds = sorted((a.kind.value, a.ladder_level) for a in pushes)
     assert kinds == [("market_wide", None), ("price_only", 7)]
+
+
+def test_group_from_before_the_bell_does_not_absorb_an_after_hours_move() -> None:
+    """Review round 1, finding 4 [O-76]. NVDA, AAPL and MSFT form a group at 15:5x ET
+    against the previous close. At 16:0x GOOGL, flat all day (close 101), jumps to 105.50:
+    +4.46% against today's close while the other three are flat after the bell. That is
+    GOOGL's own after-hours alert with the session-close reference, not a silent member
+    of the old previous-close group."""
+    from newsengine.models import ReferenceType
+
+    start = et(2026, 12, 17, 15, 55)
+    rig = run_scenario(
+        {
+            "NVDA": [4.5] * 12,
+            "AAPL": [4.5] * 12,
+            "MSFT": [4.5] * 12,
+            "GOOGL": [1.0] * 6 + [5.5] * 6,  # 15:55 .. 16:00 at 101, then 105.50
+        },
+        start,
+    )
+    made = [r.alert for r in rig.new() if r.alert]
+    group = next(a for a in made if a.kind is AlertKind.MARKET_WIDE)
+    assert group.reference_type is ReferenceType.PREV_REGULAR_CLOSE
+    assert group.created_at < et(2026, 12, 17, 16, 0)
+    assert set(group.members) == {"NVDA", "AAPL", "MSFT"}  # GOOGL never joined it
+    googl = [(t, r) for tk, t, r in rig.results if tk == "GOOGL" and r.alert is not None]
+    assert [r.action for _, r in googl if r.action in ("new", "update")] == ["new"]
+    own = next(r.alert for _, r in googl if r.action == "new")
+    assert own is not None and own.kind is AlertKind.PRICE_ONLY and own.tickers == ["GOOGL"]
+    assert own.reference_type is ReferenceType.SESSION_CLOSE and own.ladder_level == 4
+    assert own.ref_price == 101.0 and own.move_pct is not None
+    assert round(own.move_pct, 2) == 4.46
+    assert own.created_at - group.created_at <= timedelta(minutes=10)  # inside the old window
+
+
+def test_peers_on_another_reference_do_not_make_a_group() -> None:
+    """A peer still measured from the previous close is not a peer of an after-hours move
+    measured from today's close [O-76]."""
+    from newsengine.models import ReferenceType
+    from tests.fakes.scenarios import bare_gates, price_state
+
+    now = et(2026, 12, 17, 16, 5)
+    peers = {
+        "AAPL": price_state("AAPL", 4.5, now),
+        "MSFT": price_state("MSFT", 4.5, now),
+    }
+    g = bare_gates(peers=peers)
+    for tk, st in peers.items():
+        g.observe(tk, st, now)
+    assert g._peers_with("NVDA", Direction.UP, now) == ["AAPL", "MSFT"]
+    assert g._peers_with("NVDA", Direction.UP, now, ReferenceType.PREV_REGULAR_CLOSE) == [
+        "AAPL",
+        "MSFT",
+    ]
+    assert g._peers_with("NVDA", Direction.UP, now, ReferenceType.SESSION_CLOSE) == []

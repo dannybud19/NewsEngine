@@ -209,6 +209,7 @@ class AlertGates:
         self.peer_cross: dict[str, tuple[int, datetime]] = {}
         self.keys: set[str] = set()
         self.alerts: dict[str, Alert] = {}
+        self.store_refused: set[str] = set()
 
     def _roll(self, now: datetime) -> None:
         day = self.calendar.session_day(now)
@@ -320,15 +321,33 @@ class AlertGates:
         if prev is None or prev[0] != sign:
             self.peer_cross[ticker] = (sign, at)
 
-    def _peers_with(self, ticker: str, direction: Direction, now: datetime) -> list[str]:
+    def _same_reference(self, group: _Group, c: AlertCandidate) -> bool:
+        """A market-wide group is one move against one reference. A group formed before the
+        bell (previous close) never takes in an after-hours move measured from today's
+        close, and the other way round [O-76]."""
+        alert = self.alerts.get(group.alert_id)
+        return alert is None or alert.reference_type is c.reference_type
+
+    def _peers_with(
+        self,
+        ticker: str,
+        direction: Direction,
+        now: datetime,
+        reference: ReferenceType | None = None,
+    ) -> list[str]:
         """Other watched tickers past ``0.75 x trigger`` in ``direction`` that crossed that
-        level within the market-wide window [O-50]."""
+        level within the market-wide window [O-50]. With ``reference``, only peers whose
+        move is measured from the same kind of reference count [O-76]."""
         sign = 1 if direction is Direction.UP else -1
-        for tk, st in self.peers().items():
-            self._track_peer(tk.upper(), self._adjusted_move(tk.upper(), st), now)
+        states = {tk.upper(): st for tk, st in self.peers().items()}
+        for tk, st in states.items():
+            self._track_peer(tk, self._adjusted_move(tk, st), now)
         out = []
         for tk, (s, at) in self.peer_cross.items():
             if tk == ticker or s != sign:
+                continue
+            peer = states.get(tk)
+            if reference is not None and peer is not None and peer.reference_type is not reference:
                 continue
             if now - at <= self.mw_window:
                 out.append(tk)
@@ -432,9 +451,13 @@ class AlertGates:
                 trace.append("peers:skipped, escalation step")
             else:
                 group = self.groups.get(direction.value)
-                if group is not None and now - group.window_start <= self.mw_window:
+                if (
+                    group is not None
+                    and now - group.window_start <= self.mw_window
+                    and self._same_reference(group, c)
+                ):
                     return self._join_group(group, c, direction, now, trace)
-                peers = self._peers_with(ticker, direction, now)
+                peers = self._peers_with(ticker, direction, now, c.reference_type)
                 if len(peers) + 1 >= self.mw_min:
                     c = self._market_wide(c, direction, peers, now)
                     trace.append(f"market_wide:{'+'.join(c.members)}")
@@ -831,9 +854,15 @@ class AlertGates:
         res = self.apply(candidate, now)
         if res.action == "new" and res.alert is not None:
             if not await store.add_alert(res.alert):
+                # the store already has this alert (e.g. from before a restart, outside what
+                # was rebuilt). Our copy stays in the gate state so the step is not tried
+                # again, but it is not the stored row: never publish or write updates of it
+                self.store_refused.add(res.alert.id)
                 log.info("gates.dedupe_store", key=res.alert.dedupe_key)
                 return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
         elif res.action == "update" and res.alert is not None:
+            if res.alert.id in self.store_refused:
+                return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
             try:
                 await store.update_alert(res.alert)
             except KeyError:
