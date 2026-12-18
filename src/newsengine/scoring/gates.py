@@ -577,37 +577,44 @@ class AlertGates:
     def quote_order(self, batch: dict[str, list[AlertCandidate]], now: datetime) -> list[str]:
         """Resolve competing claims to a grouped step without sorting unrelated alerts."""
         order = list(batch)
-        # The decider emits the ladder candidate first, then independent news.
-        ladders = {
-            tk: rows[0]
-            for tk, rows in batch.items()
-            if rows
-            and rows[0].ladder_level in self.group_rungs
-            # Even a capped ladder can have an independent P1 interrupt.
-            # Keep its original place in the hourly budget [O-13].
-            and not any(self.can_push_individually(row, now) for row in rows[1:])
+        # Only reorder when all interrupt candidates compete for one
+        # group. Other news or moves must keep their place in the budget.
+        moves = {}
+        for ticker, rows in batch.items():
+            for row in rows:
+                if row.tier is not Tier.INTERRUPT:
+                    continue
+                if row.ladder_level not in self.group_rungs or row.direction is None:
+                    if self.can_push_individually(row, now):
+                        return order
+                    continue
+                moves[ticker] = row
+        companies = [c for c in moves.values() if c.kind is AlertKind.NEWS_AND_MOVE]
+        price = next((c for c in moves.values() if c.kind is AlertKind.PRICE_ONLY), None)
+        if not companies or price is None or price.direction is None:
+            return order
+        peers = self._peers_with(price.ticker, price.direction, now, price.reference_type)
+        if len(peers) + 1 < self.mw_min or not moves.keys() <= {price.ticker, *peers}:
+            return order
+
+        # Let company headlines claim their step before a group. A capped
+        # headline instead leaves the step on the group [O-71(f)].
+        first = {
+            c.ticker
+            for c in companies
+            if self.will_defer(c, now) or self.can_push_individually(c, now)
         }
+        capped = {c.ticker for c in companies} - first
+        # Preserve the order of all possible pushes when slots are scarce.
+        slots, _ = self._budget(now)
+        if slots <= len(first):
+            return sorted(order, key=capped.__contains__)
+        return sorted(order, key=lambda tk: (tk in capped, tk not in first))
 
-        def priority(ticker: str) -> int:
-            move = batch[ticker][0]
-            if move.kind is AlertKind.PRICE_ONLY:
-                return 1
-            if self.will_defer(move, now) or self.can_push_individually(move, now):
-                return 0
-            return 2
-
-        for leader, price in ladders.items():
-            if price.kind is not AlertKind.PRICE_ONLY or price.direction is None:
-                continue
-            peers = self._peers_with(leader, price.direction, now, price.reference_type)
-            if len(peers) + 1 < self.mw_min:
-                continue
-            members = {leader, *peers}.intersection(ladders)
-            competing = [i for i, ticker in enumerate(order) if ticker in members]
-            ranked = sorted((order[i] for i in competing), key=priority)
-            for i, ticker in zip(competing, ranked, strict=True):
-                order[i] = ticker
-        return order
+    def _budget(self, now: datetime) -> tuple[int, int]:
+        """Return remaining ordinary slots and the rolling hour count."""
+        hour = sum(1 for t in self.interrupts if now - t < timedelta(hours=1))
+        return min(self.max_hour - hour, self.max_day - len(self.interrupts)), hour
 
     def will_defer(self, c: AlertCandidate, now: datetime) -> bool:
         return c.is_backfill or (self.quiet.is_quiet(now) and not self._breaks_through(c))
@@ -644,9 +651,8 @@ class AlertGates:
 
         # ---- global budget [O-13, O-40, O-49]
         if tier is Tier.INTERRUPT:
-            hour = sum(1 for t in self.interrupts if now - t < timedelta(hours=1))
-            spent = hour >= self.max_hour or len(self.interrupts) >= self.max_day
-            if spent:
+            slots, hour = self._budget(now)
+            if slots <= 0:
                 exempt = c.is_critical_confirmed or self._top_step(c) >= self.exempt_pct
                 if exempt:
                     exempt_used = True

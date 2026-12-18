@@ -208,6 +208,46 @@ async def test_last_hourly_slot_respects_watchlist_order(order, sign, peers):
     await engine.stop()
 
 
+@pytest.mark.parametrize(
+    "order",
+    [*permutations((*TICKERS, "GOOGL")), *permutations(("AAPL", "MSFT", "GOOGL"))],
+)
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("used", ["AAPL", "GOOGL"])
+async def test_group_competes_for_last_slot(order, sign, used):
+    clock = FakeClock(et(*DAY, 10, 0))
+    cfg = engine_settings()
+    by_symbol = {t.symbol: t for t in cfg.tickers}
+    cfg.tickers = [by_symbol[t] for t in order]
+    engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    await engine.start(run_children=False)
+    flat = dict.fromkeys(order, 100.0)
+    await poll_group(engine, clock, flat, 1)
+    await poll_group(engine, clock, {**flat, used: 100 - sign * 4.5}, 4)
+    await poll_group(engine, clock, flat, 4)
+    prices = {
+        "MSFT": 100 + sign * 4.5,
+        "GOOGL": 100 + sign * 3.2,
+        "AAPL": 100.0,
+    }
+    if "NVDA" in order:
+        prices["NVDA"] = 100 - sign * 4.5
+    await poll_group(engine, clock, prices, 1)
+    await engine.on_news([make_article(PRODUCT, "AAPL", clock.now())])
+    prices["AAPL"] = 100 + sign * 4.5
+    await poll_group(engine, clock, prices, 4)
+    first, last = await bus_events(engine, "alert")
+    assert first.payload["tickers"] == [used]
+    winner = next(t for t in order if t not in (used, "GOOGL"))
+    assert last.payload["tickers"][0] == winner
+    if winner == "AAPL":
+        assert PRODUCT in last.payload["reason"]
+    else:
+        digest = await engine.build_digest("wake")
+        assert any(row.headline == PRODUCT for row in digest.items)
+    await engine.stop()
+
+
 def without_duplicate(result):
     """All movers count toward group formation. Display an individual step only once."""
     rows = result["pushes"] + result["digest"]
