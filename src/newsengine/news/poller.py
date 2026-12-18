@@ -18,12 +18,18 @@ Each ``tick(now)``:
    ``watermark - overlap`` (30 min, Massive 75 min) so late-indexed items are still caught.
    Polls are open-ended (``until=None``): future-dated items reach ``to_article``, which
    keeps them within 5 min and rejects them with a warning beyond that [O-32].
+5. A URL rejected for a future timestamp is remembered (``ingest_state`` key
+   ``poller:future_rejects``, so it survives a restart). When the same URL comes back later
+   with a timestamp that now passes (a provider timezone bug: the "future" time has simply
+   arrived, or the provider fixed it), it is dropped instead of surfacing as fresh breaking
+   news [O-60(a)].
 
 Returns the new relevant articles, oldest first.
 """
 
 from __future__ import annotations
 
+import json
 import random
 from collections.abc import Mapping, Sequence
 from datetime import datetime, time, timedelta
@@ -31,8 +37,8 @@ from typing import Any
 
 from newsengine.clock import Clock
 from newsengine.logging import get_logger
-from newsengine.models import Article, IngestState, NewsItem, Session
-from newsengine.news.normalise import to_article
+from newsengine.models import Article, IngestState, NewsItem, Session, url_key_for
+from newsengine.news.normalise import MAX_FUTURE, canonical_url, to_article
 from newsengine.news.outlets import ROUNDUP_FLAG
 from newsengine.news.relevance import RelevanceGate
 from newsengine.providers.base import Capability, NewsProvider
@@ -51,6 +57,12 @@ DEFAULT_LOOKBACK = timedelta(hours=2)  # first poll ever, per provider
 # the repeats [review #15].
 DEFAULT_OVERLAP = timedelta(minutes=30)
 DEFAULT_OVERLAPS: Mapping[str, timedelta] = {"massive_news": timedelta(minutes=75)}
+
+# URLs rejected for a future timestamp [O-60(a)]: remembered this long after they were last
+# seen, and never more than this many (oldest dropped first)
+FUTURE_REJECTS_KEY = "poller:future_rejects"
+FUTURE_REJECT_TTL = timedelta(days=30)
+FUTURE_REJECT_MAX = 5000
 
 _ACTIVE = (time(4, 0), time(20, 0))  # research 02 s5: 04:00 to 20:00 ET
 _FILING = (time(6, 0), time(22, 0))  # EDGAR accepts filings 06:00 to 22:00 ET
@@ -88,6 +100,7 @@ class NewsPoller:
         self.primaries = list(primaries)
         self.media_chain = media_chain
         self.store = store
+        self._future_rejects: dict[str, datetime] | None = None
         self.relevance = relevance
         self.clock = clock
         self.cadences = dict(DEFAULT_CADENCES if cadences is None else cadences)
@@ -229,9 +242,20 @@ class NewsPoller:
     async def ingest(self, items: Sequence[NewsItem]) -> list[Article]:
         """Normalise, gate and exact-dedupe ``items``; return the new relevant articles."""
         new: list[Article] = []
+        now = self.clock.now()
+        rejects = await self._load_future_rejects()
+        before = dict(rejects)
         for item in sorted(items, key=lambda i: (i.published_at, i.provider, i.url)):
+            url_key = url_key_for(canonical_url(item.url)) if item.url.strip() else None
+            if url_key is not None and url_key in rejects:
+                rejects[url_key] = now  # still being served: keep remembering it
+                if item.published_at <= now + MAX_FUTURE:
+                    log.info("news.future_reject_suppressed", provider=item.provider, url=item.url)
+                continue
             article = to_article(item, self.clock)
             if article is None:
+                if url_key is not None and item.published_at > now + MAX_FUTURE:
+                    rejects[url_key] = now
                 continue
             scores = self.relevance.score(item)
             roundup = self.relevance.is_roundup(item)
@@ -250,7 +274,35 @@ class NewsPoller:
                 continue
             if await self.store.upsert_article(article) and not roundup:
                 new.append(article)
+        await self._save_future_rejects(rejects, before, now)
         return new
+
+    async def _load_future_rejects(self) -> dict[str, datetime]:
+        """url key -> when we last saw it rejected; read from the store once per process."""
+        if self._future_rejects is None:
+            st = await self.store.get_ingest_state(FUTURE_REJECTS_KEY)
+            loaded: dict[str, datetime] = {}
+            try:
+                raw = json.loads(st.cursor) if st is not None and st.cursor else {}
+                loaded = {str(k): datetime.fromisoformat(v) for k, v in raw.items()}
+            except (ValueError, TypeError, AttributeError):
+                log.warning("news.future_rejects_unreadable")
+            self._future_rejects = loaded
+        return self._future_rejects
+
+    async def _save_future_rejects(
+        self, rejects: dict[str, datetime], before: Mapping[str, datetime], now: datetime
+    ) -> None:
+        for key in [k for k, seen in rejects.items() if now - seen > FUTURE_REJECT_TTL]:
+            del rejects[key]
+        for key in sorted(rejects, key=lambda k: (rejects[k], k))[:-FUTURE_REJECT_MAX]:
+            del rejects[key]
+        if rejects == before:
+            return
+        cursor = json.dumps({k: rejects[k].isoformat() for k in sorted(rejects)})
+        await self.store.set_ingest_state(
+            IngestState(key=FUTURE_REJECTS_KEY, last_success=now, watermark=now, cursor=cursor)
+        )
 
 
 def _merge(existing: Article, dup: Article) -> Article:

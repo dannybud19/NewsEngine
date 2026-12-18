@@ -75,9 +75,9 @@ def _metric(text: str, start: int, end: int) -> str:
         for m in pattern.finditer(before):
             if len(before) - m.end() < best_gap:
                 best, best_gap = name, len(before) - m.end()
-        m = pattern.search(after)
-        if m is not None and m.start() < best_gap:
-            best, best_gap = name, m.start()
+        nxt = pattern.search(after)
+        if nxt is not None and nxt.start() < best_gap:
+            best, best_gap = name, nxt.start()
     return best
 
 

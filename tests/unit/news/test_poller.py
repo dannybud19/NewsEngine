@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 
 import httpx
@@ -12,7 +13,7 @@ from structlog.testing import capture_logs
 from newsengine.clock import FakeClock
 from newsengine.config import DEFAULT_TICKERS
 from newsengine.models import NewsItem
-from newsengine.news.poller import NewsPoller, state_key
+from newsengine.news.poller import FUTURE_REJECTS_KEY, NewsPoller, state_key
 from newsengine.news.relevance import RelevanceGate
 from newsengine.providers.news import EdgarFilings, FinnhubNews, IrRss, MassiveNews, YahooRss
 from newsengine.providers.news.edgar import GETCURRENT_URL
@@ -350,3 +351,69 @@ async def test_ir_cursor_survives_restart(clock: FakeClock, store: InMemoryStore
     routes.ir_nvda.mock(return_value=_ok("ir_rss", "nvda.xml"))
     new = await make().tick()  # a fresh process restores the per-feed cursor
     assert any(a.title.startswith("NVIDIA Announces Financial Results") for a in new)
+
+
+# ------------------------------------------------------------ O-60(a): future-dated rejects
+def _item(url: str, title: str, minutes_ahead: float, clock: FakeClock) -> NewsItem:
+    return NewsItem(
+        provider="massive_news",
+        provider_id=url.rsplit("/", 1)[-1],
+        url=url,
+        headline=title,
+        outlet_label="Reuters",
+        published_at=NOW + timedelta(minutes=minutes_ahead),
+        first_seen_at=clock.now(),
+        tickers=("NVDA",),
+    )
+
+
+def _bare_poller(store: InMemoryStore, clock: FakeClock) -> NewsPoller:
+    media: FailoverChain = FailoverChain([], clock=clock, retry=RetryConfig(attempts=1))
+    return NewsPoller([], media, store, RelevanceGate(DEFAULT_TICKERS), clock)
+
+
+async def test_future_rejected_url_never_surfaces_later(
+    clock: FakeClock, store: InMemoryStore
+) -> None:
+    """A provider stamps an item 5 hours ahead (timezone bug). Five hours later the same item
+    passes the future check; it must not come out as fresh breaking news."""
+    url = "https://www.reuters.com/markets/nvidia-tz-bug"
+    p = _bare_poller(store, clock)
+    assert await p.ingest([_item(url, "Nvidia item with a timezone bug", 300, clock)]) == []
+    clock.advance(5 * 3600)
+    with capture_logs() as logs:
+        again = await p.ingest(
+            [
+                _item(url + "?utm_source=x", "Nvidia item with a timezone bug", 300, clock),
+                _item(url + "-2", "Nvidia signs a different deal", 299, clock),
+            ]
+        )
+    assert [a.title for a in again] == ["Nvidia signs a different deal"]
+    assert [e["event"] for e in logs].count("news.future_reject_suppressed") == 1
+    assert await store.recent_articles("NVDA", NOW - timedelta(hours=2)) == again
+
+
+async def test_future_rejects_survive_a_restart(clock: FakeClock, store: InMemoryStore) -> None:
+    url = "https://www.reuters.com/markets/nvidia-tz-bug"
+    first = _bare_poller(store, clock)
+    assert await first.ingest([_item(url, "Nvidia item with a timezone bug", 300, clock)]) == []
+    assert await store.get_ingest_state(FUTURE_REJECTS_KEY) is not None
+    clock.advance(5 * 3600)
+    second = _bare_poller(store, clock)  # same store, new process
+    # the provider "fixed" the stamp: still not fresh news
+    assert await second.ingest([_item(url, "Nvidia item with a timezone bug", 0, clock)]) == []
+
+
+async def test_future_rejects_are_forgotten_after_the_ttl(
+    clock: FakeClock, store: InMemoryStore
+) -> None:
+    p = _bare_poller(store, clock)
+    url = "https://www.reuters.com/markets/nvidia-tz-bug"
+    await p.ingest([_item(url, "Nvidia item with a timezone bug", 300, clock)])
+    clock.advance(31 * 86400)
+    await p.ingest(
+        [_item(url + "-other", "Nvidia other item from the future", 60 * 24 * 40, clock)]
+    )
+    st = await store.get_ingest_state(FUTURE_REJECTS_KEY)
+    assert st is not None and st.cursor is not None
+    assert len(json.loads(st.cursor)) == 1  # only the new reject is left
