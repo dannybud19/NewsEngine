@@ -40,6 +40,7 @@ from newsengine.localdb import LocalDB
 from newsengine.logging import get_logger
 from newsengine.models import (
     Alert,
+    AlertKind,
     Article,
     Digest,
     IngestState,
@@ -49,7 +50,14 @@ from newsengine.models import (
     Story,
     Tier,
 )
-from newsengine.store.base import Store
+from newsengine.store.base import AlertKeyConflict, Store
+from newsengine.store.ingest import (
+    FUTURE_REJECTS_KEY,
+    dump_rejects,
+    merge_rejects,
+    parse_rejects,
+    prune_rejects,
+)
 from newsengine.store.memory import InMemoryStore, _alert_order
 
 log = get_logger(__name__)
@@ -73,6 +81,12 @@ WINDOW_SLACK: Final = timedelta(hours=1)  # reads this far past the window still
 EVICT_SLACK: Final = timedelta(hours=2)  # hot keeps this much more than the window
 EVICT_EVERY: Final = timedelta(minutes=15)
 WARM_LIMIT: Final[int] = 100_000
+# Local (SQLite kv) copy of every alert dedupe key, so a restart knows the keys before Mongo
+# answers, or without it. A story lives at most a few days and every other key names its
+# session day, so a month is far more than any key can still matter.
+ALERT_KEY_PREFIX: Final = "alertkey:"
+GROUP_PREFIX: Final = "alertgroup:"
+ALERT_KEY_KEEP: Final = timedelta(days=30)
 
 
 def is_systemic(exc: BaseException) -> bool:
@@ -265,11 +279,24 @@ class DurableStore:
         starting degraded with a status event; the drainer retries the connect with backoff
         until the warm-up succeeds (O-25). Engine.start never fails because of Mongo."""
         await self.hot.init()
+        self._prune_alert_keys(load=True)
+        cached = self.localdb.kv_get(FUTURE_REJECTS_KEY)
+        if cached:
+            try:
+                state = IngestState.model_validate_json(cached)
+            except ValueError:
+                log.warning("store.reject_cache_unreadable")
+            else:
+                await self._cache_rejects(state)
         try:
             await self._connect()
         except Exception as exc:
             self._degrade(exc)
         await self._replay_pending_into_hot()
+        # Mongo and pending updates win. With just a drained SQLite outbox left,
+        # the minute in the key alone cannot reconstruct the group's covered steps.
+        for group in self._prune_groups():
+            await self.hot.restore_alert(group)
 
     async def _connect(self) -> None:
         """Index check + warm-up; ``_remote_ready`` only once BOTH succeeded, so a failed or
@@ -294,18 +321,26 @@ class DurableStore:
         list_states = getattr(r, "all_ingest_states", None)
         if list_states is not None:
             for st in await list_states():
-                if await self.hot.get_ingest_state(st.key) is None:
+                if st.key == FUTURE_REJECTS_KEY:
+                    await self._cache_rejects(st)
+                elif await self.hot.get_ingest_state(st.key) is None:
                     await self.hot.set_ingest_state(st)
+        else:
+            rejects = await r.get_ingest_state(FUTURE_REJECTS_KEY)
+            if rejects is not None:
+                await self._cache_rejects(rejects)
         d = await r.latest_digest()
         if d is not None and await self.hot.latest_digest() is None:
             await self.hot.add_digest(d)
         alerts = await r.alerts(since=cutoff, limit=WARM_LIMIT)
         for a in alerts:
-            await self.hot.add_alert(a)
+            await self.hot.restore_alert(a)
+            self._remember_alert_key(a)
         stories = await r.stories(cutoff, limit=WARM_LIMIT)
         for s in stories:
             if await self.hot.get_story(s.id) is None:
                 await self.hot.upsert_story(s)
+        await self._retire_old_alert_keys(stories, cutoff)
         tickers = set(self.tickers) | {s.ticker for s in stories}
         tickers |= {t for a in alerts for t in a.tickers}
         for t in sorted(tickers):
@@ -315,6 +350,100 @@ class DurableStore:
             await self.hot.add_ticks(await r.ticks(t, cutoff, now))
         self._warmed = list_states is not None
         log.info("store.warmed", alerts=len(alerts), stories=len(stories), tickers=len(tickers))
+
+    async def _cache_rejects(self, incoming: IngestState, *, enqueue: bool = False) -> IngestState:
+        """Each row may have been written without seeing the others. Union sightings before
+        replacing the local copy, even for old pending writes replayed after warm-up."""
+        current = await self.hot.get_ingest_state(FUTURE_REJECTS_KEY)
+        merged: dict[str, datetime] = {}
+        for state in (current, incoming):
+            if state is not None:
+                try:
+                    merged = merge_rejects(merged, parse_rejects(state.cursor))
+                except ValueError:
+                    log.warning("store.reject_cursor_unreadable")
+        prune_rejects(merged, self.clock.now())
+        latest = incoming
+        if (
+            current
+            and current.last_success
+            and (not incoming.last_success or current.last_success > incoming.last_success)
+        ):
+            latest = current
+        row = latest.model_copy(update={"cursor": dump_rejects(merged)})
+        with self.localdb.transaction():
+            self.localdb.kv_set(FUTURE_REJECTS_KEY, row.model_dump_json())
+            if enqueue:
+                self._enqueue("ingest_state", "set_ingest_state", row.model_dump(mode="python"))
+        await self.hot.set_ingest_state(row)
+        return row
+
+    async def _retire_old_alert_keys(self, stories: Sequence[Story], cutoff: datetime) -> None:
+        """A story still inside the window can have alerted before it (a story that runs for
+        days). Those alert rows are not warmed, so without their dedupe keys a restart would
+        let the story alert a second time and only Mongo's unique index, after the push,
+        would notice. Rebuild the keys from Mongo, as if the rows had just been evicted."""
+        older = getattr(self.remote, "alerts_for_stories", None)
+        if older is None or not stories:
+            return
+        rows = await older([s.id for s in stories], cutoff)
+        for a in rows:
+            self.hot.retire_alert_key(a.dedupe_key, a.id)
+            self._remember_alert_key(a)
+        if rows:
+            log.info("store.alert_keys_rebuilt", keys=len(rows))
+
+    def _remember_alert_key(self, a: Alert, *, local: bool = False) -> None:
+        """Keep the dedupe key in SQLite. Written before the alert is queued or published, so
+        a restart refuses the same alert even when the row has left the hot window, the
+        snapshot and the event log, and Mongo is not reachable yet."""
+        self.localdb.execute_sync(
+            "INSERT OR IGNORE INTO kv (k, v) VALUES (?, ?)",
+            (ALERT_KEY_PREFIX + a.dedupe_key, json.dumps([a.id, a.created_at.isoformat()])),
+        )
+        if a.kind is AlertKind.MARKET_WIDE:
+            key = GROUP_PREFIX + a.id
+            if local or self.localdb.kv_get(key) is None:
+                self.localdb.kv_set(key, a.model_dump_json())
+
+    def _prune_groups(self) -> list[Alert]:
+        groups: list[Alert] = []
+        floor = self.clock.now() - self.hot_window - EVICT_SLACK
+        rows = self.localdb.fetch_sync("SELECT k, v FROM kv WHERE k LIKE ?", (GROUP_PREFIX + "%",))
+        for key, value in rows:
+            try:
+                group = Alert.model_validate_json(value)
+            except ValueError:
+                log.warning("store.group_cache_unreadable")
+                self.localdb.execute_sync("DELETE FROM kv WHERE k = ?", (key,))
+                continue
+            if group.created_at < floor:
+                self.localdb.execute_sync("DELETE FROM kv WHERE k = ?", (key,))
+            elif group.kind is AlertKind.MARKET_WIDE:
+                groups.append(group)
+        return groups
+
+    def _prune_alert_keys(self, *, load: bool = False) -> None:
+        """Prune at startup and on periodic eviction. Only startup needs to load keys."""
+        floor = self.clock.now() - ALERT_KEY_KEEP
+        rows = self.localdb.fetch_sync(
+            "SELECT k, v FROM kv WHERE k LIKE ?", (ALERT_KEY_PREFIX + "%",)
+        )
+        kept = 0
+        for k, v in rows:
+            try:
+                alert_id, created = json.loads(v)
+                stale = datetime.fromisoformat(created) < floor
+            except (ValueError, TypeError):
+                stale = True
+            if stale:
+                self.localdb.execute_sync("DELETE FROM kv WHERE k = ?", (k,))
+                continue
+            if load:
+                self.hot.retire_alert_key(str(k)[len(ALERT_KEY_PREFIX) :], str(alert_id))
+                kept += 1
+        if kept:
+            log.info("store.alert_keys_loaded", keys=kept)
 
     async def _replay_pending_into_hot(self) -> None:
         rows = self.localdb.fetch_sync("SELECT id, op, doc FROM outbox ORDER BY id")
@@ -360,11 +489,23 @@ class DurableStore:
         data = _dec(raw)
         if op in _MODEL_OPS:
             model = _MODEL_OPS[op][1].model_validate(data)
+            if isinstance(model, IngestState) and model.key == FUTURE_REJECTS_KEY:
+                # Never send an older partial cursor over the union loaded at startup.
+                row = await self._cache_rejects(model)
+                if not hot:
+                    await target.set_ingest_state(row)
+                return
+            if hot and isinstance(model, Alert):
+                # Older outboxes may predate local keys or only have the pre-upgrade key.
+                self._remember_alert_key(model, local=True)
             if op == "update_alert":
                 try:
                     await target.update_alert(model)
                 except KeyError:  # the add row was dead-lettered or predates the window
-                    await target.add_alert(model)
+                    await target.restore_alert(model)
+                return
+            if op == "add_alert":  # the row exists already (published by the run that queued it)
+                await target.restore_alert(model)
                 return
             await getattr(target, op)(model)
         elif op == "add_ticks":
@@ -378,6 +519,7 @@ class DurableStore:
                 data["to_tier"],
                 data["older_than"],
                 data["unset_fields"],
+                skip_alerted=bool(data.get("skip_alerted", False)),
             )
         elif op == "expire":
             await target.expire(data["now"])
@@ -491,6 +633,8 @@ class DurableStore:
         if not self._remote_ready or self.outbox_depth() > 0:
             return  # only rows Mongo already has may leave the hot store
         self._last_evict = now
+        self._prune_alert_keys()
+        self._prune_groups()
         removed = self.hot.evict_before(now - self.hot_window - EVICT_SLACK)
         if removed:
             log.info("store.hot_evicted", rows=removed)
@@ -631,30 +775,45 @@ class DurableStore:
         return merged[: max(limit, 0)]
 
     # ================================================================ alerts and digests
+    def _queue_alert(self, op: str, a: Alert) -> None:
+        # An upgrade can change the key without changing the id. Keep both steps covered.
+        with self.localdb.transaction():
+            self._remember_alert_key(a, local=True)
+            self._enqueue("alerts", op, a.model_dump(mode="python"))
+
     async def add_alert(self, a: Alert) -> bool:
         """Dedupe on the hot store, so it never waits on Mongo [O-25]; Mongo's unique index
         backs it up when the row drains."""
-        if not await self.hot.add_alert(a):
-            return False
-        self._enqueue("alerts", "add_alert", a.model_dump(mode="python"))
-        return True
+        return await self.hot.add_alert(a, persist=lambda row: self._queue_alert("add_alert", row))
+
+    async def restore_alert(self, a: Alert) -> bool:
+        """A row that exists already but the hot store lost (start-up rehydration from the
+        event log or a snapshot). Queued for Mongo too, whose unique index keeps its copy."""
+        return await self.hot.restore_alert(
+            a, persist=lambda row: self._queue_alert("add_alert", row)
+        )
 
     async def update_alert(self, a: Alert) -> None:
-        """Hot first (merging delivered marks, O-67), then the same row for Mongo, which
-        merges them again with ``$min``. An alert only Mongo knows is added to the hot store."""
+        """Merge delivered marks (O-67) and queue the resulting row before changing hot state."""
+
+        def persist(row: Alert) -> None:
+            self._queue_alert("update_alert", row)
+
         try:
-            await self.hot.update_alert(a)
+            await self.hot.update_alert(a, persist=persist)
         except KeyError:
             # older than the hot window (e.g. a digest after days away): fetch Mongo's copy
             day = await self._remote_read(self.remote.alerts_on(a.session_day))
             known = next((x for x in day or () if x.id == a.id), None)
             if known is None and day is not None:
                 raise  # Mongo answered and does not know it either
-            if not await self.hot.add_alert(known or a):
-                raise ValueError(f"dedupe key {a.dedupe_key!r} belongs to another alert") from None
             if known is not None:
-                await self.hot.update_alert(a)
-        self._enqueue("alerts", "update_alert", a.model_dump(mode="python"))
+                await self.hot.restore_alert(known)
+                await self.hot.update_alert(a, persist=persist)
+            elif not await self.hot.restore_alert(a, persist=persist):
+                raise AlertKeyConflict(
+                    f"dedupe key {a.dedupe_key!r} belongs to another alert"
+                ) from None
 
     async def alerts(
         self,
@@ -701,6 +860,9 @@ class DurableStore:
         return remote
 
     async def set_ingest_state(self, s: IngestState) -> None:
+        if s.key == FUTURE_REJECTS_KEY:
+            await self._cache_rejects(s, enqueue=True)
+            return
         await self.hot.set_ingest_state(s)
         self._enqueue("ingest_state", "set_ingest_state", s.model_dump(mode="python"))
 
@@ -712,10 +874,14 @@ class DurableStore:
         to_tier: int,
         older_than: datetime,
         unset_fields: Sequence[str],
+        *,
+        skip_alerted: bool = False,
     ) -> int:
         """Compacts the hot rows now (the count returned) and queues the same step for
         Mongo, where it runs as one ``update_many`` when the row drains."""
-        n = await self.hot.compact(kind, from_tier, to_tier, older_than, unset_fields)
+        n = await self.hot.compact(
+            kind, from_tier, to_tier, older_than, unset_fields, skip_alerted=skip_alerted
+        )
         self._enqueue(
             kind,
             "compact",
@@ -725,6 +891,7 @@ class DurableStore:
                 "to_tier": to_tier,
                 "older_than": older_than,
                 "unset_fields": list(unset_fields),
+                "skip_alerted": skip_alerted,
             },
         )
         return n

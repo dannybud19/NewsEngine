@@ -75,6 +75,9 @@ class AlertCandidate:
     members: tuple[str, ...] = ()
     window_start: datetime | None = None
     top_move: float | None = None  # market_wide: largest member move, for the cap exemption
+    # previous regular close and the move against it, whatever the reference [O-76]
+    prev_close_price: float | None = None
+    move_prev_close: float | None = None
     trace: tuple[str, ...] = field(default_factory=tuple)
 
     @property

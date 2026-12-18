@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import sqlite3
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -45,6 +46,7 @@ import httpx
 
 from newsengine import __version__
 from newsengine.alerts.composer import AlertComposer, PriceStateLike
+from newsengine.alerts.presentation import original_alert, present_event, record_peer_arms
 from newsengine.bus.bus import EventBus
 from newsengine.bus.log import EventLog, MemoryEventLog, SqliteEventLog
 from newsengine.clock import Clock
@@ -101,6 +103,7 @@ from newsengine.scoring.score import judge
 from newsengine.scoring.split_guard import SplitGuard
 from newsengine.store.base import Store
 from newsengine.store.durable import DurableStore
+from newsengine.store.ingest import FUTURE_REJECTS_KEY
 from newsengine.store.snapshot import SNAPSHOT_FILE, Snapshot
 from newsengine.summarise.base import Summariser
 from newsengine.summarise.service import SummaryService, build_summary_service
@@ -146,7 +149,7 @@ def _fingerprint(a: Alert) -> tuple[Any, ...]:
         a.tier,
         a.story_id,
         tuple(a.members),
-        a.ladder_level,
+        a.dedupe_key,  # includes the ladder rung, direction, arm and session day
         a.reason,
         a.reason_status,
         a.corroboration,
@@ -181,6 +184,7 @@ class Engine:
         self.symbols = list(settings.symbols)
         self.quiet = QuietHours(settings.quiet_hours)
         self.bus = EventBus(event_log, clock)
+        self._poll_events: dict[asyncio.Task[Any], list[tuple[Alert, str]]] = {}
         self._bg: set[asyncio.Future[Any]] = set()
         if isinstance(store, DurableStore):
             # mongo -> mongo_degraded -> mongo flips become bus status events [O-25]
@@ -238,7 +242,8 @@ class Engine:
             limiters={
                 p.name: providers.limiters[p.name]
                 for p in providers.primaries
-                if p.name in providers.limiters
+                # EDGAR acquires its limiter per HTTP request inside the adapter [O-60(b)]
+                if p.name in providers.limiters and p.name != "edgar"
             },
             seed=settings.app.seed,
         )
@@ -466,6 +471,8 @@ class Engine:
         now = self.clock.now()
         keys = [f"news:{p.name}" for p in [*self.providers.primaries, *self.providers.media]]
         keys += [PRICE_WATERMARK_KEY, "gates:arms"]
+        if not isinstance(self.store, DurableStore):  # DurableStore keeps its own SQLite copy
+            keys.append(FUTURE_REJECTS_KEY)
         ingest = []
         for k in keys:
             st = await self.store.get_ingest_state(k)
@@ -521,7 +528,7 @@ class Engine:
             if ev.type not in ALERT_EVENT_TYPES:
                 continue
             try:
-                a = Alert.model_validate(ev.payload)
+                a = original_alert(Alert.model_validate(ev.payload))
             except ValueError:
                 continue
             first_seq.setdefault(a.id, ev.seq)
@@ -532,7 +539,7 @@ class Engine:
         for aid, a in found.items():
             if a.seq is None and aid in first_seq:
                 a.seq = first_seq[aid]
-            if await self.store.add_alert(a):
+            if await self.store.restore_alert(a):
                 added += 1
         if added:
             log.info("engine.alerts_rehydrated", added=added)
@@ -726,8 +733,19 @@ class Engine:
         self.observe_all(now)
         for sym in self.symbols:
             await self.gates.observe_persist(sym, self._states[sym], now, self.store)
-        for sym in self.symbols:
-            await self.evaluate(sym, now)
+        # Preserve the exact evaluation order. A group may precede an
+        # individual interrupt, so render after this poll's last decision.
+        task = asyncio.current_task()
+        assert task is not None
+        self._poll_events[task] = []
+        try:
+            for sym in self.symbols:
+                await self.evaluate(sym, now)
+        finally:
+            pending = self._poll_events.pop(task)
+            pushes = [row for row, kind in pending if kind == "alert"]
+            for row, kind in pending:
+                await self._send(row, kind, pushes)
 
     def observe_all(self, now: datetime) -> dict[str, PriceState]:
         self._states = {sym: self.book.state(sym, now) for sym in self.symbols}
@@ -886,10 +904,32 @@ class Engine:
         return composed
 
     async def _publish(self, alert: Alert, type_: str) -> None:
+        task = asyncio.current_task()
+        pending = self._poll_events.get(task) if task is not None else None
+        if pending is not None and (
+            pending or (alert.kind is AlertKind.MARKET_WIDE and type_ == "alert")
+        ):
+            # Only a group and the events following it need to wait.
+            pending.append((alert.model_copy(deep=True), type_))
+            return
+        await self._send(alert, type_, [])
+
+    async def _send(self, alert: Alert, type_: str, pushes: list[Alert]) -> None:
+        original = self.gates.alerts.get(alert.id, alert)
+        earlier = []
+        if alert.kind is AlertKind.MARKET_WIDE and alert.tier is Tier.INTERRUPT:
+            earlier = [
+                row
+                for row in self.gates.alerts.values()
+                if row.tier is Tier.INTERRUPT
+                and row.seq is not None
+                and row.created_at <= alert.created_at
+            ]
+        alert = present_event(alert, [*earlier, *pushes], self.settings)
         ev = await self.bus.publish(type_, alert.model_dump(mode="json"))
-        if alert.seq is None:
-            alert.seq = ev.seq
-            await self._write(alert)
+        if original.seq is None:
+            original.seq = ev.seq
+            await self._write(original)
 
     async def _write(self, alert: Alert) -> None:
         try:
@@ -900,9 +940,21 @@ class Engine:
     async def _on_new(
         self, alert: Alert, c: AlertCandidate, story: Story | None, now: datetime
     ) -> None:
+        if alert.kind is AlertKind.MARKET_WIDE:
+            ladders = self.gates.ladders
+            record_peer_arms(
+                alert, {t: ladders[t].arm if t in ladders else 0 for t in alert.members}
+            )
         composed = await self._compose(alert, c, story)
         alert.updated_at = now
-        await self._write(alert)
+        try:
+            await self._write(alert)
+        except sqlite3.Error:
+            if alert.is_backfill or alert.tier not in PUBLISHED_TIERS:
+                raise
+            # The initial insert is durable. Publish once and retry the composed row
+            # with its sequence below. A persistent write failure still propagates.
+            log.warning("engine.alert_update_retry_after_push", alert_id=alert.id)
         self._fingerprints[alert.id] = _fingerprint(alert)
         if alert.is_backfill:
             return  # backfilled rows reach Danny through the wake digest only [D-10, O-09]
@@ -919,6 +971,8 @@ class Engine:
         patched = await self.composer.late_patch(composed)
         if patched is None:
             return
+        # A deferred upgrade may have replaced the row while the summary was in flight.
+        alert = self.gates.alerts.get(alert.id, alert)
         alert.reason, alert.reason_status = patched.reason, patched.reason_status
         alert.updated_at = self.clock.now()
         await self._updated(alert)
@@ -941,8 +995,8 @@ class Engine:
         fp = _fingerprint(alert)
         if self._fingerprints.get(alert.id) == fp:
             return
-        self._fingerprints[alert.id] = fp
         await self._write(alert)
+        self._fingerprints[alert.id] = fp
         if alert.tier in PUBLISHED_TIERS and not alert.is_backfill:
             await self._publish(alert, "alert_updated")
 

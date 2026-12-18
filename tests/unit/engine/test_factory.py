@@ -26,6 +26,19 @@ def test_finnhub_limiter_shared_and_counted_once() -> None:
     eng.localdb.close()
 
 
+def test_edgar_limiter_lives_in_the_adapter_not_the_poller() -> None:
+    clock = FakeClock(T0)
+    cfg = engine_settings(
+        sec_user_agent="NewsEngine test-user test@example.com",
+        providers={"news": {"primaries": ["edgar", "ir_rss"]}},
+    )
+    eng = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    edgar = next(p for p in eng.providers.primaries if p.name == "edgar")
+    assert edgar.limiter is eng.providers.limiters["edgar"]  # per HTTP request [O-60(b)]
+    assert "edgar" not in eng.news_poller.limiters  # ... and never again per poll
+    eng.localdb.close()
+
+
 class _CountingLimiter:
     def __init__(self) -> None:
         self.tokens = 0

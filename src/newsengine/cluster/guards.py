@@ -54,12 +54,60 @@ _MONEY = re.compile(
 
 def parse_money(text: str) -> list[float]:
     """Dollar amounts in ``text`` as floats: "$490M" == "$490 million" == "$0.49 billion"."""
-    out: list[float] = []
-    for m in _MONEY.finditer(text):
-        value = float(m.group("num").replace(",", ""))
-        unit = (m.group("unit") or "").lower()
-        out.append(round(value * _UNITS.get(unit, 1.0), 2))
-    return out
+    return [_amount(m) for m in _MONEY.finditer(text)]
+
+
+def _amount(m: re.Match[str]) -> float:
+    value = float(m.group("num").replace(",", ""))
+    unit = (m.group("unit") or "").lower()
+    return round(value * _UNITS.get(unit, 1.0), 2)
+
+
+# Keep amount labelling separate from evidence for an optional join.
+# Multi-figure titles still use all their amounts in the ordinary guard.
+_LABEL = r"(?P<eps>(?:adjusted |diluted )?eps)|(?P<revenue>revenue|(?:net )?sales)"
+_BEFORE = re.compile(rf"\b(?:{_LABEL})(?: of)? $", re.I)
+_AFTER = re.compile(rf"^ (?:in )?(?:{_LABEL}|(?P<share>a share))\b", re.I)
+
+
+def parse_money_metrics(text: str) -> list[tuple[float, str]]:
+    result = []
+    for match in _MONEY.finditer(text):
+        left, right = text[: match.start()], text[match.end() :]
+        labels = {
+            "revenue" if m["revenue"] else "eps"
+            for m in (_BEFORE.search(left), _AFTER.match(right))
+            if m
+        }
+        result.append((_amount(match), labels.pop() if len(labels) == 1 else ""))
+    return result
+
+
+# Match the whole result, including its context. An isolated label inside
+# a longer clause cannot establish what the figure measures [O-64(d)].
+_RESULT = re.compile(
+    r"(?:(?:(?P<issuer>[A-Z][\w.-]*) )?(?:Q[1-4](?: earnings)?|quarterly earnings|earnings)"
+    r"(?P<before> (?:beats?|tops?|miss(?:es)?) estimates)?(?:[:,] | as | ))?"
+    r"(?:(?:adjusted |diluted )?EPS(?: of)? \$|\$ (?:adjusted |diluted )?EPS"
+    r"|revenue(?: of)? \$|\$ (?:in )?revenue)"
+    r"(?P<after> (?:beats?|tops?|miss(?:es)?) estimates|, revenue tops forecasts)?\.?",
+    re.I,
+)
+
+
+def _reported_metric(text: str, label: str) -> tuple[str, str, str]:
+    """Use only a single, directly reported amount and an unambiguous result."""
+    match = _RESULT.fullmatch(_MONEY.sub("$", text))
+    if not match:
+        return "", "", ""
+    directions = {
+        "miss" if "miss" in phrase.lower() else "beat"
+        for phrase in (match["before"], match["after"])
+        if phrase
+    }
+    if len(directions) > 1:
+        return "", "", ""
+    return label, next(iter(directions), ""), (match["issuer"] or "").lower()
 
 
 def money_conflict(
@@ -264,15 +312,25 @@ class Features:
     roundup: bool = False
     roles: frozenset[str] = frozenset()
     guidance: str | None = None
+    metric: str = ""
+    result_direction: str = ""
+    issuer: str = ""
 
     @classmethod
     def of_text(
         cls, text: str, event_type: EventType | None = None, *, roundup: bool = False
     ) -> Features:
+        figures = parse_money_metrics(text)
+        metric, result_direction, issuer = (
+            _reported_metric(text, figures[0][1]) if len(figures) == 1 else ("", "", "")
+        )
         return cls(
             event_type=event_type,
             periods=fiscal_periods(text),
-            money=tuple(parse_money(text)),
+            money=tuple(value for value, _ in figures),
+            metric=metric,
+            result_direction=result_direction,
+            issuer=issuer,
             direction=direction(text),
             counterparty=counterparty(text),
             roundup=roundup,
@@ -293,7 +351,11 @@ def type_conflict(a: EventType | None, b: EventType | None) -> bool:
 
 
 def hard_conflict(
-    a: Features | Article, b: Features | Article, money_tol: float = DEFAULT_MONEY_TOLERANCE
+    a: Features | Article,
+    b: Features | Article,
+    money_tol: float = DEFAULT_MONEY_TOLERANCE,
+    *,
+    cross_metric: bool = False,
 ) -> str | None:
     """The first guard that blocks merging ``a`` with ``b``, or None."""
     fa = a if isinstance(a, Features) else Features.of_article(a)
@@ -304,7 +366,12 @@ def hard_conflict(
         return "type"
     if period_conflict(fa.periods, fb.periods):
         return "period"
-    if money_conflict(fa.money, fb.money, money_tol):
+    unlike_metrics = fa.event_type is fb.event_type is EventType.EARNINGS and {
+        fa.metric,
+        fb.metric,
+    } == {"eps", "revenue"}
+    allow_pair = cross_metric and unlike_metrics and fa.result_direction == fb.result_direction
+    if not allow_pair and money_conflict(fa.money, fb.money, money_tol):
         return "money"
     if fa.direction and fb.direction and fa.direction is not fb.direction:
         return "direction"

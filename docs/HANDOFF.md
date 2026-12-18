@@ -27,6 +27,23 @@ Paste `docs/devin/PROMPT.md` into a new Devin session. It is self-contained.
 
 O-71(f) market-wide member double alert; O-76 after-hours measured from today's close; O-64(c) active/passive deal headlines merge; O-64(d) EPS vs revenue not split; O-60(a) remember future-dated rejects; O-60(b) EDGAR limiter per request; dedupe keys survive restart; O-74 T3 rule only if no forever field is dropped.
 
+O-71(f) keeps every member in the stored group for cooldowns and restarts. A live push can omit a peer whose individual push already shows that step in the same direction, including another push from the same poll. At wake only a selected digest item can cover the step. A shortened list explains the count, for example `Market-wide move (3 movers, 2 shown separately): MSFT +3.5%`. A company headline keeps its percentage even if another row replaces the group.
+
+### Alert-quality follow-ups from baseline comparisons
+
+- Both main and H1 can show two individual wake rows after a restart. A deferred 4.5% product story returns to flat and reaches 7.5% in the same direction. Recovery restores the higher rung on the original arm. When the story ages out of the 60-minute attachment window the unchanged price can produce a separate 7.5% price-only row.
+- A deferred -4.5% story that reverses to +5.5% within one arm has the correct sign in alert views. As on main there is no same-rung update event. Losing both the snapshot and store brings back -4.5% from the event log alone.
+- Decide whether equivalent magnitude spellings should qualify for deal corroboration. The exact token rule leaves $500B and $500 billion separate as on main. Multiple distinct figures in the same report also require ordinary clustering because identical sets can represent different bids.
+- Check O-76 recovery when a restart after the bell retains alerts but loses the closing print. With no snapshot or daily bar, the reference falls back from today's close to the previous close. The switch can rearm the ladder and add wake items even when both prices are $100. Seed 240019 in the grouping comparison reproduces this if the post-restart closing bar is omitted.
+- Decide how to surface company news arriving after a market-wide push. During work hours the existing group can absorb even a confirmed takeover without showing its headline in a push or digest. When the CEO story arrives while the group is forming, watchlist order can decide whether it interrupts.
+- With a 7% quiet-hours breakthrough, an Apple headline attached to a deferred 4.5% group can push at 7.5% and supersede the whole group, including Microsoft and Nvidia, in the wake digest.
+- Check takeover wording where one source gives both the total and a per-share price, or rounds the valuation. A $500 billion headline and a snippet with $500 billion and $200 a share stay separate under the conservative price check.
+- Investigate false NVDA takeover interrupts on chip or share purchase lists, two bids for Nvidia's networking division, and two headlines about Microsoft buying an Nvidia chip supplier. The existing classifier and singleton match can confirm a takeover of Nvidia even at flat prices.
+- Check deal conflicts before enrichment attaches an article. A Microsoft $40 billion Nvidia bid and an Apple $70 billion bid can confirm one story through the enrichment callback.
+- Distinguish current EPS from comparisons. A matching prior-year EPS or shared revenue can confirm stories with conflicting current EPS.
+- Revisit the ordinary earnings splits for "total revenue was $35 billion", "EPS $0.81 for the quarter" and "EPS $0.81, revenue misses estimates". An EPS rise from $0.62 to $0.81 paired with revenue also stays split. Check adjusted EPS in longer clauses separately from direct "$0.81 adjusted EPS".
+- Check explicit "net sales" and "earnings per share" wording alongside those direct EPS and revenue forms.
+
 ## H2 scope (runtime and ops)
 
 API serves immediately while Mongo connects in background; `make check` back under 60 s (was 6m40s); O-72 (h) to (n); O-64(e) `make install`; O-71(g) `summaries.jsonl`; `/health` shows embedder, summariser breaker and fallback count, spend; Docker `ML=1` or loud warning; `host.docker.internal` docs; prune old recordings; EDGAR blocked with a clear message if `SEC_USER_AGENT` is the placeholder.

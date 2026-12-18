@@ -29,6 +29,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 
+from newsengine.alerts.presentation import group_label, present_group
 from newsengine.config import Settings
 from newsengine.logging import get_logger
 from newsengine.market.quiet import QuietHours
@@ -159,7 +160,7 @@ class DigestBuilder:
             except KeyError:
                 log.warning("digest.row_missing", alert_id=a.id)
         picked = await self._pick(rows)
-        items = [self._item(a, s) for a, _, s in picked]
+        items = self._items(picked)
         tickers = sorted({t for a, _, _ in picked for t in a.tickers})
         digest = Digest(
             id="dg_" + sha1_hex(f"{why.value}|{now.isoformat()}")[:16],
@@ -242,7 +243,7 @@ class DigestBuilder:
             window_to=until,
             reason=DigestReason.ON_DEMAND,
             alert_ids=[a.id for a, _, _ in picked],
-            items=[self._item(a, s) for a, _, s in picked],
+            items=self._items(picked),
             tickers=sorted({t for a, _, _ in picked for t in a.tickers}),
         )
 
@@ -255,8 +256,15 @@ class DigestBuilder:
         scored = 0 if a.score is not None else 1
         return (top, priority, scored, -(a.score or 0.0), -abs(a.move_pct or 0.0))
 
+    def _items(self, picked: list[tuple[Alert, list[Alert], Story | None]]) -> list[DigestItem]:
+        selected = [row for row, _, _ in picked]
+        return [
+            self._item(present_group(row, selected, self.cfg), story, len(row.members))
+            for row, _, story in picked
+        ]
+
     @staticmethod
-    def _item(a: Alert, story: Story | None) -> DigestItem:
+    def _item(a: Alert, story: Story | None, total: int = 0) -> DigestItem:
         ticker = a.tickers[0]
         url = a.url
         if story is not None:
@@ -272,7 +280,9 @@ class DigestBuilder:
         else:
             move = _pct(a.move_pct)
             if a.kind is AlertKind.MARKET_WIDE:
-                headline = f"Market-wide move: {', '.join(a.members or a.tickers)} {move}".strip()
+                members = a.members or a.tickers
+                label = group_label(total or len(members), len(members))
+                headline = f"{label}: {', '.join(members)} {move}".strip()
             else:
                 headline = f"{ticker} {move} ({SESSION_WORD[a.session]})"
             one_line = a.reason

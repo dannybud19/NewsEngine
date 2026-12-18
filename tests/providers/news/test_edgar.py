@@ -162,3 +162,58 @@ async def test_backfill_keeps_amendments(client: httpx.AsyncClient, clock: FakeC
     assert amended.extra["amendment"] is True
     assert amended.extra["event_type"] == EventType.INSIDER
     assert not items[0].extra["amendment"]
+
+
+class _CountingLimiter:
+    def __init__(self) -> None:
+        self.entered = 0
+
+    async def __aenter__(self) -> None:
+        self.entered += 1
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
+@respx.mock
+async def test_limiter_counts_every_http_request(fake_clock: FakeClock) -> None:
+    """O-60(b): one poll is 2 getcurrent calls plus a submissions lookup; each takes a token."""
+    feeds = _mock_getcurrent()
+    subs = respx.get(url__startswith="https://data.sec.gov/submissions/").mock(
+        return_value=httpx.Response(200, content=fixture_bytes("edgar", "submissions_nvda.json"))
+    )
+    limiter = _CountingLimiter()
+    async with httpx.AsyncClient() as client:
+        p = EdgarFilings(client, UA, CIKS, clock=fake_clock, limiter=limiter)
+        await p.get_news(list(CIKS), fake_clock.now() - timedelta(days=30))
+        assert feeds.call_count == 2
+        assert limiter.entered == feeds.call_count + subs.call_count
+        await p.filings_since("NVDA", fake_clock.now() - timedelta(days=30))
+        assert limiter.entered == feeds.call_count + subs.call_count >= 3
+
+
+@respx.mock
+async def test_limiter_counts_redirect_hops_with_the_production_client(
+    fake_clock: FakeClock,
+) -> None:
+    """Review round 1, finding 7: the production client follows redirects, and every hop is
+    an outbound request to the SEC. A same-host 302 on the submissions lookup costs a token
+    too: tokens == HTTP requests, with nothing counted per poll."""
+    from newsengine.providers.http import make_client
+
+    feeds = _mock_getcurrent()
+    moved = "https://data.sec.gov/submissions/moved.json"
+    target = respx.get(moved).mock(
+        return_value=httpx.Response(200, content=fixture_bytes("edgar", "submissions_nvda.json"))
+    )
+    first = respx.get(url__regex=r"https://data\.sec\.gov/submissions/CIK\d+\.json").mock(
+        return_value=httpx.Response(302, headers={"Location": moved})
+    )
+    limiter = _CountingLimiter()
+    async with make_client("edgar") as client:
+        p = EdgarFilings(client, UA, CIKS, clock=fake_clock, limiter=limiter)
+        await p.get_news(list(CIKS), fake_clock.now() - timedelta(days=30))
+        await p.filings_since("NVDA", fake_clock.now() - timedelta(days=30))
+    assert first.call_count >= 1 and target.call_count == first.call_count
+    assert len(respx.calls) == feeds.call_count + first.call_count + target.call_count
+    assert limiter.entered == len(respx.calls)

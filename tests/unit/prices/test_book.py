@@ -371,3 +371,42 @@ def test_rollup_daily_bar_cannot_seed_the_close(book: PriceBook) -> None:
     )
     book.seed_close_bar(provider_bar)
     assert book.update(quote(101.0, et(2026, 12, 17, 4, 0))).ref_price == 100.0
+
+
+# ------------------------------------------------------------------ after hours [O-76]
+
+
+def test_after_hours_move_measured_from_todays_close(book: PriceBook) -> None:
+    """O-76: up 3% in the day, then -5% after earnings shows about -5% after hours (it used to
+    show -2.15% against yesterday's close). Both values are kept."""
+    pinned_at_100(book, et(2026, 12, 17, 9, 0))
+    book.update(quote(103.0, et(2026, 12, 17, 15, 58)))
+    s = book.update(quote(103.0, et(2026, 12, 17, 16, 0)))  # the closing print
+    assert s.reference_type is ReferenceType.PREV_REGULAR_CLOSE  # not after the bell yet
+    s = book.update(quote(97.85, et(2026, 12, 17, 16, 40)))
+    assert s.session is Session.POST
+    assert s.reference_type is ReferenceType.SESSION_CLOSE
+    assert s.ref_price == 103.0 and s.ref_time == et(2026, 12, 17, 16, 0)
+    assert s.move_day == pytest.approx(-5.0)
+    assert s.prev_close_price == 100.0 and s.move_prev_close == pytest.approx(-2.15)
+    # the API view keeps the day move against the previous close
+    view = book.latest_view("NVDA", et(2026, 12, 17, 16, 40))
+    assert view is not None and view.prev_close == 100.0
+    assert view.move_day_pct == pytest.approx(-2.15)
+
+
+def test_pre_market_keeps_previous_close(book: PriceBook) -> None:
+    pinned_at_100(book, et(2026, 12, 17, 9, 0))
+    book.update(quote(103.0, et(2026, 12, 17, 16, 0)))
+    s = book.update(quote(101.0, et(2026, 12, 18, 5, 0)))  # next day pre-market
+    assert s.session is Session.PRE
+    assert s.reference_type is ReferenceType.PREV_REGULAR_CLOSE
+    assert s.ref_price == 103.0  # yesterday's close is now the previous close
+    assert s.move_day == pytest.approx((101 - 103) / 103 * 100)
+
+
+def test_after_hours_without_own_close_keeps_previous_close(book: PriceBook) -> None:
+    pinned_at_100(book, et(2026, 12, 17, 9, 0))
+    book.update(quote(103.0, et(2026, 12, 17, 14, 0)))  # nothing near the bell
+    s = book.update(quote(97.85, et(2026, 12, 17, 16, 40)))
+    assert s.reference_type is ReferenceType.PREV_REGULAR_CLOSE and s.ref_price == 100.0

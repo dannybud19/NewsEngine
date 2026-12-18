@@ -18,6 +18,11 @@ Each ``tick(now)``:
    ``watermark - overlap`` (30 min, Massive 75 min) so late-indexed items are still caught.
    Polls are open-ended (``until=None``): future-dated items reach ``to_article``, which
    keeps them within 5 min and rejects them with a warning beyond that [O-32].
+5. A URL rejected for a future timestamp is remembered (``ingest_state`` key
+   ``poller:future_rejects``, so it survives a restart). When the same URL comes back later
+   with a timestamp that now passes (a provider timezone bug: the "future" time has simply
+   arrived, or the provider fixed it), it is dropped instead of surfacing as fresh breaking
+   news [O-60(a)].
 
 Returns the new relevant articles, oldest first.
 """
@@ -31,8 +36,8 @@ from typing import Any
 
 from newsengine.clock import Clock
 from newsengine.logging import get_logger
-from newsengine.models import Article, IngestState, NewsItem, Session
-from newsengine.news.normalise import to_article
+from newsengine.models import Article, IngestState, NewsItem, Session, url_key_for
+from newsengine.news.normalise import MAX_FUTURE, canonical_url, to_article
 from newsengine.news.outlets import ROUNDUP_FLAG
 from newsengine.news.relevance import RelevanceGate
 from newsengine.providers.base import Capability, NewsProvider
@@ -41,6 +46,13 @@ from newsengine.reliability.errors import AllProvidersFailed, Offline, classify_
 from newsengine.reliability.limiter import ProviderLimiter
 from newsengine.scheduling import Cadence
 from newsengine.store.base import Store
+from newsengine.store.ingest import (
+    FUTURE_REJECTS_KEY,
+    dump_rejects,
+    merge_rejects,
+    parse_rejects,
+    prune_rejects,
+)
 
 log = get_logger(__name__)
 
@@ -88,6 +100,7 @@ class NewsPoller:
         self.primaries = list(primaries)
         self.media_chain = media_chain
         self.store = store
+        self._future_rejects: dict[str, datetime] = {}
         self.relevance = relevance
         self.clock = clock
         self.cadences = dict(DEFAULT_CADENCES if cadences is None else cadences)
@@ -229,9 +242,24 @@ class NewsPoller:
     async def ingest(self, items: Sequence[NewsItem]) -> list[Article]:
         """Normalise, gate and exact-dedupe ``items``; return the new relevant articles."""
         new: list[Article] = []
+        now = self.clock.now()
+        rejects, stored = await self._load_future_rejects(now)
         for item in sorted(items, key=lambda i: (i.published_at, i.provider, i.url)):
+            try:
+                url_key = url_key_for(canonical_url(item.url)) if item.url.strip() else None
+            except ValueError:
+                # An invalid host or port must not strand earlier articles before clustering.
+                log.warning("news.malformed_url", provider=item.provider)
+                continue
+            if url_key is not None and url_key in rejects:
+                rejects[url_key] = now  # still being served: keep remembering it
+                if item.published_at <= now + MAX_FUTURE:
+                    log.info("news.future_reject_suppressed", provider=item.provider, url=item.url)
+                continue
             article = to_article(item, self.clock)
             if article is None:
+                if url_key is not None and item.published_at > now + MAX_FUTURE:
+                    rejects[url_key] = now
                 continue
             scores = self.relevance.score(item)
             roundup = self.relevance.is_roundup(item)
@@ -250,7 +278,43 @@ class NewsPoller:
                 continue
             if await self.store.upsert_article(article) and not roundup:
                 new.append(article)
+        await self._save_future_rejects(rejects, stored, now)
         return new
+
+    async def _load_future_rejects(
+        self, now: datetime
+    ) -> tuple[dict[str, datetime], dict[str, datetime]]:
+        """(url key -> when we last saw it rejected, what the store holds).
+
+        The store is read on every ingest and merged with what this process has seen: a
+        poller that started while Mongo was down begins with an empty memory, and the stored
+        one only shows up after the store's warm-up. Expired entries are dropped before any
+        lookup, so a URL is suppressed for the TTL after its last sighting and no longer."""
+        stored: dict[str, datetime] = {}
+        st = await self.store.get_ingest_state(FUTURE_REJECTS_KEY)
+        try:
+            stored = parse_rejects(st.cursor if st is not None else None)
+        except ValueError:
+            log.warning("news.future_rejects_unreadable")
+        rejects = merge_rejects(stored, self._future_rejects)
+        prune_rejects(rejects, now)
+        self._future_rejects = rejects
+        return rejects, stored
+
+    async def _save_future_rejects(
+        self, rejects: dict[str, datetime], stored: Mapping[str, datetime], now: datetime
+    ) -> None:
+        prune_rejects(rejects, now)
+        if rejects == stored:
+            return
+        await self.store.set_ingest_state(
+            IngestState(
+                key=FUTURE_REJECTS_KEY,
+                last_success=now,
+                watermark=now,
+                cursor=dump_rejects(rejects),
+            )
+        )
 
 
 def _merge(existing: Article, dup: Article) -> Article:

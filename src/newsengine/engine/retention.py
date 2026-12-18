@@ -9,6 +9,7 @@ Runs once at start and every ``retention.interval_min`` (15) minutes with the in
  price: ticks+1m   | 5m bars    | 1h bars   | 1d bars   | 1d bars   | 1d bars
  art.:  full       | -raw,-snippet,-embedding | stub    | stub      | stub      | stub
  story: full       | -price_path| -article_ids          | -outlet stats | -summary | stub
+        (a story with no alert row drops its summary one tier earlier, at T3)
  alert: full       | -gate_trace| same      | -delivered| stub      | stub
  FOREVER at every tier: url (or sources[].url) + headline + one_line
 ```
@@ -25,9 +26,13 @@ Steps:
 3. ``Store.expire(now)``: Mongo TTL indexes do the deleting; the memory store emulates them.
 4. A ``retention_runs`` document when the store keeps them (Mongo, TTL 90 days).
 
+   Stories moving into T3 take two steps [O-74]: first the stories without any alert row
+   (``skip_alerted=True``) also drop :data:`NON_ALERTED_T3_STORY_FIELDS` (the Claude
+   ``summary``); then the rest, the alerted ones, move with the plain list and keep their
+   summary until T4 (6 months). "Alerted" is read from the alert rows, interrupt or digest;
+   ``Story.alerted_tier`` is never set. URL, headline and ``one_line`` stay at every tier.
+
 The tier table lives here, not in ``store/``, so the store layer never imports it (O-38).
-One deviation from ARCH 15: the generic compaction has no per-document condition, so the
-"non-alerted stories drop their summary at T3" rule becomes "every story drops it at T4".
 """
 
 from __future__ import annotations
@@ -88,6 +93,9 @@ TIER_FIELDS: Final[dict[str, dict[int, tuple[str, ...]]]] = {
     },
 }
 
+# extra fields a story WITHOUT an alert row drops when it moves into T3 [O-74, ARCH 15]
+NON_ALERTED_T3_STORY_FIELDS: Final[tuple[str, ...]] = ("summary",)
+
 # resolution -> (built from, how far back to recompute, oldest source data that still exists)
 ROLLUPS: Final[list[tuple[BarRes, BarRes | None, timedelta, timedelta]]] = [
     (BarRes.M1, None, timedelta(minutes=10), timedelta(days=TICK_TTL_DAYS)),
@@ -138,6 +146,15 @@ class RetentionJob:
         for kind, tiers in TIER_FIELDS.items():
             total = 0
             for to_tier in sorted(tiers):
+                if kind == "stories" and to_tier == 3:
+                    total += await self.store.compact(
+                        kind,
+                        to_tier - 1,
+                        to_tier,
+                        now - TIER_AGES[to_tier],
+                        [*tiers[to_tier], *NON_ALERTED_T3_STORY_FIELDS],
+                        skip_alerted=True,
+                    )
                 total += await self.store.compact(
                     kind, to_tier - 1, to_tier, now - TIER_AGES[to_tier], list(tiers[to_tier])
                 )

@@ -252,7 +252,12 @@ class AlertComposer:
             session_day=candidate.session_day,
             move_pct=move,
             ref_price=state.ref_price if state else candidate.ref_price,
-            reference_type=ReferenceType.PREV_REGULAR_CLOSE,
+            reference_type=getattr(
+                state, "reference_type", getattr(candidate, "reference_type", None)
+            )
+            or ReferenceType.PREV_REGULAR_CLOSE,
+            prev_close_price=getattr(candidate, "prev_close_price", None),
+            move_prev_close_pct=getattr(candidate, "move_prev_close", None),
             ref_time=state.ref_time if state and state.ref_time else candidate.ref_time,
             move_since_news_pct=candidate.move_since_news,
             news_ref_price=candidate.news_ref_price if has_news_ref else None,

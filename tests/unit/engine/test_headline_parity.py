@@ -1,0 +1,955 @@
+"""O-64 differential. Run this module against main's src with --record PATH,
+then against the checkout with --compare PATH. See the PR for exact commands.
+The pytest cases also check delivery without requiring git history.
+"""
+
+import argparse
+import asyncio
+import json
+from datetime import timedelta
+from itertools import permutations
+from pathlib import Path
+
+import pytest
+
+from newsengine.clock import FakeClock
+from newsengine.config import TickerConfig
+from newsengine.scoring.enrich import EnrichmentTrigger
+from tests.fakes.market import FakeMarket, bus_events, engine_settings, make_engine
+from tests.fakes.prices import et, quote
+from tests.unit.cluster.helpers import make_article
+from tests.unit.scoring.test_enrich import FakeEnricher, gnews
+
+BUY = "Microsoft to acquire Nvidia"
+SOFTBANK = "SoftBank to acquire Nvidia"
+BERKSHIRE = "Berkshire Hathaway to acquire Apple"
+ACTIVISION = "Microsoft to acquire Activision"
+Q3 = "Nvidia Q3 earnings: "
+BEAT = "Nvidia Q3 earnings beat estimates"
+EPS = Q3 + "EPS $0.62"
+REVENUE = BEAT + ", revenue $35 billion"
+BID = "Microsoft to buy Nvidia for $40 billion"
+OTHER_BID = "Apple to buy Nvidia for $70 billion"
+
+# All ten A1 cases must still interrupt on a flat price. B4 exercises the
+# same fallback with title-case terms and a descriptor on the object.
+INTERRUPT = [
+    (
+        "NVDA",
+        "SoftBank agrees to buy chipmaker Nvidia",
+        "Chipmaker Nvidia to be bought by SoftBank",
+    ),
+    ("NVDA", SOFTBANK, "SoftBank agrees to buy chipmaker Nvidia in $1 trillion deal"),
+    (
+        "GOOGL",
+        "Microsoft makes bid for Google parent Alphabet",
+        "Microsoft bids for Google parent Alphabet in historic deal",
+    ),
+    ("NVDA", "Nvidia receives takeover approach", "Nvidia gets takeover approach, sources say"),
+    ("NVDA", SOFTBANK, "Nvidia receives takeover approach, sources say"),
+    ("NVDA", SOFTBANK, "SoftBank Group to acquire Nvidia"),
+    ("NVDA", SOFTBANK, "Japan's SoftBank to buy Nvidia"),
+    ("AAPL", BERKSHIRE, "Berkshire to acquire Apple"),
+    ("AAPL", BERKSHIRE, "Warren Buffett to buy Apple"),
+    ("AAPL", BERKSHIRE, "Buffett's Berkshire Hathaway to buy Apple for $3 trillion"),
+    ("NVDA", BUY, "Microsoft To Acquire Nvidia For $40 Billion"),
+    ("NVDA", BUY, "Microsoft to buy chipmaker Nvidia"),
+    (
+        "NVDA",
+        "a consortium led by AMD to Buy Nvidia",
+        "Nvidia to Be Acquired by a consortium led by AMD",
+    ),
+]
+
+CHIPS = (
+    "NVDA",
+    "Microsoft to acquire Nvidia, AMD chips for AI servers",
+    "Microsoft to buy Nvidia, Intel chips for data centers",
+)
+SPLIT = [
+    ("MSFT", "Microsoft to buy Nvidia Chips", "Nvidia Chips to be acquired by Microsoft"),
+    ("MSFT", "Microsoft to buy Intel Shares", "Intel Shares to be bought by Microsoft"),
+    ("NVDA", EPS, Q3 + "insider stock sales hit $2 billion"),
+    ("NVDA", EPS, Q3 + "cost of revenue was $14 billion"),
+    ("NVDA", EPS, Q3 + "tax on sales was $2 billion"),
+    ("NVDA", REVENUE, Q3 + "EPS $0.10 below expectations"),
+    ("NVDA", "Nvidia Q3 earnings miss: EPS $0.40", REVENUE),
+    (
+        "MSFT",
+        "Microsoft to acquire Snap",
+        "Fintech startup Snap Finance to be acquired by Microsoft",
+    ),
+    ("NVDA", Q3 + "EPS came in at $0.81", EPS),
+    ("NVDA", Q3 + "EPS reaches $0.81", EPS),
+    ("NVDA", Q3 + "revenue came in at $35 billion", Q3 + "revenue $20 billion"),
+    ("MSFT", ACTIVISION, "Activision Blizzard to be acquired by Microsoft"),
+    ("NVDA", BID, OTHER_BID),
+    ("NVDA", Q3 + "dividend $0.20 a share", REVENUE),
+    ("NVDA", Q3 + "$2 billion revenue shortfall", EPS),
+    ("NVDA", Q3 + "$0.05 EPS miss", REVENUE),
+    ("NVDA", CHIPS[1], "Nvidia agrees to be acquired by Microsoft"),
+    ("NVDA", CHIPS[2], "Nvidia agrees to be acquired by Microsoft"),
+]
+
+INTERVAL = ("NVDA", Q3 + "estimated EPS ranging from $0.72 to $0.85", Q3 + "EPS $0.72")
+COMPARISONS = [
+    ("NVDA", Q3 + "EPS $0.81 vs $0.62 last year", EPS),
+    ("NVDA", Q3 + "EPS $0.81, revenue $35 billion", EPS + ", revenue $35 billion"),
+]
+
+# Explicit allowlist. Each value identifies the two parties or two labels.
+MERGES = {
+    ("NVDA", "Nvidia buys Run:ai", "Run:ai to be acquired by NVDA"): "Nvidia (NVDA) buys Run:ai",
+    (
+        "AMZN",
+        "Amazon to buy Next for $15 a share",
+        "Next to be acquired by AMZN",
+    ): "Amazon (AMZN) buys Next",
+    (
+        "MSFT",
+        ACTIVISION + " for $69 billion",
+        "Activision agrees to be acquired by Microsoft",
+    ): "Microsoft buys Activision",
+    (
+        "MSFT",
+        ACTIVISION,
+        "Activision agrees to be acquired by Microsoft",
+    ): "Microsoft buys Activision without a published price",
+    (
+        "MSFT NVDA",
+        BUY + " for $500 billion",
+        "Nvidia agrees to be acquired by Microsoft",
+    ): "Microsoft buys Nvidia",
+    (
+        "MSFT NVDA",
+        BUY + " for $500 billion",
+        "Nvidia agrees to be acquired by MSFT",
+    ): "Microsoft (MSFT) buys Nvidia",
+    (
+        "MSFT GOOGL",
+        "Microsoft to acquire Google for $2 trillion",
+        "Alphabet agrees to be acquired by Microsoft",
+    ): "Microsoft buys Alphabet (Google)",
+    (
+        "MSFT",
+        "Microsoft buys Electronic Arts",
+        "Electronic Arts to be bought by Microsoft",
+    ): "Microsoft buys Electronic Arts, full name",
+    (
+        "NVDA",
+        BEAT + ", EPS of $0.81, revenue tops forecasts",
+        BEAT + ", revenue $35.1 billion",
+    ): "EPS of $0.81 vs revenue $35.1 billion",
+    ("NVDA", Q3 + "EPS $0.81", Q3 + "revenue of $35 billion"): "EPS vs revenue of",
+    ("NVDA", Q3 + "$0.81 EPS", Q3 + "$35 billion in revenue"): "EPS vs in revenue",
+    ("NVDA", Q3 + "EPS of $0.81", Q3 + "revenue $35 billion"): "EPS of vs revenue",
+    (
+        "NVDA",
+        Q3 + "adjusted EPS $0.81",
+        Q3 + "$35 billion revenue",
+    ): "adjusted EPS $0.81 vs $35 billion revenue",
+}
+
+# Keep the original one-sided bids as ordinary-path cases. The same
+# reports quoting the same figure on both sides still qualify.
+ONE_SIDED = [p for p in MERGES if " for $" in p[1]]
+for bid in ONE_SIDED:
+    symbols, active, passive = bid
+    matched = (symbols, active, passive + " for " + active.split(" for ")[1])
+    MERGES[matched] = MERGES.pop(bid)
+
+FALLBACK = (
+    [
+        ("MSFT", ACTIVISION, subject + " agrees to be acquired by Microsoft")
+        for subject in ("Shares jump as Activision", "Videogame maker Activision", "activision")
+    ]
+    + [
+        ("MSFT", ACTIVISION, "Sony says Activision to be acquired by Microsoft"),
+        (
+            "MSFT",
+            "Microsoft to acquire TikTok",
+            "TikTok rival Triller agrees to be acquired by Microsoft",
+        ),
+        (
+            "MSFT",
+            "Microsoft to buy TikTok rival Triller",
+            "TikTok rival Triller agrees to be acquired by Microsoft",
+        ),
+        (
+            "MSFT",
+            "Microsoft buys Activision, the latest game studio to be acquired",
+            "Activision agrees to be acquired by MSFT",
+        ),
+        (
+            "MSFT",
+            "Microsoft To Buy TikTok Rival Backed By SoftBank",
+            "Microsoft To Buy Slack Rival Backed By Sequoia",
+        ),
+        (
+            "MSFT",
+            "Microsoft to acquire AI startup Perplexity",
+            "AI startup Anthropic agrees to be acquired by Microsoft",
+        ),
+        (
+            "MSFT",
+            "Microsoft to acquire AI startup Perplexity",
+            "Perplexity agrees to be acquired by Microsoft",
+        ),
+        (
+            "MSFT",
+            "Microsoft to acquire TikTok",
+            "TikTok rival, Triller, to be acquired by Microsoft",
+        ),
+        (
+            "MSFT",
+            "Microsoft to acquire Triller",
+            "TikTok rival, Triller, to be acquired by Microsoft",
+        ),
+        (
+            "MSFT",
+            "Microsoft to buy Call of Duty maker Activision",
+            "Video game maker Activision to be bought by Microsoft",
+        ),
+        (
+            "MSFT",
+            "Microsoft to acquire Sony rival, Nintendo",
+            "Nintendo to be acquired by Microsoft",
+        ),
+        ("NVDA", "Nvidia buys AMD chips", "AMD to be bought by NVDA"),
+        (
+            "NVDA",
+            "Microsoft to acquire Nvidia chip supplier",
+            "Microsoft to buy Nvidia chip supplier",
+        ),
+        (
+            "NVDA",
+            "Microsoft to acquire Nvidia, AMD shares",
+            "Microsoft to buy Nvidia, Intel shares",
+        ),
+        (
+            "NVDA",
+            "Nvidia receives a $4 billion buyout offer from Microsoft for its networking division",
+            "Nvidia receives $4B takeover bid from MSFT for its networking unit",
+        ),
+        ("MSFT", "Microsoft to acquire Snap", "Snap Finance to be acquired by Microsoft"),
+        ("MSFT", ACTIVISION, "Activision to be acquired by Apple"),
+        (
+            "MSFT",
+            ACTIVISION + " for $50 billion",
+            "Activision to be acquired by Microsoft for $80 billion",
+        ),
+        (
+            "MSFT",
+            "Microsoft to buy X for $10 billion as revenue grows",
+            "Microsoft to buy X for $20 billion",
+        ),
+        ("NVDA", BEAT + " as EPS climbs to $0.81 on sales growth", EPS),
+        ("NVDA", BEAT + " as strong sales drive $0.81 EPS", EPS),
+        ("NVDA", BEAT + " as revenue growth lifts earnings to $0.81 a share", EPS),
+        ("NVDA", Q3 + "EPS ranges from $0.72 to $0.85", Q3 + "EPS $0.72"),
+        ("NVDA", Q3 + "EPS $0.81", "Nvidia Q4 earnings: revenue $35 billion"),
+        ("NVDA", Q3 + "settlement charge $1 billion", REVENUE),
+        ("NVDA", Q3 + "EPS $0.81 and revenue $20 billion", REVENUE),
+        ("NVDA", Q3 + "EPS $0.81", Q3 + "sales beat by $2 billion"),
+        ("NVDA", Q3 + "EPS $0.81", Q3 + "revenue growth funds $2 billion buyback"),
+    ]
+    + [
+        pair
+        for terms in (
+            "for as much as $2 billion",
+            "in a definitive agreement",
+            "in house cash reserves",
+        )
+        for pair in (
+            ("GOOGL", "Alphabet to buy Via", f"Alphabet to acquire Uber rival Via {terms}"),
+            ("MSFT", f"Microsoft to buy Uber rival Via {terms}", "Via to be acquired by Microsoft"),
+        )
+    ]
+)
+
+BYSTANDERS = [
+    "Nvidia rival AMD agrees to be acquired by Microsoft",
+    "Microsoft to buy Nvidia competitor, AMD",
+    "Microsoft to acquire a rival of Nvidia",
+    "Rival of Nvidia agrees to be acquired by Microsoft",
+    "Microsoft to acquire AMD, a rival of Nvidia",
+    "AMD, backed by Nvidia, agrees to be acquired by Microsoft",
+    "Microsoft to acquire Nvidia-backed CoreWeave",
+    "Microsoft to buy AI startup backed by Nvidia",
+    "Microsoft to buy AMD after Nvidia retreats",
+    "Microsoft to buy Nvidia chip supplier",
+    "Microsoft to buy NVDA's rival",
+    "Microsoft to buy Jensen Huang",
+    "Nvidia receives a $40 chip offer from Microsoft",
+    "Microsoft to acquire AMD from Nvidia",
+    "Microsoft to acquire AMD from rival Nvidia",
+    "Microsoft to acquire AMD, beating rival Nvidia",
+    "AMD to be acquired by Nvidia rival Microsoft",
+]
+QUALIFIED = (
+    [
+        ("NVDA", Q3 + template.format(figure), Q3 + other)
+        for figure, other in (
+            ("EPS $0.72", "revenue $35 billion"),
+            ("$0.72 EPS", "revenue $35 billion"),
+            ("revenue $35 billion", "EPS $0.62"),
+            ("$35 billion in revenue", "EPS $0.62"),
+        )
+        for template in (
+            "Wall Street expects {}",
+            "year-ago {}",
+            "forecast {}",
+            "analysts estimate {}",
+            "expected {}",
+            "{} last year",
+            "{} forecast",
+            "{}, according to analyst estimates",
+            "{} below expectations",
+            "{} in prior quarter",
+        )
+    ]
+    + [
+        ("NVDA", qualifier + " Q3 earnings: " + figure, Q3 + other)
+        for qualifier in ("Year-ago", "Expected", "Forecast", "Consensus")
+        for figure, other in (
+            ("EPS $0.25", "revenue $35 billion"),
+            ("revenue $35 billion", "EPS $0.62"),
+        )
+    ]
+    + [
+        ("NVDA", Q3 + phrase, EPS)
+        for phrase in (
+            "insiders disclose $2 million in sales",
+            "shortfall of $2 billion in sales",
+            "executives report $2 billion in share sales",
+            "insiders report $2 million in stock sales",
+            "$2 billion in sales below estimates",
+            "shortfall of $2 billion in revenue",
+            "loss on $2 billion revenue",
+        )
+    ]
+    + [
+        ("NVDA", "Nvidia Q3 earnings " + phrase + ", EPS $0.62", REVENUE)
+        for phrase in ("fall short of estimates", "come in below estimates", "miss estimates")
+    ]
+    + [
+        ("NVDA", Q3 + "year-ago EPS $0.25", Q3 + "revenue $35 billion"),
+        ("NVDA", EPS, REVENUE),
+        ("NVDA", BEAT + ", EPS $0.81", Q3 + "revenue $35 billion"),
+        ("NVDA", BEAT + " as EPS climbs to $0.81 on sales growth", REVENUE),
+        ("NVDA", BEAT + " as strong sales drive $0.81 EPS", REVENUE),
+        ("NVDA", BEAT + " as revenue growth lifts earnings to $0.81 a share", REVENUE),
+        ("NVDA", Q3 + "total revenue was $35 billion", EPS),
+        ("NVDA", Q3 + "EPS $0.81 for the quarter", Q3 + "revenue $35 billion"),
+        ("NVDA", Q3 + "EPS $0.81, revenue misses estimates", Q3 + "revenue $35 billion"),
+    ]
+)
+
+
+SINGLE = [
+    ("NVDA", "Consortium to buy Nvidia", "Nvidia to be acquired by Consortium"),
+    ("NVDA", "Consortium to Buy Nvidia", "Nvidia to Be Acquired by Consortium"),
+    ("MSFT", "Microsoft to buy GPUs", "GPUs to be bought by Microsoft"),
+    ("MSFT", "Microsoft to Buy Shares", "Shares to Be Bought by Microsoft"),
+    ("MSFT", "Microsoft to buy Chipmaker", "Chipmaker to be bought by Microsoft"),
+    ("AAPL", "Apple to buy Stake", "Stake to be bought by Apple"),
+    ("AMZN", "Amazon to acquire Warehouses", "Warehouses to be acquired by Amazon"),
+]
+
+AMBIGUOUS = (
+    [
+        ("NVDA", f"{buyer} to Buy Nvidia", f"Nvidia to Be Acquired by {buyer}")
+        for buyer in ("A Consortium Led By Intel", "Intel Group")
+    ]
+    + [
+        ("MSFT", f"Microsoft to buy {target}", f"{target} to be bought by Microsoft")
+        for target in (
+            "shares",
+            "activision",
+            *(
+                f"{name} {item}"
+                for name in ("AMD", "Nvidia")
+                for item in ("GPUs", "Shares", "Stake", "Unit")
+            ),
+        )
+    ]
+    + [
+        ("MSFT", f"Microsoft to buy AMD {item}", f"Nvidia {item} to be bought by Microsoft")
+        for item in ("GPUs", "shares", "stake", "unit")
+    ]
+)
+
+DEALS = [pair for pair in MERGES if "earnings" not in pair[1]] + SINGLE + ONE_SIDED
+CONFLICTS = [
+    (
+        symbols,
+        active if "$" in active else active + " for $40 billion",
+        passive.split(" for $")[0] + " for $70 billion",
+    )
+    for symbols, active, passive in DEALS
+]
+OFFERS = (
+    "Intel leads a $40 billion offer for Nvidia.",
+    "AMD leads a $70 billion offer for Nvidia.",
+)
+SNIPPETS = [(pair, OFFERS) for pair in DEALS]
+SNIPPETS.extend(
+    (
+        SINGLE[0],
+        (
+            f"Intel leads a {prefix}40 billion offer and holds {prefix}70 billion in cash.",
+            f"AMD leads a {prefix}70 billion offer after a {prefix}40 billion bid.",
+        ),
+    )
+    for prefix in ("$", "USD ", "")
+)
+SNIPPETS.extend(
+    (
+        ("NVDA", "Microsoft to Buy Nvidia", "Nvidia to Be Acquired by Microsoft"),
+        tuple(f"The offer is {currency}{amount}." for amount in amounts),
+    )
+    for currency in ("USD ", "US$", "$", "EUR ", "€", "£", "")
+    for amounts in (
+        ("45 billion", "63 billion"),
+        ("45bn", "63bn"),
+        ("45B", "63B"),
+        ("45.5 billion", "45.6 billion"),
+        ("45 million", "45 billion"),
+        ("45m", "45bn"),
+        ("45B", "45T"),
+        ("45 billion euros", "63 billion euros"),
+        ("45 billion pounds", "63 billion pounds"),
+    )
+)
+
+# Generated independently of the metric parser. Only the direct forms
+# with a matching direction are allowed to differ from the baseline.
+EPS_FORMS = {
+    **{
+        text: "neutral"
+        for label in ("EPS", "adjusted EPS", "diluted EPS")
+        for text in (f"{label} $0.81", f"{label} of $0.81", f"$0.81 {label}")
+    },
+    "EPS $0.81 beats estimates": "beat",
+    "EPS $0.81 misses estimates": "miss",
+    "EPS $0.81 for the quarter": None,
+    "earnings per share $0.81": None,
+    "forecast EPS $0.81": None,
+    "year-ago EPS $0.81": None,
+    "EPS $0.81, revenue misses estimates": None,
+}
+REVENUE_FORMS = {
+    "revenue $35 billion": "neutral",
+    "revenue of $35 billion": "neutral",
+    "$35 billion revenue": "neutral",
+    "$35 billion in revenue": "neutral",
+    "revenue $35 billion beats estimates": "beat",
+    "revenue $35 billion misses estimates": "miss",
+    "total revenue $35 billion": None,
+    "net sales $35 billion": None,
+    "insider sales $35 billion": None,
+    "cost of revenue $35 billion": None,
+    "revenue $35 billion last year": None,
+    "projected revenue $35 billion": None,
+    "revenue $35 billion shortfall": None,
+    "revenue $35 billion vs $30 billion": None,
+}
+EARNINGS_GRID = {
+    ("NVDA", Q3 + eps, Q3 + revenue): direction is not None and direction == other
+    for eps, direction in EPS_FORMS.items()
+    for revenue, other in REVENUE_FORMS.items()
+}
+
+PAIRS = [
+    *ONE_SIDED,
+    *AMBIGUOUS,
+    *CONFLICTS,
+    *QUALIFIED,
+    *INTERRUPT,
+    CHIPS,
+    *SPLIT,
+    INTERVAL,
+    *COMPARISONS,
+    *MERGES,
+    *FALLBACK,
+    *(("MSFT NVDA", BUY, title) for title in BYSTANDERS),
+]
+
+
+EXTRA_COMPANIES = {"EA": "Electronic Arts"}
+
+
+async def outcome(
+    pair,
+    reverse,
+    *,
+    enrich=False,
+    configured=True,
+    triple=None,
+    order=None,
+    middle="local",
+    gap=None,
+    snippets=None,
+    enrichment_count=1,
+):
+    symbols, first, second = pair
+    if reverse:
+        first, second = second, first
+    tickers = symbols.split()
+    clock = FakeClock(et(2026, 12, 16, 10, 0))
+    cfg = engine_settings()
+    if configured and pair in [*MERGES, *CONFLICTS] and "Electronic Arts" in first:
+        cfg.tickers = [
+            *cfg.tickers,
+            *(TickerConfig(symbol=s, company=name) for s, name in EXTRA_COMPANIES.items()),
+        ]
+    engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    await engine.start(run_children=False)
+    now = clock.now()
+    close = engine.book.expected_close(engine.calendar.session_day(now)).date()
+    quotes = [quote(100, now, pc=100, pc_date=close, ticker=t) for t in tickers]
+    for q in quotes:
+        engine.book.update(q)
+    await engine.on_price_quotes(quotes, now)
+    if enrich:
+        headline = triple[2] if triple else second
+        item = gnews("Bloomberg", "https://bloomberg.com/story", headline, now, now)
+        engine.enrichment = EnrichmentTrigger(
+            FakeEnricher(clock, [item]),
+            8,
+            clock,
+            cfg=engine.settings,
+            on_result=engine._on_enriched,
+        )
+    types = []
+    reports = [(first, "reuters"), (second, "bloomberg")]
+    if triple:
+        reports = [(triple[i], ("reuters", middle, "bloomberg")[i]) for i in order]
+    ids = {}
+    for title, outlet in reports:
+        if gap is not None and outlet == "reuters":
+            clock.advance(60)
+        if gap is not None and outlet == "bloomberg":
+            clock.advance((gap - 1) * 60)
+            flat = quote(100, clock.now(), pc=100, pc_date=close, ticker="NVDA")
+            engine.book.update(flat)
+            await engine.on_price_quotes([flat], clock.now())
+        if enrich and outlet == "bloomberg":
+            assert await engine.enrichment.run_once() == enrichment_count
+        else:
+            delay = timedelta()
+            if triple and outlet == "reuters" and order[:2] == (1, 0):
+                delay = clock.now() - now
+            article = make_article(
+                title,
+                tickers,
+                clock.now() - delay,
+                outlet=outlet,
+                seen_after=delay,
+                snippet=snippets[pair[1:].index(title)] if snippets else None,
+            )
+            ids[article.id] = title
+            await engine.on_news([article])
+            types.append([engine.clusterer._type(article.id, ticker) for ticker in tickers])
+        clock.advance(60)
+    digest = await engine.build_digest("wake")
+    result = {
+        "types": types,
+        "stories": [s.model_dump(mode="json") for s in engine.clusterer.stories()],
+        "alerts": [a.model_dump(mode="json") for a in await engine.store.alerts()],
+        "pushes": [e.payload for e in await bus_events(engine, "alert")],
+        "digest": [item.model_dump(mode="json") for item in digest.items],
+    }
+    await engine.stop()
+    if triple and not enrich:
+        for story in result["stories"]:
+            story["titles"] = sorted(ids[aid] for aid in story["article_ids"])
+    return result
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("pair,snippets", SNIPPETS)
+async def test_distinct_offers(pair, snippets, reverse):
+    result = await outcome(pair, reverse, snippets=snippets)
+    assert len(result["stories"]) == 2 * len(pair[0].split())
+    assert not result["pushes"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("pair", SINGLE)
+async def test_single_word_role_matches(pair, reverse):
+    result = await outcome(pair, reverse)
+    [story] = result["stories"]
+    assert story["corroboration"] == "confirmed"
+    assert len(story["article_ids"]) == 2
+    assert [p["kind"] for p in result["pushes"]] == (["critical_news"] if pair[0] == "NVDA" else [])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "pair", [*INTERRUPT, *SPLIT, *QUALIFIED, INTERVAL, *MERGES, *AMBIGUOUS, *CONFLICTS, *ONE_SIDED]
+)
+async def test_delivery(pair, reverse):
+    result = await outcome(pair, reverse)
+    stories = result["stories"]
+    if pair in INTERRUPT:
+        [story] = stories
+        assert story["event_type"] == "takeover_target"
+        assert story["corroboration"] == "confirmed"
+        [push] = result["pushes"]
+        assert push["kind"] == "critical_news"
+    elif (
+        pair in SPLIT
+        or pair in QUALIFIED
+        or pair in AMBIGUOUS
+        or pair in CONFLICTS
+        or pair in ONE_SIDED
+    ):
+        assert len(stories) == 2 * len(pair[0].split()) and not result["pushes"]
+        if all(s["event_type"] == "earnings" for s in stories):
+            assert len(result["digest"]) == 2
+    elif pair == INTERVAL:
+        assert len(stories) == len(result["alerts"]) == len(result["digest"]) == 1
+    else:
+        assert len(stories) == len(pair[0].split())
+        assert all(len(s["article_ids"]) == 2 for s in stories)
+
+
+@pytest.mark.parametrize(
+    "pair",
+    [
+        p
+        for p in [*MERGES, *ONE_SIDED]
+        if any(n in p[1] for n in ("Activision", "Next", "Run:ai", "Electronic Arts"))
+    ],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_unconfigured_party_follows_ordinary_match(pair, reverse):
+    result = await outcome(pair, reverse, configured=False)
+    if "Electronic Arts" in pair[1] or pair in ONE_SIDED:
+        assert len(result["stories"]) == 2
+    else:
+        [story] = result["stories"]
+        assert len(story["article_ids"]) == 2
+        assert story["event_type"] == "ma_acquirer"
+        assert story["corroboration"] == "confirmed"
+    assert not result["pushes"]
+
+
+PASSIVE_40 = "Nvidia agrees to be acquired by Microsoft for $40 billion"
+PASSIVE_70 = "Nvidia to be bought by Microsoft for $70 billion"
+REV = Q3 + "revenue $35 billion"
+CURRENT = Q3 + "EPS $0.81"
+ORDERS = list(permutations(range(3)))
+# Title positions fix outlet identity (Reuters, local, Bloomberg). Each entry
+# specifies the only permitted links across otherwise distinct main stories.
+TRIPLES = [
+    (("NVDA", BUY, PASSIVE_40), (BUY, PASSIVE_40, PASSIVE_70), [(0, 1), (0, 2)]),
+    *[
+        (("NVDA", BUY, PASSIVE_40), (PASSIVE_40, BUY, followup), [(0, 1)])
+        for followup in (
+            "Nvidia to be acquired by Microsoft in $40B deal",
+            "Nvidia to be acquired by Microsoft, sources say",
+        )
+    ],
+    (("NVDA", REV, CURRENT), (REV, CURRENT, EPS + ", revenue $35 billion"), [(0, 1)]),
+    (("NVDA", REV, CURRENT), (REV, CURRENT, Q3 + "revenue $35 billion and EPS $0.62"), [(0, 1)]),
+    (
+        ("NVDA", REV, CURRENT),
+        (
+            BEAT + ", revenue $35.1 billion",
+            BEAT + ", EPS of $0.81",
+            BEAT + ", EPS of $0.65, revenue $35.1 billion",
+        ),
+        [(0, 1)],
+    ),
+    (
+        ("NVDA", REV, CURRENT),
+        (
+            "Nvidia quarterly earnings: revenue $35 billion",
+            CURRENT,
+            "Nvidia Q4 earnings: revenue $35 billion",
+        ),
+        [(0, 1)],
+    ),
+    (
+        ("NVDA", BUY, PASSIVE_40),
+        (
+            "Nvidia agrees to be acquired by Microsoft",
+            BUY,
+            "Nvidia to be bought by Microsoft for $500 billion",
+        ),
+        [(0, 1), (1, 2)],
+    ),
+    *[
+        ((symbols, first, second), (first, second, third), links)
+        for symbols, first, second in [*MERGES, *ONE_SIDED]
+        for third, links in (
+            [
+                # Either EPS can arrive alongside revenue first, and vice versa.
+                (Q3 + "EPS $0.42", [(0, 1), (1, 2)]),
+                (Q3 + "revenue $21 billion", [(0, 1), (0, 2)]),
+                ("Nvidia Q4 earnings: EPS $0.81", [(0, 1)]),
+            ]
+            if "earnings" in first
+            else [
+                ("Microsoft to buy AMD after Nvidia retreats", [(0, 1)]),
+                ("Apple to acquire Nvidia for $80 billion", [(0, 1)]),
+                (
+                    "Microsoft to acquire Nvidia",
+                    [(0, 1), (1, 2)] if "NVDA" in symbols and "MSFT" in symbols else [(0, 1)],
+                ),
+            ]
+        )
+    ],
+    *[
+        (
+            (symbols, first, second),
+            (first, second, "Nvidia supplier opens new manufacturing plant"),
+            [],
+        )
+        for symbols, first, second in PAIRS
+        if (symbols, first, second) not in MERGES
+    ],
+]
+
+
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("pair,titles,links", TRIPLES[:7])
+async def test_third_report_preserves_ordinary_confirmation(pair, titles, links, order):
+    result = await outcome(pair, False, triple=titles, order=order)
+    groups = [s["titles"] for s in result["stories"]]
+    if titles[2] == PASSIVE_70:
+        assert not any(PASSIVE_40 in g and PASSIVE_70 in g for g in groups)
+        if order[:2] == (0, 1):
+            assert not result["pushes"]
+    else:
+        assert sorted([titles[0], titles[2]]) in groups
+        assert [titles[1]] in groups
+        if titles[1] == BUY and order == (1, 2, 0):
+            # The passive story first appeared a minute after the local
+            # report. Main discounts it as a follow-up under O-38.
+            assert not result["pushes"]
+        elif titles[1] == BUY:
+            [push] = result["pushes"]
+            assert push["kind"] == "critical_news"
+        else:
+            assert len(result["digest"]) == 2
+
+
+@pytest.mark.parametrize("pair,titles,links", TRIPLES[1:3])
+async def test_already_pushed_takeover_keeps_one_interrupt_after_separation(pair, titles, links):
+    result = await outcome(pair, False, triple=titles, order=(1, 0, 2), middle="wsj")
+    [push] = result["pushes"]
+    assert push["kind"] == "critical_news"
+    assert sorted([titles[0], titles[2]]) in [s["titles"] for s in result["stories"]]
+    assert len(result["digest"]) == 1
+
+
+@pytest.mark.parametrize("local", [BUY, BID])
+async def test_enriched_takeover_keeps_both_major_outlets(local):
+    titles = (PASSIVE_40, local, "Nvidia to be bought by Microsoft for $40 billion")
+    result = await outcome(
+        ("NVDA", local, PASSIVE_40),
+        False,
+        triple=titles,
+        order=(1, 0, 2),
+        enrich=True,
+        enrichment_count=2 if local == BUY else 1,
+    )
+    if local == BUY:
+        # Main enriches the unpriced story first and leaves Reuters alone.
+        assert not result["pushes"]
+        assert sorted(
+            sorted(src["headline"] for src in s["sources"]) for s in result["stories"]
+        ) == sorted([[PASSIVE_40], sorted(titles[1:])])
+        return
+    [push] = result["pushes"]
+    assert push["kind"] == "critical_news"
+    [confirmed] = result["stories"]
+    assert confirmed["corroboration"] == "confirmed"
+    assert len(confirmed["article_ids"]) == 3
+    assert {s["headline"] for s in confirmed["sources"]} == set(titles)
+
+
+DELAYED = [
+    (PASSIVE_40, BUY, "Nvidia to be bought by Microsoft for $40 billion"),
+    (BID, "Nvidia agrees to be acquired by Microsoft", BUY + " for $40 billion"),
+    (PASSIVE_40, BID, "Nvidia to be bought by Microsoft for $40 billion"),
+    (BID, PASSIVE_40, BUY + " for $40 billion"),
+]
+GAPS = (28, 29, 30, 31, 32)
+
+
+async def delayed_outcome(titles, gap):
+    return await outcome(("NVDA", BUY, PASSIVE_40), False, triple=titles, order=(1, 0, 2), gap=gap)
+
+
+@pytest.mark.parametrize("titles", DELAYED)
+@pytest.mark.parametrize("gap", GAPS)
+async def test_delayed_majors_keep_their_confirmation_window(titles, gap):
+    result = await delayed_outcome(titles, gap)
+    [deal] = [s for s in result["stories"] if titles[0] in s["titles"]]
+    if "$" in titles[1]:
+        assert deal["titles"] == sorted(titles)
+    else:
+        assert deal["titles"] == sorted([titles[0], titles[2]])
+        assert [titles[1]] in [s["titles"] for s in result["stories"]]
+    assert deal["tier1_outlets_30m"] == (2 if gap <= 30 else 1)
+    assert [p["kind"] for p in result["pushes"]] == (["critical_news"] if gap <= 30 else [])
+
+
+def compare_three(before, result, titles, links):
+    assert result["types"] == before["types"]
+    if not links:
+        compare_exact(before, result)
+        return
+    joined = 0
+    remaining_pushes = list(result["pushes"])
+    remaining_digest = list(result["digest"])
+    assert sorted(
+        (s["ticker"], title) for s in result["stories"] for title in s["titles"]
+    ) == sorted((s["ticker"], title) for s in before["stories"] for title in s["titles"])
+    for story in result["stories"]:
+        originals = [
+            s
+            for s in before["stories"]
+            if s["ticker"] == story["ticker"] and set(s["titles"]) & set(story["titles"])
+        ]
+        assert sorted(t for s in originals for t in s["titles"]) == story["titles"]
+        assert all(s["event_type"] == story["event_type"] for s in originals)
+        confirmed = sum(s["corroboration"] == "confirmed" for s in originals)
+        original_ids = {s["id"] for s in originals}
+        pushes = [p for p in result["pushes"] if p["story_id"] == story["id"]]
+        old_pushes = [p for p in before["pushes"] if p["story_id"] in original_ids]
+        digest = [d for d in result["digest"] if d["story_id"] == story["id"]]
+        old_digest = [d for d in before["digest"] if d["story_id"] in original_ids]
+        for push in pushes:
+            remaining_pushes.remove(push)
+        for item in digest:
+            remaining_digest.remove(item)
+        assert len(pushes) >= len(old_pushes)
+        for push in pushes:
+            assert push["tickers"] == [story["ticker"]]
+            assert push["kind"] == "critical_news"
+            assert story["corroboration"] == "confirmed"
+            assert story["event_type"] == "takeover_target"
+        if len(originals) == 1:
+            assert story["corroboration"] == originals[0]["corroboration"]
+            assert len(pushes) == len(old_pushes)
+            assert len(digest) == len(old_digest)
+            continue
+        assert len(originals) == 2
+        assert any(
+            titles[i] in a["titles"] and titles[j] in b["titles"]
+            for i, j in links
+            for a, b in permutations(originals)
+        )
+        joined += 1
+        assert (story["corroboration"] == "confirmed") >= confirmed
+        assert len(pushes) <= 1
+        if pushes and not old_pushes and confirmed:
+            # A mixed-voice story can retain the seed's novelty instead of
+            # being scored as a follow-up. Require a direct allowlisted
+            # connection for every headline contributing to that push.
+            linked = {titles[i] for link in links for i in link}
+            assert set(story["titles"]) <= linked
+        assert 0 <= len(old_digest) - len(digest) <= 1
+    assert len(before["stories"]) - len(result["stories"]) == joined
+    assert not remaining_pushes and not remaining_digest
+    assert len(result["pushes"]) >= len(before["pushes"])
+    assert 0 <= len(before["digest"]) - len(result["digest"]) <= joined
+
+
+def compare_exact(before, result):
+    # O-76 adds two previous-close fields at the flat $100 fixture.
+    for field in ("alerts", "pushes"):
+        for row in result[field]:
+            assert row.pop("prev_close_price") == 100
+            assert row.pop("move_prev_close_pct") == 0
+    assert before == result
+
+
+async def differential(record, compare):
+    baseline = json.loads(compare.read_text()) if compare else {}
+    results = {}
+    failures = []
+    for pair in [*SINGLE, *EARNINGS_GRID]:
+        for reverse in (False, True):
+            key = json.dumps(["generated", pair, reverse])
+            result = await outcome(pair, reverse)
+            results[key] = result
+            if record:
+                continue
+            before = baseline[key]
+            if pair in SINGLE or EARNINGS_GRID[pair]:
+                assert len(before["stories"]) == 2, key
+                assert before["types"] == result["types"], key
+                [story] = result["stories"]
+                assert story["corroboration"] == "confirmed", key
+                assert len(story["article_ids"]) == 2, key
+            else:
+                compare_exact(before, result)
+    for pair, snippets in SNIPPETS:
+        for reverse in (False, True):
+            key = json.dumps([pair, reverse, snippets])
+            result = await outcome(pair, reverse, snippets=snippets)
+            results[key] = result
+            if compare:
+                compare_exact(baseline[key], result)
+    for pair in PAIRS:
+        for reverse in (False, True):
+            for enrich in [False, True] if pair[2] == OTHER_BID else [False]:
+                key = json.dumps([pair, reverse, enrich])
+                result = await outcome(pair, reverse, enrich=enrich)
+                results[key] = result
+                if record:
+                    continue
+                before = baseline[key]
+                if pair in MERGES:
+                    tickers = pair[0].split()
+                    assert before["types"] == result["types"], key
+                    assert len(before["stories"]) == 2 * len(tickers), key
+                    assert len(result["stories"]) == len(tickers), key
+                    roles = dict(zip(tickers, result["types"][0], strict=True))
+                    for story in result["stories"]:
+                        assert story["event_type"] == roles[story["ticker"]], key
+                        assert len(story["article_ids"]) == 2, key
+                        assert story["corroboration"] == "confirmed", key
+                    print(MERGES[pair], reverse)
+                else:
+                    compare_exact(before, result)
+    for pair, titles, links in TRIPLES:
+        for order in ORDERS:
+            key = json.dumps([pair, titles, order])
+            result = await outcome(pair, False, triple=titles, order=order)
+            results[key] = result
+            if compare:
+                try:
+                    compare_three(baseline[key], result, titles, links)
+                except AssertionError as error:
+                    failures.append((key, error.__traceback__.tb_next.tb_lineno))
+    for titles in DELAYED:
+        for gap in GAPS:
+            key = json.dumps(["delayed", titles, gap])
+            result = await delayed_outcome(titles, gap)
+            results[key] = result
+            if compare:
+                before = baseline[key]
+                compare_three(before, result, titles, [(0, 1), (1, 2)])
+                assert len(result["pushes"]) == len(before["pushes"]), key
+    if record:
+        record.write_text(json.dumps(results, sort_keys=True))
+    else:
+        assert baseline.keys() == results.keys()
+        assert not failures, failures
+    print(len(results), "engine cases")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--record", type=Path)
+    action.add_argument("--compare", type=Path)
+    args = parser.parse_args()
+    asyncio.run(differential(args.record, args.compare))
