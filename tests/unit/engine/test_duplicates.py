@@ -14,7 +14,7 @@ import pytest
 from newsengine.bus.log import MemoryEventLog
 from newsengine.clock import FakeClock
 from newsengine.localdb import LocalDB
-from newsengine.models import AlertKind, Corroboration, NewsItem, Tier, url_key_for
+from newsengine.models import AlertKind, Corroboration, NewsItem, ReferenceType, Tier, url_key_for
 from newsengine.store.durable import DurableStore, StoreMode
 from newsengine.store.ingest import FUTURE_REJECTS_KEY, parse_rejects
 from newsengine.store.memory import InMemoryStore
@@ -22,6 +22,7 @@ from newsengine.store.mongo import MongoStore
 from tests.fakes import fixture_day
 from tests.fakes.fake_mongo import FakeMongo
 from tests.fakes.market import FakeMarket, bus_events, et, make_engine, uk
+from tests.fakes.prices import quote
 from tests.fakes.scenarios import cand
 
 DAY = (2026, 12, 16)
@@ -395,3 +396,75 @@ async def test_pending_reject_replay_preserves_both_histories(tmp_path: Path, le
     fake.server.down = True
     async with _restart(tmp_path, fake, clock, "four") as (engine, store):
         assert await engine.news_poller.ingest([online, offline]) == []
+
+
+async def _poll_group(engine, clock, prices, minutes):
+    for _ in range(minutes):
+        now = clock.now()
+        quotes = [
+            quote(
+                price,
+                now,
+                pc=100,
+                pc_date=engine.book.expected_close(engine.calendar.session_day(now)).date(),
+                ticker=symbol,
+            )
+            for symbol, price in prices.items()
+        ]
+        for q in quotes:
+            engine.book.update(q)
+        await engine.on_price_quotes(quotes, now)
+        clock.advance(60)
+
+
+@pytest.mark.parametrize("down", [False, True])
+@pytest.mark.parametrize("restart_after_switch", [False, True])
+async def test_group_member_rearms_on_first_poll_after_bell_restart(
+    tmp_path: Path, down: bool, restart_after_switch: bool
+) -> None:
+    fake = FakeMongo()
+    clock = FakeClock(et(*DAY, 15, 55))
+    prices = dict.fromkeys(("NVDA", "AAPL", "MSFT"), 104.50)
+    async with _restart(tmp_path, fake, clock, "bell") as (engine, store):
+        await _poll_group(engine, clock, prices, 6)
+        [group] = await store.hot.alerts()
+        assert group.kind is AlertKind.MARKET_WIDE
+        assert group.reference_type is ReferenceType.PREV_REGULAR_CLOSE
+        assert set(group.members) == set(prices)
+    fake.server.down = down
+    if restart_after_switch:
+        async with _restart(tmp_path, fake, clock, "bell") as (engine, store):
+            await _poll_group(engine, clock, prices, 1)
+            assert engine.gates.ladders["AAPL"].arm == 1
+    prices["AAPL"] = 109.50
+    async with _restart(tmp_path, fake, clock, "bell") as (engine, store):
+        await _poll_group(engine, clock, prices, 8)
+        [event] = await bus_events(engine, "alert_deferred")
+        assert event.payload["tickers"] == ["AAPL"]
+        assert event.payload["reference_type"] == ReferenceType.SESSION_CLOSE.value
+        assert event.payload["ref_price"] == 104.50
+        assert event.payload["ladder_level"] == 4
+        assert event.payload["arm"] == 1
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+async def test_same_direction_crossings_restart_at_new_close(tmp_path: Path, sign: int) -> None:
+    fake = FakeMongo()
+    clock = FakeClock(et(*DAY, 15, 40))
+    close = 100 + sign * 4.5
+    prices = dict.fromkeys(("NVDA", "AAPL", "MSFT"), close)
+    async with _restart(tmp_path, fake, clock, "session") as (engine, store):
+        await _poll_group(engine, clock, prices, 21)
+        prices = dict.fromkeys(prices, close * (1 + sign * 0.045))
+        await _poll_group(engine, clock, prices, 8)
+        rows = await store.hot.alerts()
+        assert [(a.kind, a.reference_type) for a in rows] == [
+            (AlertKind.MARKET_WIDE, ReferenceType.PREV_REGULAR_CLOSE),
+            (AlertKind.MARKET_WIDE, ReferenceType.SESSION_CLOSE),
+        ]
+        assert all(set(a.members) == set(prices) for a in rows)
+        assert len(await bus_events(engine, "alert_deferred")) == 2
+    clock.advance(15 * 60)
+    async with _restart(tmp_path, fake, clock, "session") as (engine, store):
+        await _poll_group(engine, clock, prices, 8)
+        assert await bus_events(engine, "alert_deferred", "alert") == []

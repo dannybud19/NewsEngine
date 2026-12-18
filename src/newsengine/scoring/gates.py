@@ -207,7 +207,7 @@ class AlertGates:
         self.interrupts: list[datetime] = []
         self.last_interrupt: dict[str, tuple[datetime, int]] = {}
         self.groups: dict[str, _Group] = {}
-        self.peer_cross: dict[str, tuple[int, datetime]] = {}
+        self.peer_cross: dict[str, tuple[int, datetime, ReferenceType]] = {}
         self.keys: set[str] = set()
         self.alerts: dict[str, Alert] = {}
 
@@ -239,6 +239,22 @@ class AlertGates:
         return max(hit) if hit else 0
 
     # ------------------------------------------------------------ per-poll observation
+    def _set_reference(self, ticker: str, lad: _Ladder, reference: ReferenceType) -> bool:
+        """A session-close move starts its own ladder, including during group replay."""
+        previous = lad.ref_type
+        lad.ref_type = reference.value
+        if previous is None or previous == lad.ref_type:
+            return False
+        rearm = bool(lad.digest_dirs or lad.ladder_dirs or any(f[2] == lad.arm for f in lad.fired))
+        if rearm:
+            lad.arm += 1
+            log.info("gates.rearm_reference", ticker=ticker, arm=lad.arm, reference=lad.ref_type)
+        lad.digest_dirs.clear()
+        lad.ladder_dirs.clear()
+        self.holds.pop(ticker, None)
+        self.split_holds.discard(ticker)
+        return rearm
+
     def observe(self, ticker: str, state: PriceState, now: datetime) -> bool:
         """Call on every price poll for every watched ticker: re-arms ladders [O-51], drops
         stale holds and tracks when each ticker crossed the market-wide peer level.
@@ -250,22 +266,12 @@ class AlertGates:
         ticker = ticker.upper()
         rearmed = False
         move = self._adjusted_move(ticker, state)
-        self._track_peer(ticker, move, state.observed_at or now)
+        self._track_peer(ticker, move, state.observed_at or now, state.reference_type)
         if move is None:
             return False
         lad = self._lad(ticker)
-        rt = state.reference_type.value
-        if lad.ref_type is not None and lad.ref_type != rt and state.ref_price is not None:
-            # after the bell the ladder measures from today's close: a new arm, so the
-            # after-hours move gets its own steps and keys [O-76, O-51]
-            if lad.digest_dirs or lad.ladder_dirs or any(f[2] == lad.arm for f in lad.fired):
-                lad.arm += 1
-                rearmed = True
-                log.info("gates.rearm_reference", ticker=ticker, arm=lad.arm, reference=rt)
-            lad.digest_dirs.clear()
-            lad.ladder_dirs.clear()
         if state.ref_price is not None:
-            lad.ref_type = rt
+            rearmed = self._set_reference(ticker, lad, state.reference_type)
         if abs(move) < self.rearm:
             current = [f for f in lad.fired if f[2] == lad.arm and f[0] >= self.first_rung]
             if current:
@@ -312,14 +318,16 @@ class AlertGates:
             return {}
         return {str(k): int(v) for k, v in (data.get("arms") or {}).items()}
 
-    def _track_peer(self, ticker: str, move: float | None, at: datetime) -> None:
+    def _track_peer(
+        self, ticker: str, move: float | None, at: datetime, reference: ReferenceType
+    ) -> None:
         if move is None or abs(move) < self.peer_pct:
             self.peer_cross.pop(ticker, None)
             return
         sign = 1 if move > 0 else -1
         prev = self.peer_cross.get(ticker)
-        if prev is None or prev[0] != sign:
-            self.peer_cross[ticker] = (sign, at)
+        if prev is None or prev[0] != sign or prev[2] is not reference:
+            self.peer_cross[ticker] = (sign, at, reference)
 
     def _same_reference(self, group: _Group, c: AlertCandidate) -> bool:
         """A market-wide group is one move against one reference. A group formed before the
@@ -341,13 +349,14 @@ class AlertGates:
         sign = 1 if direction is Direction.UP else -1
         states = {tk.upper(): st for tk, st in self.peers().items()}
         for tk, st in states.items():
-            self._track_peer(tk, self._adjusted_move(tk, st), now)
+            self._track_peer(
+                tk, self._adjusted_move(tk, st), st.observed_at or now, st.reference_type
+            )
         out = []
-        for tk, (s, at) in self.peer_cross.items():
+        for tk, (s, at, crossed_from) in self.peer_cross.items():
             if tk == ticker or s != sign:
                 continue
-            peer = states.get(tk)
-            if reference is not None and peer is not None and peer.reference_type is not reference:
+            if reference is not None and crossed_from is not reference:
                 continue
             if now - at <= self.mw_window:
                 out.append(tk)
@@ -801,7 +810,9 @@ class AlertGates:
                 self._fire_ladder(self._lad(c.ticker), self.group_top, d, alert.id)
             else:  # rebuild: every member, at the grouped rungs only
                 for tk in members:  # a group only ever holds sub-escalation steps
-                    self._fire_ladder(self._lad(tk), self.group_top, d, alert.id)
+                    lad = self._lad(tk)
+                    self._set_reference(tk, lad, alert.reference_type)
+                    self._fire_ladder(lad, self.group_top, d, alert.id)
         elif alert.ladder_level is not None and d is not None:
             lad = self._lad(alert.tickers[0])
             if c is None:  # rebuild from stored rows: the arm comes from the row [O-51]
@@ -903,9 +914,12 @@ class AlertGates:
         # arm counters are the max of: state already held for this day (restored snapshot),
         # the persisted ``gates:arms`` record, and the stored alerts [review #18 item 3]
         keep = dict(arms or {})
+        switched: set[str] = set()
         if self.day == session_day:
             for tk, lad in self.ladders.items():
                 keep[tk] = max(keep.get(tk, 0), lad.arm)
+                if lad.ref_type == ReferenceType.SESSION_CLOSE.value:
+                    switched.add(tk)
         self._reset_day(session_day)
         for a in self.story_alerts.values():
             self.alerts[a.id] = a
@@ -923,6 +937,10 @@ class AlertGates:
             self._record(a)
         for tk, arm in keep.items():
             lad = self._lad(tk)
+            if tk in switched and lad.arm < arm:
+                # The snapshot can be after the bell but before the first post-market
+                # alert. Do not count the switch a second time on the next live poll.
+                self._set_reference(tk, lad, ReferenceType.SESSION_CLOSE)
             lad.arm = max(lad.arm, arm)
         log.info("gates.rebuilt", session_day=session_day.isoformat(), alerts=len(self.keys))
 
@@ -955,7 +973,9 @@ class AlertGates:
                 d: [g.window_start.isoformat(), g.alert_id, g.members]
                 for d, g in self.groups.items()
             },
-            "peer_cross": {tk: [s, t.isoformat()] for tk, (s, t) in self.peer_cross.items()},
+            "peer_cross": {
+                tk: [s, t.isoformat(), ref.value] for tk, (s, t, ref) in self.peer_cross.items()
+            },
             "keys": sorted(self.keys),
             "alerts": [a.model_dump(mode="json") for a in self.alerts.values()],
             "stories": {
@@ -1003,10 +1023,15 @@ class AlertGates:
             d: _Group(d, datetime.fromisoformat(ws), str(aid), list(members))
             for d, (ws, aid, members) in (data.get("groups") or {}).items()
         }
-        self.peer_cross = {
-            tk: (int(s), datetime.fromisoformat(t))
-            for tk, (s, t) in (data.get("peer_cross") or {}).items()
-        }
+        for tk, raw in (data.get("peer_cross") or {}).items():
+            # Older snapshots stored the reference only on the ticker's ladder.
+            ref = raw[2] if len(raw) > 2 else self._lad(tk).ref_type
+            if ref is not None:
+                self.peer_cross[tk] = (
+                    int(raw[0]),
+                    datetime.fromisoformat(raw[1]),
+                    ReferenceType(ref),
+                )
         self.keys = set(data.get("keys") or [])
         self.alerts = {}
         for raw in data.get("alerts") or []:
