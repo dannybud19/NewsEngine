@@ -114,6 +114,7 @@ class _Ladder:
     digest_dirs: set[str] = field(default_factory=set)  # 2.5% row fired today, per direction
     ladder_dirs: set[str] = field(default_factory=set)  # any ladder step fired today
     alert_ids: dict[tuple[int, str, int], str] = field(default_factory=dict)
+    floor: int | None = None  # arm to jump to on the next reset (stored history unknown)
 
 
 @dataclass
@@ -250,7 +251,8 @@ class AlertGates:
         if abs(move) < self.rearm:
             current = [f for f in lad.fired if f[2] == lad.arm and f[0] >= self.first_rung]
             if current:
-                lad.arm += 1
+                lad.arm = max(lad.arm + 1, lad.floor or 0)
+                lad.floor = None
                 rearmed = True
                 log.info("gates.rearm", ticker=ticker, arm=lad.arm, move=round(move, 3))
         held = self.holds.get(ticker)
@@ -264,18 +266,60 @@ class AlertGates:
             self.split_holds.discard(ticker)
         return rearmed
 
-    def raise_arm(self, ticker: str, floor: int, now: datetime) -> None:
-        """Start a ticker with unknown stored history on an arm no stored alert can hold."""
+    def below_rearm(self, ticker: str, state: PriceState) -> bool:
+        """True when this observation is a reset: the move is under the re-arm level."""
+        move = self._adjusted_move(ticker.upper(), state)
+        return move is not None and abs(move) < self.rearm
+
+    def _live_before(self, lad: _Ladder, at: datetime | None) -> list[tuple[int, str, int]]:
+        """Ladder steps fired on the current arm, minus those a reset seen at ``at``
+        (later than their alert) has already ended."""
+        out = []
+        for f in lad.fired:
+            if f[2] != lad.arm or f[0] < self.first_rung:
+                continue
+            alert = self.alerts.get(lad.alert_ids.get(f, ""))
+            if at is not None and (alert is None or alert.created_at <= at):
+                continue
+            out.append(f)
+        return out
+
+    def raise_arm(
+        self, ticker: str, floor: int, now: datetime, reset_at: datetime | None = None
+    ) -> None:
+        """Start a ticker with unknown stored history on an arm no stored alert can hold.
+
+        Steps that local evidence proves fired stay in force until a real reset: with
+        any of those on the current arm, the jump to ``floor`` waits for that reset
+        (``reset_at`` is one already seen while the history was unknown) [O-41, O-51]."""
         self._roll(now)
         lad = self._lad(ticker)
-        if lad.arm < UNRECONCILED_ARM_BASE:  # an arm raised earlier in this outage stays
+        if lad.arm >= UNRECONCILED_ARM_BASE:  # an arm raised earlier in this outage stays
+            return
+        if self._live_before(lad, reset_at):
+            lad.floor = floor
+        else:
             lad.arm = floor
+
+    def rearm_since(self, ticker: str, reset_at: datetime) -> bool:
+        """A reset was seen at ``reset_at`` while stored history was unknown: after the
+        rebuild, re-arm past the stored steps that were fired before it [O-51]."""
+        lad = self._lad(ticker)
+        current = [f for f in lad.fired if f[2] == lad.arm and f[0] >= self.first_rung]
+        if not current or self._live_before(lad, reset_at):
+            return False
+        lad.arm += 1
+        log.info("gates.rearm", ticker=ticker.upper(), arm=lad.arm, observed=reset_at.isoformat())
+        return True
 
     def drop_unused_floors(self, keep: Collection[str] = ()) -> None:
         """Stored history is known again: a raised arm that never fired goes back, so the
         stored alerts and arm record decide (and still block their own ladder steps)."""
         for tk, lad in self.ladders.items():
-            if tk not in keep and _unused_floor(lad):
+            if tk in keep:
+                continue
+            lad.floor = None
+            if _unused_floor(lad):
                 lad.arm = max((f[2] for f in lad.fired), default=0)
 
     async def observe_persist(

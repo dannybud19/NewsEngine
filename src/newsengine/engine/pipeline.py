@@ -308,6 +308,7 @@ class Engine:
         self._initial_moves: dict[str, int | None] = {}
         self._initial_day: date | None = None
         self._unreconciled: set[str] = set()  # tickers started without stored history
+        self._resets: dict[str, datetime] = {}  # last reset seen while unreconciled
         self._startup_deadline: datetime | None = None
         self._summary_tried: dict[str, datetime] = {}  # alert id -> last sweeper attempt
         self.started_at: datetime | None = None
@@ -455,10 +456,15 @@ class Engine:
                 self.store.on_warm = self._reconcile_after_outage
                 self._hold_unknown_history()
             else:
-                self._save_initial_moves()  # history is known: drop any saved holds
+                # History is known: drop saved holds, keep the resets seen without it.
+                self._load_initial_moves()
+                self._initial_moves.clear()
+                self._unreconciled.clear()
             self.gates.drop_unused_floors(keep=self._unreconciled)
             await self._resume(data, deadline=deadline)
             self._floor_unknown_arms()
+            if not self._unreconciled:
+                await self._apply_seen_resets()
             self._add_children()
         await self.store.run()
 
@@ -468,9 +474,25 @@ class Engine:
         Holds saved by an earlier start of this outage come back from SQLite, so a second
         restart (even after a crash) still knows the first move might already have
         alerted. A ticker with no local price has no local history and starts unknown."""
+        self._load_initial_moves()
+        fresh = [
+            sym
+            for sym in self.symbols
+            if sym not in self._unreconciled and self.book.state(sym).price is None
+        ]
+        self._initial_moves.update(dict.fromkeys(fresh))
+        self._unreconciled |= set(self._initial_moves)
+        self._save_initial_moves()
+        held = {sym: rung for sym, rung in self._initial_moves.items() if rung}
+        if held:
+            log.warning("engine.initial_moves_still_held", held=held)
+
+    def _load_initial_moves(self) -> None:
+        """Read back what earlier starts of this outage saved in SQLite, for today only."""
         day = self.calendar.session_day(self.clock.now())
         moves: dict[str, int | None] = {}
         unknown: set[str] = set()
+        resets: dict[str, datetime] = {}
         try:
             saved = json.loads(self.localdb.kv_get(INITIAL_MOVES_KEY) or "{}")
             if saved.get("day") == day.isoformat():
@@ -478,29 +500,35 @@ class Engine:
                     if sym in self.symbols:
                         moves[sym] = None if rung is None else int(rung)
                 unknown = {str(sym) for sym in saved["unreconciled"]} & set(self.symbols)
+                for sym, at in saved.get("resets", {}).items():
+                    if sym in unknown:
+                        resets[sym] = datetime.fromisoformat(at)
         except (ValueError, TypeError, KeyError, AttributeError):
             log.warning("engine.initial_moves_unreadable")
-        fresh = [
-            sym for sym in self.symbols if sym not in unknown and self.book.state(sym).price is None
-        ]
-        moves.update(dict.fromkeys(fresh))
         self._initial_moves = moves
         self._unreconciled = unknown | set(moves)
+        self._resets = resets
         self._initial_day = day
+
+    async def _apply_seen_resets(self) -> None:
+        """Stored history is merged: a reset seen without it still ends the stored steps
+        that were fired before it, so recovery cannot undo an observed reset [O-51]."""
+        seen, self._resets = self._resets, {}
+        rearmed = [sym for sym, at in seen.items() if self.gates.rearm_since(sym, at)]
+        if rearmed:
+            await self.store.set_ingest_state(self.gates.arm_record(self.clock.now()))
         self._save_initial_moves()
-        held = {sym: rung for sym, rung in moves.items() if rung}
-        if held:
-            log.warning("engine.initial_moves_still_held", held=held)
 
     def _save_initial_moves(self) -> None:
         """Write the holds through to SQLite at once: a crash must not forget them."""
         value = ""
-        if self._unreconciled and self._initial_day is not None:
+        if (self._unreconciled or self._resets) and self._initial_day is not None:
             value = json.dumps(
                 {
                     "day": self._initial_day.isoformat(),
                     "moves": self._initial_moves,
                     "unreconciled": sorted(self._unreconciled),
+                    "resets": {sym: at.isoformat() for sym, at in self._resets.items()},
                 }
             )
         if (self.localdb.kv_get(INITIAL_MOVES_KEY) or "") != value:
@@ -518,7 +546,7 @@ class Engine:
         midnight = datetime.combine(self._initial_day, time.min, tzinfo=UTC)
         floor = UNRECONCILED_ARM_BASE + max(0, int((now - midnight).total_seconds()))
         for sym in self._unreconciled:
-            self.gates.raise_arm(sym, floor, now)
+            self.gates.raise_arm(sym, floor, now, self._resets.get(sym))
 
     @property
     def read_store(self) -> Store:
@@ -558,7 +586,7 @@ class Engine:
             if self._initial_moves:
                 log.info("engine.initial_moves_reconciled", tickers=sorted(self._initial_moves))
             self._initial_moves.clear()
-            self._save_initial_moves()
+            await self._apply_seen_resets()
             if self._catchup is None:
                 await self.digest_if_due(self.clock.now(), restarted=True)
             self.store.on_warm = None
@@ -925,10 +953,15 @@ class Engine:
         """Without history a move on the first quote could already have alerted.
         Wait for history only for that rung. A reset or reversal ends the ambiguity.
         """
-        if self._initial_day != self.calendar.session_day(self.clock.now()):
+        now = self.clock.now()
+        if self._initial_day != self.calendar.session_day(now):
             self._initial_moves.clear()
             self._unreconciled.clear()  # a new session day starts every ladder afresh
+            self._resets.clear()
             return
+        for sym in self._unreconciled:
+            if self.gates.below_rearm(sym, self._states[sym]):
+                self._resets[sym] = now
         for sym, baseline in list(self._initial_moves.items()):
             state = self._states[sym]
             move = state.move_day

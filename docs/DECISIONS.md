@@ -29,6 +29,7 @@ Every decision, who made it, and why. `D-xx` = decided by Danny in the planning 
 | D-21 | Understanding | Every PR includes a plain "what was built, why, how" so Danny can catch up in the morning |
 | D-22 | After MVP | Harden and test only until Saturday. No new features |
 | D-23 | Offline build | Live price streams and MongoDB are unreachable from the cloud build box: build against recorded/fake data and a stand-in DB; Danny connects real sources himself |
+| D-24 | First quote with Mongo down | When the engine starts with no local history and Mongo is down, a price-only move already present on the first quote stays held: no alert is sent for it, because it may already have alerted before the restart. Repeat alerts are never acceptable; the move going unreported is accepted |
 
 ## Orchestrator decisions
 
