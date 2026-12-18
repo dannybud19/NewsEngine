@@ -5,7 +5,7 @@ BIN    := $(VENV)/bin
 PY     := $(BIN)/python
 UV     := $(shell command -v uv 2>/dev/null || echo $(HOME)/.local/bin/uv)
 
-.PHONY: install lint format typecheck test test-integration check check-all secrets run demo replay-demo compare-demo feed docker-lint clean
+.PHONY: install lint format typecheck test test-fast test-integration check check-all secrets run demo replay-demo compare-demo feed docker-lint clean
 
 install:
 	@if [ -x "$(UV)" ]; then \
@@ -29,8 +29,10 @@ typecheck:
 
 # Unit + contract(memory) tests, sockets disabled (D-23). Integration tests run separately
 # with loopback only; exit code 5 (no tests collected) is fine until P8 adds some.
-test:
-	$(BIN)/pytest -q -m "$(TEST_FILTER)" --disable-socket --allow-unix-socket \
+# Keep each module together so replay tests can share their cached day.
+TEST_WORKERS ?= 4
+test test-fast:
+	$(BIN)/pytest -q -n $(TEST_WORKERS) --dist loadfile -m "$(TEST_FILTER)" --disable-socket --allow-unix-socket \
 		--cov=newsengine --cov-report=term --cov-fail-under=85
 	$(MAKE) test-integration
 
@@ -40,8 +42,12 @@ test-integration:
 
 TEST_FILTER := not integration
 # Keep full-day fake-clock simulations and the 60-day retention run in check-all.
-check: TEST_FILTER := not integration and not slow
-check check-all: lint typecheck test
+test-fast: TEST_FILTER := not integration and not slow
+check: lint
+	$(MAKE) -j2 typecheck test-fast
+
+check-all: lint
+	$(MAKE) -j2 typecheck test
 
 secrets:
 	$(PY) scripts/check_secrets.py

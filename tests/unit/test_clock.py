@@ -97,7 +97,8 @@ async def test_run_until_drives_discrete_events() -> None:
             ticks += 1
 
     task = asyncio.create_task(poller())
-    await clock.run_until(end)
+    # Only one sleeper, with no intermediate awaits before registering the next tick.
+    await clock.run_until(end, quiet_rounds=1)
     task.cancel()
     assert ticks == 960
     assert clock.now() == end
