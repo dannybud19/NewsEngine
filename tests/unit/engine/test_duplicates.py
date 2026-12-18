@@ -507,6 +507,67 @@ def _fail_updates(db: LocalDB) -> None:
     )
 
 
+@pytest.mark.parametrize("hour,event", [(10, "alert"), (15, "alert_deferred")])
+async def test_accepted_insert_push_survives_update_failure(tmp_path: Path, hour, event) -> None:
+    clock = FakeClock(et(*DAY, hour, 0))
+    fake = FakeMongo()
+    async with _restart(tmp_path, fake, clock, "push") as (engine, store):
+        _fail_updates(store.localdb)
+        with pytest.raises(sqlite3.IntegrityError, match="update failed"):
+            await engine.submit(_critical(clock.now()), clock.now())
+        store.localdb.execute_sync("DROP TRIGGER fail_update")
+        [initial] = await bus_events(engine, event)
+        assert initial.payload["kind"] == "critical_news"
+        await engine.submit(_critical(clock.now()), clock.now())
+        assert await bus_events(engine, "alert", "alert_deferred", "alert_updated") == [initial]
+        assert await store.flush()
+        [remote] = await store.remote.alerts()
+        assert remote.id == initial.payload["id"] and remote.seq == initial.seq
+    async with _restart(tmp_path, fake, clock, "push") as (engine, _):
+        await engine.submit(_critical(clock.now()), clock.now())
+        assert await bus_events(engine, "alert", "alert_deferred", "alert_updated") == []
+
+
+async def test_transient_update_failure_still_persists_push_sequence(tmp_path: Path) -> None:
+    clock = FakeClock(et(*DAY, 10, 0))
+    async with _restart(tmp_path, FakeMongo(), clock, "transient") as (engine, store):
+        store.localdb.execute_sync(
+            "CREATE TEMP TRIGGER fail_before_seq BEFORE INSERT ON outbox "
+            "WHEN NEW.op='update_alert' AND json_extract(NEW.doc, '$.seq') IS NULL "
+            "BEGIN SELECT RAISE(ABORT, 'update failed'); END"
+        )
+        await engine.submit(_critical(clock.now()), clock.now())
+        [initial] = await bus_events(engine, "alert")
+        assert await store.flush()
+        [remote] = await store.remote.alerts()
+        assert remote.seq == initial.seq
+
+
+@pytest.mark.parametrize("pending", [False, True])
+async def test_offline_group_without_snapshot_or_event_log(tmp_path: Path, pending: bool) -> None:
+    clock = FakeClock(et(*DAY, 10, 0))
+    fake = FakeMongo()
+    prices = dict.fromkeys(["MSFT", "GOOGL", "AAPL"], 95.5)
+    async with _restart(tmp_path, fake, clock, "first") as (engine, store):
+        await _poll_group(engine, clock, prices, 4)
+        prices["NVDA"] = 95.4
+        await _poll_group(engine, clock, prices, 4)
+        [original] = await store.hot.alerts()
+        assert set(original.members) == set(prices)
+        if not pending:
+            assert await store.flush()
+        fake.server.down = True
+    clock.advance(900)
+    async with _restart(tmp_path, fake, clock, "fresh") as (engine, store):
+        await _poll_group(engine, clock, prices, 5)
+        assert await bus_events(engine, "alert", "alert_deferred", "alert_updated") == []
+        assert engine.gates.alerts[original.id].members == original.members
+        fake.server.down = False
+        assert await store.flush()
+        [remote] = await store.remote.alerts()
+        assert remote.id == original.id and remote.members == original.members
+
+
 async def test_failed_story_attachment_can_retry(tmp_path: Path) -> None:
     clock = FakeClock(et(*DAY, 10, 0))
     async with _restart(tmp_path, FakeMongo(), clock, "attach") as (engine, store):

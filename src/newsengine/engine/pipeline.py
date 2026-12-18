@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import sqlite3
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -906,7 +907,14 @@ class Engine:
     ) -> None:
         composed = await self._compose(alert, c, story)
         alert.updated_at = now
-        await self._write(alert)
+        try:
+            await self._write(alert)
+        except sqlite3.Error:
+            if alert.is_backfill or alert.tier not in PUBLISHED_TIERS:
+                raise
+            # The initial insert is durable. Publish once and retry the composed row
+            # with its sequence below. A persistent write failure still propagates.
+            log.warning("engine.alert_update_retry_after_push", alert_id=alert.id)
         self._fingerprints[alert.id] = _fingerprint(alert)
         if alert.is_backfill:
             return  # backfilled rows reach Danny through the wake digest only [D-10, O-09]
@@ -947,8 +955,8 @@ class Engine:
         fp = _fingerprint(alert)
         if self._fingerprints.get(alert.id) == fp:
             return
-        self._fingerprints[alert.id] = fp
         await self._write(alert)
+        self._fingerprints[alert.id] = fp
         if alert.tier in PUBLISHED_TIERS and not alert.is_backfill:
             await self._publish(alert, "alert_updated")
 

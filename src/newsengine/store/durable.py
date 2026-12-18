@@ -40,6 +40,7 @@ from newsengine.localdb import LocalDB
 from newsengine.logging import get_logger
 from newsengine.models import (
     Alert,
+    AlertKind,
     Article,
     Digest,
     IngestState,
@@ -84,6 +85,7 @@ WARM_LIMIT: Final[int] = 100_000
 # answers, or without it. A story lives at most a few days and every other key names its
 # session day, so a month is far more than any key can still matter.
 ALERT_KEY_PREFIX: Final = "alertkey:"
+GROUP_PREFIX: Final = "alertgroup:"
 ALERT_KEY_KEEP: Final = timedelta(days=30)
 
 
@@ -291,6 +293,10 @@ class DurableStore:
         except Exception as exc:
             self._degrade(exc)
         await self._replay_pending_into_hot()
+        # Mongo and pending updates win. With just a drained SQLite outbox left,
+        # the minute in the key alone cannot reconstruct the group's covered steps.
+        for group in self._prune_groups():
+            await self.hot.restore_alert(group)
 
     async def _connect(self) -> None:
         """Index check + warm-up; ``_remote_ready`` only once BOTH succeeded, so a failed or
@@ -387,7 +393,7 @@ class DurableStore:
         if rows:
             log.info("store.alert_keys_rebuilt", keys=len(rows))
 
-    def _remember_alert_key(self, a: Alert) -> None:
+    def _remember_alert_key(self, a: Alert, *, local: bool = False) -> None:
         """Keep the dedupe key in SQLite. Written before the alert is queued or published, so
         a restart refuses the same alert even when the row has left the hot window, the
         snapshot and the event log, and Mongo is not reachable yet."""
@@ -395,6 +401,27 @@ class DurableStore:
             "INSERT OR IGNORE INTO kv (k, v) VALUES (?, ?)",
             (ALERT_KEY_PREFIX + a.dedupe_key, json.dumps([a.id, a.created_at.isoformat()])),
         )
+        if a.kind is AlertKind.MARKET_WIDE:
+            key = GROUP_PREFIX + a.id
+            if local or self.localdb.kv_get(key) is None:
+                self.localdb.kv_set(key, a.model_dump_json())
+
+    def _prune_groups(self) -> list[Alert]:
+        groups: list[Alert] = []
+        floor = self.clock.now() - self.hot_window - EVICT_SLACK
+        rows = self.localdb.fetch_sync("SELECT k, v FROM kv WHERE k LIKE ?", (GROUP_PREFIX + "%",))
+        for key, value in rows:
+            try:
+                group = Alert.model_validate_json(value)
+            except ValueError:
+                log.warning("store.group_cache_unreadable")
+                self.localdb.execute_sync("DELETE FROM kv WHERE k = ?", (key,))
+                continue
+            if group.created_at < floor:
+                self.localdb.execute_sync("DELETE FROM kv WHERE k = ?", (key,))
+            elif group.kind is AlertKind.MARKET_WIDE:
+                groups.append(group)
+        return groups
 
     def _prune_alert_keys(self, *, load: bool = False) -> None:
         """Prune at startup and on periodic eviction. Only startup needs to load keys."""
@@ -470,7 +497,7 @@ class DurableStore:
                 return
             if hot and isinstance(model, Alert):
                 # Older outboxes may predate local keys or only have the pre-upgrade key.
-                self._remember_alert_key(model)
+                self._remember_alert_key(model, local=True)
             if op == "update_alert":
                 try:
                     await target.update_alert(model)
@@ -607,6 +634,7 @@ class DurableStore:
             return  # only rows Mongo already has may leave the hot store
         self._last_evict = now
         self._prune_alert_keys()
+        self._prune_groups()
         removed = self.hot.evict_before(now - self.hot_window - EVICT_SLACK)
         if removed:
             log.info("store.hot_evicted", rows=removed)
@@ -750,7 +778,7 @@ class DurableStore:
     def _queue_alert(self, op: str, a: Alert) -> None:
         # An upgrade can change the key without changing the id. Keep both steps covered.
         with self.localdb.transaction():
-            self._remember_alert_key(a)
+            self._remember_alert_key(a, local=True)
             self._enqueue("alerts", op, a.model_dump(mode="python"))
 
     async def add_alert(self, a: Alert) -> bool:
