@@ -57,7 +57,7 @@ async def real_reset_case(
 
 
 @pytest.mark.parametrize(
-    ("snapshot", "sqlite", "how", "recover_min"), spread(KEPT, HOW_NAMES, MINUTES, every=7)
+    ("snapshot", "sqlite", "how", "recover_min"), spread(KEPT, HOW_NAMES, MINUTES, fast=6)
 )
 async def test_locally_known_step_fires_again_only_after_a_real_reset(
     tmp_path: Path, snapshot: bool, sqlite: bool, how: str, recover_min: float

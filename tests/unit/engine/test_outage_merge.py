@@ -37,15 +37,18 @@ HOWS = [pytest.param(h, marks=SLOW) if h == "stop" else h for h in HOW_NAMES]
 KEPT = [(True, True), (False, True), (True, False)]
 
 
-def spread(*axes: list[Any], every: int = 0) -> list[Any]:
-    """The full product of ``axes``. The fast suite keeps one case in every ``every``
-    (default: the length of the last axis) on a diagonal, so each value of each axis and
-    each restart mode stays in ``make check``; the rest run in ``make check-all``."""
+def spread(*axes: list[Any], fast: int = 0) -> list[Any]:
+    """The full product of ``axes``. The fast suite keeps a diagonal through it: case ``t``
+    takes value ``t`` of every axis, wrapping round the short ones, for ``fast`` cases
+    (default: the longest axis). So each value of each axis, restart modes included, stays
+    in ``make check``; the rest of the product runs in ``make check-all``."""
+    count = fast or max(len(axis) for axis in axes)
+    diagonal = {tuple(t % len(axis) for axis in axes) for t in range(count)}
     out = []
     for combo in itertools.product(*(range(len(axis)) for axis in axes)):
         values = [axis[i] for axis, i in zip(axes, combo, strict=True)]
         flat = [v for value in values for v in (value if isinstance(value, tuple) else (value,))]
-        marks = [] if sum(combo) % (every or len(axes[-1])) == 0 else [SLOW]
+        marks = [] if combo in diagonal else [SLOW]
         out.append(pytest.param(*flat, marks=marks, id="-".join(str(v) for v in flat)))
     return out
 
@@ -66,7 +69,7 @@ async def restart(box: Box, how: str) -> None:
 # ------------------------------------------------- finding 1: an observed reset survives
 @pytest.mark.parametrize(
     ("recover_s", "how"),
-    spread([180, 330, 490, 605, 620, 650, 700, 760, 840], HOW_NAMES, every=5),
+    spread([180, 330, 490, 605, 620, 650, 700, 760, 840], HOW_NAMES),
 )
 async def test_observed_reset_survives_recovery_at_any_moment(
     tmp_path: Path, recover_s: int, how: str

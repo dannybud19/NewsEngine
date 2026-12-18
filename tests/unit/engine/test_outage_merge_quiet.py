@@ -21,7 +21,7 @@ from tests.unit.store.test_durable import NOW, remote_on
 
 
 @pytest.mark.parametrize(
-    ("dip", "how", "recover_s"), spread([None, 3.2], HOW_NAMES, [180, 490, 605, 840], every=4)
+    ("dip", "how", "recover_s"), spread([None, 3.2], HOW_NAMES, [180, 490, 605, 840], fast=6)
 )
 async def test_without_a_reset_recovery_never_repeats_the_stored_alert(
     tmp_path: Path, dip: float | None, recover_s: int, how: str

@@ -49,7 +49,7 @@ def lose(box: Box, *, snapshot: bool, sqlite: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    ("snapshot", "sqlite", "how", "recover_min"), spread(KEPT, HOW_NAMES, [8, 12, 30], every=5)
+    ("snapshot", "sqlite", "how", "recover_min"), spread(KEPT, HOW_NAMES, [8, 12, 30], fast=6)
 )
 async def test_locally_known_step_stays_fired_without_a_reset(
     tmp_path: Path, snapshot: bool, sqlite: bool, how: str, recover_min: int

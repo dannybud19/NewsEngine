@@ -22,14 +22,15 @@ from tests.unit.engine.test_outage_restart import MIN, Box, mongo_with_nvda_aler
 from tests.unit.store.test_durable import remote_on
 
 # The snapshot survives (the reviewer's case) or is lost with the SQLite file, on the
-# default day and in both DST mismatch weeks. Fast: every ``wipe`` day, one ``crash_wipe``.
+# default day and in both DST mismatch weeks. Fast: ``wipe`` in both of those weeks (the
+# reviewer's probes) and one ``crash_wipe``; ``make check-all`` runs all six.
 LOSSES = [
     pytest.param(day, how, id=f"{name}-{how}", marks=marks)
     for how in ("wipe", "crash_wipe")
     for day, name, marks in zip(
         DAYS,
         ["december_17", "march_16", "october_28"],
-        [[], [], []] if how == "wipe" else [[SLOW], [], [SLOW]],
+        [[SLOW], [], []] if how == "wipe" else [[], [SLOW], [SLOW]],
         strict=True,
     )
 ]

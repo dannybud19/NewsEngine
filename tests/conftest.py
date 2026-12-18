@@ -51,6 +51,13 @@ def _reset_structlog() -> Iterator[None]:
     structlog.reset_defaults()
 
 
+@pytest.fixture(autouse=True)
+def _no_snapshot_fsync(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Snapshots are saved thousands of times per run and no test cuts the power, so the
+    disk flush only adds wall time (a lot on a slow disk). The atomic replace stays."""
+    monkeypatch.setattr("newsengine.store.snapshot.os.fsync", lambda fd: None)
+
+
 def inside_repo_data(root: Path, cwd: Path | None = None) -> bool:
     """True for a path inside the checkout that is not test data."""
     full = ((cwd or Path.cwd()) / root).resolve()
