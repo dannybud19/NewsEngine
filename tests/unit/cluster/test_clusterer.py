@@ -499,6 +499,8 @@ async def test_passive_headline_for_another_target_stays_split() -> None:
         "Uber Rival Via Agrees to Be Acquired by Alphabet",
         "Uber rival Via plans to be acquired by Alphabet",
         "Uber rival Via expected to be acquired by Alphabet",
+        "Uber rival Via in talks to be acquired by Alphabet",
+        "Alphabet to acquire Uber rival Via for $2 billion",
         "Alphabet to acquire Uber rival Via",
     ],
 )
@@ -523,6 +525,30 @@ async def test_unnamed_title_case_rivals_do_not_match(connector: str) -> None:
         ]
     ):
         (up,) = await feed(cl, clock, make_article(headline, "MSFT", T0 + i * M))
+        assert up.is_new and up.story.event_type is EventType.MA_ACQUIRER
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("In Talks", "In Line"),
+        ("Expected", "Expected"),
+        ("Reportedly Set", "Reportedly Expected"),
+        ("After Talks", "After Plans"),
+    ],
+)
+async def test_unnamed_passive_rivals_do_not_match(first: str, second: str) -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(
+        InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=FULL_ALIASES
+    )
+    for i, headline in enumerate(
+        [
+            f"Uber Rival {first} To Be Acquired By Alphabet",
+            f"Spotify Competitor {second} To Be Bought By Alphabet",
+        ]
+    ):
+        (up,) = await feed(cl, clock, make_article(headline, "GOOGL", T0 + i * M))
         assert up.is_new and up.story.event_type is EventType.MA_ACQUIRER
 
 
