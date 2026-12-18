@@ -162,3 +162,31 @@ async def test_backfill_keeps_amendments(client: httpx.AsyncClient, clock: FakeC
     assert amended.extra["amendment"] is True
     assert amended.extra["event_type"] == EventType.INSIDER
     assert not items[0].extra["amendment"]
+
+
+class _CountingLimiter:
+    def __init__(self) -> None:
+        self.entered = 0
+
+    async def __aenter__(self) -> None:
+        self.entered += 1
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
+@respx.mock
+async def test_limiter_counts_every_http_request(fake_clock: FakeClock) -> None:
+    """O-60(b): one poll is 2 getcurrent calls plus a submissions lookup; each takes a token."""
+    feeds = _mock_getcurrent()
+    subs = respx.get(url__startswith="https://data.sec.gov/submissions/").mock(
+        return_value=httpx.Response(200, content=fixture_bytes("edgar", "submissions_nvda.json"))
+    )
+    limiter = _CountingLimiter()
+    async with httpx.AsyncClient() as client:
+        p = EdgarFilings(client, UA, CIKS, clock=fake_clock, limiter=limiter)
+        await p.get_news(list(CIKS), fake_clock.now() - timedelta(days=30))
+        assert feeds.call_count == 2
+        assert limiter.entered == feeds.call_count + subs.call_count
+        await p.filings_since("NVDA", fake_clock.now() - timedelta(days=30))
+        assert limiter.entered == feeds.call_count + subs.call_count >= 3

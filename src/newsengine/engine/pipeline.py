@@ -238,7 +238,8 @@ class Engine:
             limiters={
                 p.name: providers.limiters[p.name]
                 for p in providers.primaries
-                if p.name in providers.limiters
+                # EDGAR acquires its limiter per HTTP request inside the adapter [O-60(b)]
+                if p.name in providers.limiters and p.name != "edgar"
             },
             seed=settings.app.seed,
         )

@@ -153,7 +153,9 @@ def build_providers(
             ua = _secret(settings, "sec_user_agent")
             ciks = {t.symbol: t.cik for t in settings.tickers if t.cik}
             # the adapter sends the declared User-Agent per request; the recorder scrubs it
-            primaries.append(EdgarFilings(client(name), ua, ciks, clock=clock))
+            primaries.append(
+                EdgarFilings(client(name), ua, ciks, clock=clock, limiter=limiters.get(name))
+            )
         elif name == "ir_rss":
             feeds = {t.symbol: list(t.ir_feeds) for t in settings.tickers if t.ir_feeds}
             primaries.append(IrRss(client(name), feeds, clock=clock))

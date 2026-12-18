@@ -8,8 +8,10 @@
 - 8-K items map through ``taxonomy.EIGHT_K_ITEM_MAP`` (the most severe item wins) into
   ``NewsItem.extra["event_type"]``; Form 4 is ``INSIDER``. ``source_kind="filing"``.
 - SEC requires a declared ``User-Agent`` (name and email) and asks for
-  ``Accept-Encoding: gzip, deflate``; the limit is 10 requests/s (the poller's limiter is set
-  well under it, ``providers.news.limits.edgar``). Amendments (8-K/A, 4/A) are kept with
+  ``Accept-Encoding: gzip, deflate``; the limit is 10 requests/s. The adapter acquires its
+  limiter (``providers.news.limits.edgar``, set well under that) once per HTTP request: one
+  poll is two ``getcurrent`` calls plus a ``submissions`` call per filing without item codes,
+  so counting per poll would undercount [O-60(b)]. Amendments (8-K/A, 4/A) are kept with
   their base form's event type and ``extra["amendment"] = True``. Without ``SEC_USER_AGENT``
   the adapter is disabled (logged once) and never sends a request. The recorder scrubs the
   header [O-45].
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import datetime
 from typing import Any
 
@@ -82,8 +85,10 @@ class EdgarFilings:
         *,
         clock: Clock,
         forms: Sequence[str] = FORMS,
+        limiter: AbstractAsyncContextManager[Any] | None = None,
     ) -> None:
         self._client = client
+        self.limiter = limiter  # acquired per HTTP request, never per poll [O-60(b)]
         self._ua = (user_agent or "").strip() or None
         self._clock = clock
         self.forms = tuple(forms)
@@ -111,31 +116,33 @@ class EdgarFilings:
 
     # ------------------------------------------------------------ requests
     async def _getcurrent(self, form: str) -> list[FeedEntry]:
-        resp = await fetch(
-            self._client,
-            GETCURRENT_URL,
-            params={
-                "action": "getcurrent",
-                "type": form,
-                "company": "",
-                "dateb": "",
-                "owner": "include",
-                "start": "0",
-                "count": "100",
-                "output": "atom",
-            },
-            headers=self._headers(),
-            now=self._clock.now(),
-        )
+        async with self.limiter or nullcontext():
+            resp = await fetch(
+                self._client,
+                GETCURRENT_URL,
+                params={
+                    "action": "getcurrent",
+                    "type": form,
+                    "company": "",
+                    "dateb": "",
+                    "owner": "include",
+                    "start": "0",
+                    "count": "100",
+                    "output": "atom",
+                },
+                headers=self._headers(),
+                now=self._clock.now(),
+            )
         return list(parse_feed(resp.content))
 
     async def submissions(self, cik: str) -> dict[str, Any]:
-        resp = await fetch(
-            self._client,
-            SUBMISSIONS_URL.format(cik=pad_cik(cik)),
-            headers=self._headers(),
-            now=self._clock.now(),
-        )
+        async with self.limiter or nullcontext():
+            resp = await fetch(
+                self._client,
+                SUBMISSIONS_URL.format(cik=pad_cik(cik)),
+                headers=self._headers(),
+                now=self._clock.now(),
+            )
         try:
             data = resp.json()
         except ValueError as exc:
