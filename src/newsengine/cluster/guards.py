@@ -68,9 +68,12 @@ _METRIC_AFTER: Final[int] = 20  # and after it ("$0.81 a share")
 
 
 def _metric(text: str, start: int, end: int) -> str:
-    """ "eps", "revenue" or "" for the amount at ``text[start:end]``: the nearest metric word
-    in the same clause wins."""
+    """Use the nearest introductory metric or a direct suffix such as "$1 a share".
+    An incidental phrase like "on sales growth" does not label the preceding number.
+    """
     before = _CLAUSE_END.split(text[max(0, start - _METRIC_BEFORE) : start])[-1]
+    previous_end = max((m.end() for m in _MONEY.finditer(before)), default=0)
+    before = before[previous_end:]
     after = _CLAUSE_END.split(text[end : end + _METRIC_AFTER])[0]
     best, best_gap = "", _METRIC_BEFORE + _METRIC_AFTER
     for name, pattern in _METRICS:
@@ -78,7 +81,11 @@ def _metric(text: str, start: int, end: int) -> str:
             if len(before) - m.end() < best_gap:
                 best, best_gap = name, len(before) - m.end()
         nxt = pattern.search(after)
-        if nxt is not None and nxt.start() < best_gap:
+        if (
+            nxt is not None
+            and after[: nxt.start()].strip().lower() in {"", "in", "of"}
+            and nxt.start() < best_gap
+        ):
             best, best_gap = name, nxt.start()
     return best
 
@@ -232,16 +239,26 @@ def _cap_key(raw: str) -> str | None:
     return re.sub(r"'s$", "", word.lower()) or None
 
 
+def _party_name(words: list[str], index: int, key: str) -> str | None:
+    """In 'TikTok rival Triller', the first name describes the target.
+    An unnamed rival provides no positive evidence of a match.
+    """
+    if index + 1 < len(words) and words[index + 1].lower() in {"rival", "competitor", "challenger"}:
+        return _cap_key(words[index + 2]) if index + 2 < len(words) else None
+    return key
+
+
 def _subject(text: str, own: frozenset[str]) -> str | None:
     """The first company-like word of ``text`` that is not one of ``own``: the subject of a
     passive deal headline ("Activision agrees to be acquired by ..." -> "activision")."""
-    for raw in text.split():
+    words = text.split()
+    for i, raw in enumerate(words):
         if raw.endswith(":"):
             continue  # "EXCLUSIVE:"
         key = _cap_key(re.sub(r"^\d+-", "", raw))  # "UPDATE 2-Activision"
         if key is None or key in _SKIP or key in _LEAD_TAGS or key in own:
             continue
-        return key
+        return _party_name(words, i, key)
     return None
 
 
@@ -257,7 +274,8 @@ def counterparty(text: str, own: Iterable[str] = ()) -> str | None:
     mine = frozenset(w for name in own for w in name.lower().split())
     for m in _DEAL_LEAD.finditer(text):
         rest = text[m.end() :]
-        for raw in rest.split()[:4]:
+        words = rest.split()
+        for i, raw in enumerate(words[:4]):
             word = raw.strip(',.;:!?"()[]')
             if not word or word.lower() in _SKIP:
                 continue
@@ -266,6 +284,8 @@ def counterparty(text: str, own: Iterable[str] = ()) -> str | None:
             key = _cap_key(word)
             if key is None:
                 break
+            if mine:  # resolve the target only for a ticker-specific deal
+                key = _party_name(words, i, key)
             if key in mine:
                 return _subject(text[: m.start()], mine)
             return key

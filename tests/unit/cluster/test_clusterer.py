@@ -493,6 +493,52 @@ async def test_passive_headline_for_another_target_stays_split() -> None:
     assert up.is_new and len(cl.stories("MSFT")) == 2
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "headline",
+    [
+        "TikTok rival Triller agrees to be acquired by Microsoft",
+        "UPDATE 2-TikTok competitor Triller agrees to be acquired by Microsoft",
+        "Microsoft to acquire TikTok rival Triller",
+    ],
+)
+async def test_rival_is_not_the_target(headline: str, reverse: bool) -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    pair = ["Microsoft to acquire TikTok", headline]
+    if reverse:
+        pair.reverse()
+    for i, title in enumerate(pair):
+        (up,) = await feed(cl, clock, make_article(title, "MSFT", T0 + i * M))
+        assert up.is_new and up.story.event_type is EventType.MA_ACQUIRER
+    (up,) = await feed(cl, clock, make_article("Microsoft to buy Triller", "MSFT", T0 + 2 * M))
+    assert not up.is_new
+    assert len(cl.stories("MSFT")) == 2
+
+
+@pytest.mark.parametrize(
+    "metric",
+    [
+        "EPS climbs to $0.81 on sales growth",
+        "earnings per share rose to $0.81 as revenue grew",
+        "revenue rises to $35 billion on EPS beat",
+        "$0.81 a share on sales growth",
+    ],
+)
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_explicit_metric_wins_over_incidental_context(metric: str, conflict: bool) -> None:
+    cl, clock = make()
+    prefix = "Nvidia Q3 earnings beat estimates as "
+    first = make_article(prefix + metric, "NVDA")
+    await feed(cl, clock, first)
+    if metric.startswith("revenue"):
+        other = "revenue $24 billion" if conflict else "EPS $0.81"
+    else:
+        other = "EPS $0.62" if conflict else "revenue $35 billion"
+    (up,) = await feed(cl, clock, make_article(prefix + other, "NVDA", T0 + M, outlet="cnbc"))
+    assert up.is_new is conflict
+
+
 async def test_updated_headline_refreshes_the_per_ticker_counterparty() -> None:
     clock = FakeClock(T0)
     cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
