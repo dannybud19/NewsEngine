@@ -14,6 +14,7 @@ from newsengine.cluster.guards import (
     is_roundup,
     money_conflict,
     parse_money,
+    parse_money_metrics,
     period_conflict,
 )
 from newsengine.models import Direction
@@ -176,3 +177,41 @@ def test_guidance_direction_guard() -> None:
     assert guidance_direction("Nvidia forecasts revenue above estimates") is None
     raise_, cut = _f("raises guidance", E.GUIDANCE), _f("cuts guidance", E.GUIDANCE)
     assert hard_conflict(raise_, cut) == "direction" == hard_conflict(cut, raise_)
+
+
+# ------------------------------------------------------------ O-64(d): EPS vs revenue
+EPS = "Nvidia Q3 EPS $0.81 beats estimates"
+REVENUE = "Nvidia Q3 revenue $35.1 billion tops estimates"
+
+
+def test_money_metric_labels() -> None:
+    assert parse_money_metrics(EPS) == [(0.81, "eps")]
+    assert parse_money_metrics(REVENUE) == [(35.1e9, "revenue")]
+    assert parse_money_metrics("Nvidia earns $0.81 a share on sales of $35.1B") == [
+        (0.81, "eps"),
+        (35.1e9, "revenue"),
+    ]
+    assert parse_money_metrics("Nvidia Q3 EPS $0.81, revenue $35.1 billion") == [
+        (0.81, "eps"),
+        (35.1e9, "revenue"),
+    ]
+    assert parse_money_metrics("Apple to pay $490 million to settle lawsuit") == [(490e6, "")]
+
+
+def test_eps_and_revenue_figures_do_not_conflict() -> None:
+    ft = Features.of_text
+    assert hard_conflict(ft(EPS, EventType.EARNINGS), ft(REVENUE, EventType.EARNINGS)) is None
+    both = "Nvidia earns $0.81 a share on sales of $35.1B"
+    assert hard_conflict(ft(both), ft(EPS)) is None
+    assert hard_conflict(ft(both), ft(REVENUE)) is None
+
+
+def test_same_metric_and_unlabelled_amounts_still_conflict() -> None:
+    ft = Features.of_text
+    assert hard_conflict(ft(EPS), ft("Nvidia Q3 EPS $0.62 misses estimates")) == "money"
+    assert hard_conflict(ft(REVENUE), ft("Nvidia Q3 revenue $30.0 billion")) == "money"
+    # an unlabelled amount is still compared with everything
+    assert hard_conflict(ft(REVENUE), ft("Nvidia to pay $490 million fine")) == "money"
+    # a matching revenue pair does not hide nothing: eps differs but revenue agrees -> merge
+    assert hard_conflict(ft("EPS $0.81, revenue $35.1B"), ft("EPS $0.80; revenue $35.1B")) is None
+    assert money_conflict([490e6], [600e6])

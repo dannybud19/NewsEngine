@@ -501,3 +501,30 @@ async def test_updated_headline_refreshes_the_per_ticker_counterparty() -> None:
     await feed(cl, clock, make_article(PASSIVE, "MSFT", url=url))  # same URL, corrected title
     (up,) = await feed(cl, clock, make_article(ACTIVE, "MSFT", T0 + M, outlet="cnbc"))
     assert not up.is_new
+
+
+# ------------------------------------------------------------ O-64(d): EPS vs revenue
+async def test_eps_and_revenue_earnings_headlines_stay_one_story() -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    await feed(cl, clock, make_article("Nvidia Q3 earnings beat estimates, EPS $0.81", "NVDA"))
+    (up,) = await feed(
+        cl,
+        clock,
+        make_article(
+            "Nvidia Q3 earnings beat estimates, revenue $35.1 billion",
+            "NVDA",
+            T0 + M,
+            outlet="cnbc",
+        ),
+    )
+    assert not up.is_new
+    assert len(cl.stories("NVDA")) == 1
+    (up,) = await feed(
+        cl,
+        clock,
+        make_article(
+            "Nvidia Q3 earnings beat estimates, EPS $0.62", "NVDA", T0 + 2 * M, outlet="wsj"
+        ),
+    )
+    assert up.is_new, "a different EPS figure is still a money conflict"

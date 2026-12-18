@@ -19,7 +19,7 @@ Percentages alone never conflict: outlets report "up 3%" and "up 4%" for the sam
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -52,23 +52,80 @@ _MONEY = re.compile(
 )
 
 
-def parse_money(text: str) -> list[float]:
-    """Dollar amounts in ``text`` as floats: "$490M" == "$490 million" == "$0.49 billion"."""
-    out: list[float] = []
+# what a dollar figure in an earnings headline measures [O-64(d)]
+_PER_SHARE = re.compile(
+    r"\beps\b|\bearnings per share\b|\b(?:per|a)[ -]share\b|/share\b", re.IGNORECASE
+)
+_TOP_LINE = re.compile(r"\brevenues?\b|\bsales\b", re.IGNORECASE)
+_METRICS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
+    ("eps", _PER_SHARE),
+    ("revenue", _TOP_LINE),
+)
+_METRIC_BEFORE: Final[int] = 40  # characters searched before the amount
+_METRIC_AFTER: Final[int] = 20  # and after it ("$0.81 a share")
+
+
+def _metric(text: str, start: int, end: int) -> str:
+    """ "eps", "revenue" or "" for the amount at ``text[start:end]``: the nearest metric word
+    in the same clause wins."""
+    before = re.split(r"[;|]", text[max(0, start - _METRIC_BEFORE) : start])[-1]
+    after = re.split(r"[;|]", text[end : end + _METRIC_AFTER])[0]
+    best, best_gap = "", _METRIC_BEFORE + _METRIC_AFTER
+    for name, pattern in _METRICS:
+        for m in pattern.finditer(before):
+            if len(before) - m.end() < best_gap:
+                best, best_gap = name, len(before) - m.end()
+        m = pattern.search(after)
+        if m is not None and m.start() < best_gap:
+            best, best_gap = name, m.start()
+    return best
+
+
+def parse_money_metrics(text: str) -> list[tuple[float, str]]:
+    """Dollar amounts in ``text`` with what each measures ("eps", "revenue" or "")."""
+    out: list[tuple[float, str]] = []
     for m in _MONEY.finditer(text):
         value = float(m.group("num").replace(",", ""))
         unit = (m.group("unit") or "").lower()
-        out.append(round(value * _UNITS.get(unit, 1.0), 2))
+        out.append((round(value * _UNITS.get(unit, 1.0), 2), _metric(text, m.start(), m.end())))
     return out
 
 
+def parse_money(text: str) -> list[float]:
+    """Dollar amounts in ``text`` as floats: "$490M" == "$490 million" == "$0.49 billion"."""
+    return [value for value, _ in parse_money_metrics(text)]
+
+
+def _comparable(x: str, y: str) -> bool:
+    """An EPS figure and a revenue figure never contradict each other; an unlabelled amount
+    is compared with everything, as before."""
+    return not x or not y or x == y
+
+
 def money_conflict(
-    a: Iterable[float], b: Iterable[float], tol: float = DEFAULT_MONEY_TOLERANCE
+    a: Iterable[float],
+    b: Iterable[float],
+    tol: float = DEFAULT_MONEY_TOLERANCE,
+    *,
+    metrics_a: Sequence[str] = (),
+    metrics_b: Sequence[str] = (),
 ) -> bool:
+    """True when both sides name comparable amounts and no comparable pair is within ``tol``.
+
+    ``metrics_*`` label each amount (parallel to ``a`` / ``b``). "EPS $0.81" against "revenue
+    $35.1 billion" is one earnings report quoted two ways, not two events [O-64(d)]."""
     xs, ys = list(a), list(b)
-    if not xs or not ys:
+    ma = list(metrics_a) if len(metrics_a) == len(xs) else [""] * len(xs)
+    mb = list(metrics_b) if len(metrics_b) == len(ys) else [""] * len(ys)
+    pairs = [
+        (x, y)
+        for x, kx in zip(xs, ma, strict=True)
+        for y, ky in zip(ys, mb, strict=True)
+        if _comparable(kx, ky)
+    ]
+    if not pairs:
         return False
-    return not any(money_match(x, y, tol) for x in xs for y in ys)
+    return not any(money_match(x, y, tol) for x, y in pairs)
 
 
 def money_match(x: float, y: float, tol: float = DEFAULT_MONEY_TOLERANCE) -> bool:
@@ -299,15 +356,18 @@ class Features:
     roundup: bool = False
     roles: frozenset[str] = frozenset()
     guidance: str | None = None
+    money_metrics: tuple[str, ...] = ()  # parallel to ``money``: "eps", "revenue" or ""
 
     @classmethod
     def of_text(
         cls, text: str, event_type: EventType | None = None, *, roundup: bool = False
     ) -> Features:
+        money = parse_money_metrics(text)
         return cls(
             event_type=event_type,
             periods=fiscal_periods(text),
-            money=tuple(parse_money(text)),
+            money=tuple(v for v, _ in money),
+            money_metrics=tuple(k for _, k in money),
             direction=direction(text),
             counterparty=counterparty(text),
             roundup=roundup,
@@ -339,7 +399,9 @@ def hard_conflict(
         return "type"
     if period_conflict(fa.periods, fb.periods):
         return "period"
-    if money_conflict(fa.money, fb.money, money_tol):
+    if money_conflict(
+        fa.money, fb.money, money_tol, metrics_a=fa.money_metrics, metrics_b=fb.money_metrics
+    ):
         return "money"
     if fa.direction and fb.direction and fa.direction is not fb.direction:
         return "direction"
