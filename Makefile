@@ -68,7 +68,8 @@ feed:
 # `docker compose up -d --build` on the laptop.
 docker-lint:
 	@if [ -x "$(BIN)/hadolint" ]; then $(BIN)/hadolint Dockerfile; \
-	else $(UV) tool run --from hadolint-bin hadolint Dockerfile; fi
+	elif command -v hadolint >/dev/null 2>&1; then hadolint Dockerfile; \
+	else echo "Skipping Dockerfile lint: install hadolint in $(BIN) or on PATH."; fi
 
 clean:
 	rm -rf .pytest_cache .mypy_cache .ruff_cache .coverage htmlcov

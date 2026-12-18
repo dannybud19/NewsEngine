@@ -65,6 +65,9 @@ make feed                       # the feed runs on the host
 make docker-lint                # static Dockerfile check (hadolint), no Docker needed
 ```
 
+For a custom Compose port, set `NE_API__PORT` in `.env` so the port mapping, server and
+healthcheck agree.
+
 Inside the container the server listens on 0.0.0.0 (`serve --unsafe-bind`), but compose only
 publishes it on the host's loopback, so nothing on your network can reach the unauthenticated
 API. On Linux hosts make `./state` and `./data` writable by uid 10001 first.

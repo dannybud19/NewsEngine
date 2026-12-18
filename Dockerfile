@@ -46,14 +46,13 @@ USER 10001:10001
 # O-29: listen on all interfaces INSIDE the container only. The API has no auth, so
 # compose publishes the port on the host's 127.0.0.1 and nowhere else. The CLI refuses a
 # non-loopback bind unless --unsafe-bind is passed (O-05): that explicit flag is below.
-ENV NE_API__HOST=0.0.0.0 \
-    NE_API__PORT=8787
+ENV NE_API__HOST=0.0.0.0
 
 EXPOSE 8787
 VOLUME ["/app/state", "/app/data"]
 
 # liveness only: 200 while the heartbeat and supervisor run; provider trouble stays 200
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
-  CMD ["python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=4).status == 200 else 1)"]
+  CMD ["python", "-c", "import sys, urllib.request; from newsengine.config import load_settings; sys.exit(0 if urllib.request.urlopen(f'http://127.0.0.1:{load_settings().api.port}/healthz', timeout=4).status == 200 else 1)"]
 
 CMD ["python", "-m", "newsengine", "serve", "--unsafe-bind"]
