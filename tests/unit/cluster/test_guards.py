@@ -121,6 +121,27 @@ def test_counterparty() -> None:
     assert counterparty("Microsoft cuts guidance") is None
 
 
+def test_counterparty_seen_from_the_watched_company() -> None:
+    """O-64(c): the passive headline names the same counterparty as the active one."""
+    own = ["MSFT", "Microsoft", "Satya Nadella"]
+    active = "Microsoft to acquire Activision for $69 billion"
+    passive = "Activision agrees to be acquired by Microsoft"
+    assert counterparty(active, own) == counterparty(passive, own) == "activision"
+    assert counterparty("EXCLUSIVE: Activision to be bought by Microsoft, sources say", own) == (
+        "activision"
+    )
+    assert counterparty("UPDATE 2-Activision Blizzard to be taken over by Microsoft", own) == (
+        "activision"
+    )
+    # seen from the target, both name the buyer
+    target = ["ATVI", "Activision"]
+    assert counterparty(active, target) == counterparty(passive, target) == "microsoft"
+    # without a subject there is no counterparty, never the watched company itself
+    assert counterparty("The deal with Microsoft is off", own) is None
+    # no own names: unchanged
+    assert counterparty(passive) == "microsoft"
+
+
 def test_generic_types_never_type_conflict() -> None:
     assert hard_conflict(_f("a", E.OTHER), _f("b", E.EARNINGS)) is None
     assert hard_conflict(_f("a", E.OPINION), _f("b", E.EXEC_EXIT)) is None

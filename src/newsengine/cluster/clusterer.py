@@ -45,7 +45,13 @@ import numpy as np
 from newsengine.classify.rules import RUMOUR_FLAG, classify
 from newsengine.clock import Clock
 from newsengine.cluster.embedder import Embedder, HashingEmbedder, embed_text
-from newsengine.cluster.guards import Features, hard_conflict, is_roundup, money_match
+from newsengine.cluster.guards import (
+    Features,
+    counterparty,
+    hard_conflict,
+    is_roundup,
+    money_match,
+)
 from newsengine.cluster.shingles import copy_similarity
 from newsengine.config import ClusteringSettings, EmbedderThresholds
 from newsengine.logging import get_logger
@@ -146,6 +152,8 @@ class Clusterer:
         self._articles: dict[str, Article] = {}
         self._features: dict[str, Features] = {}
         self._ptype: dict[tuple[str, str], EventType] = {}  # (article id, ticker) -> type
+        # (article id, ticker) -> deal counterparty seen from that ticker [O-64(c)]
+        self._cparty: dict[tuple[str, str], str | None] = {}
         self._vectors: dict[str, np.ndarray] = {}
         self._vec_cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self._roundups: dict[date, list[str]] = {}
@@ -290,6 +298,8 @@ class Clusterer:
                 self._features.pop(aid, None)
                 for key in [k for k in self._ptype if k[0] == aid]:
                     del self._ptype[key]
+                for key in [k for k in self._cparty if k[0] == aid]:
+                    del self._cparty[key]
                 self._vectors.pop(aid, None)
         for day in [d for d in self._roundups if d < ny_date(horizon)]:
             del self._roundups[day]
@@ -308,7 +318,20 @@ class Clusterer:
         base = self._features.get(aid)
         if base is None:
             return None
-        return dataclasses.replace(base, event_type=self._type(aid, ticker))
+        return dataclasses.replace(
+            base, event_type=self._type(aid, ticker), counterparty=self._counterparty(aid, ticker)
+        )
+
+    def _counterparty(self, aid: str, ticker: str) -> str | None:
+        """The deal counterparty as seen from ``ticker``: never the watched company itself,
+        so "Microsoft to acquire Activision" and "Activision agrees to be acquired by
+        Microsoft" both give "activision" for MSFT [O-64(c)]."""
+        key = (aid, ticker)
+        if key not in self._cparty:
+            a = self._articles.get(aid)
+            own = [ticker, *self.aliases.get(ticker, [])]
+            self._cparty[key] = counterparty(a.title, own) if a is not None else None
+        return self._cparty[key]
 
     def _classify(self, a: Article) -> None:
         """Type per ticker, with that ticker's aliases, so "Microsoft to acquire Nvidia" is
@@ -625,6 +648,8 @@ class Clusterer:
         changed = a.content_hash != old.content_hash or a.title != old.title
         self._articles[a.id] = a
         self._features[a.id] = Features.of_article(a)
+        for key in [k for k in self._cparty if k[0] == a.id]:
+            del self._cparty[key]
         for ticker, sid in sorted(a.story_ids.items()):
             lv = self._stories.get(sid)
             if lv is None:

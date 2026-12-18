@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta
 
 import numpy as np
+import pytest
 from structlog.testing import capture_logs
 
 from newsengine.clock import FakeClock
@@ -448,3 +449,55 @@ async def test_guidance_raise_and_cut_do_not_merge() -> None:
     for art in (up, down, same):
         await feed(cl, clock, art)
     assert members(cl, "MSFT") == [[up.id, same.id], [down.id]]
+
+
+# ------------------------------------------------------------ O-64(c): active vs passive deals
+ACTIVE = "Microsoft to acquire Activision for $69 billion"
+PASSIVE = "Activision agrees to be acquired by Microsoft"
+
+
+@pytest.mark.parametrize("order", [(ACTIVE, PASSIVE), (PASSIVE, ACTIVE)], ids=["active", "passive"])
+async def test_active_and_passive_deal_headlines_merge(order: tuple[str, str]) -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    await feed(cl, clock, make_article(order[0], "MSFT"))
+    (up,) = await feed(cl, clock, make_article(order[1], "MSFT", T0 + M, outlet="cnbc"))
+    assert not up.is_new, "the passive and the active headline are one deal"
+    (story,) = cl.stories("MSFT")
+    assert len(story.article_ids) == 2
+    assert story.event_type is EventType.MA_ACQUIRER  # never a critical target for MSFT
+
+
+async def test_active_and_passive_merge_keeps_per_ticker_roles() -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    active = make_article("Microsoft to acquire Nvidia for $500 billion", ("MSFT", "NVDA"))
+    passive = make_article(
+        "Nvidia agrees to be acquired by Microsoft", ("MSFT", "NVDA"), T0 + M, outlet="cnbc"
+    )
+    await feed(cl, clock, active)
+    ups = await feed(cl, clock, passive)
+    assert [u.is_new for u in ups] == [False, False]
+    (msft,), (nvda,) = cl.stories("MSFT"), cl.stories("NVDA")
+    assert msft.event_type is EventType.MA_ACQUIRER and len(msft.article_ids) == 2
+    assert nvda.event_type is EventType.TAKEOVER_TARGET and len(nvda.article_ids) == 2
+
+
+async def test_passive_headline_for_another_target_stays_split() -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    await feed(cl, clock, make_article(ACTIVE, "MSFT"))
+    (up,) = await feed(
+        cl, clock, make_article("Zynga agrees to be acquired by Microsoft", "MSFT", T0 + M)
+    )
+    assert up.is_new and len(cl.stories("MSFT")) == 2
+
+
+async def test_updated_headline_refreshes_the_per_ticker_counterparty() -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    url = "https://www.reuters.com/deal-1"
+    await feed(cl, clock, make_article("Zynga agrees to be acquired by Microsoft", "MSFT", url=url))
+    await feed(cl, clock, make_article(PASSIVE, "MSFT", url=url))  # same URL, corrected title
+    (up,) = await feed(cl, clock, make_article(ACTIVE, "MSFT", T0 + M, outlet="cnbc"))
+    assert not up.is_new

@@ -160,9 +160,42 @@ _SKIP: Final[frozenset[str]] = frozenset(
 )
 
 
-def counterparty(text: str) -> str | None:
+_LEAD_TAGS: Final[frozenset[str]] = frozenset(
+    {"exclusive", "update", "breaking", "corrected", "report", "sources", "wrapup", "alert"}
+)
+
+
+def _cap_key(raw: str) -> str | None:
+    """Lower-case key of one capitalised word ("Peloton's," -> "peloton"), else None."""
+    word = raw.strip(',.;:!?"()[]')
+    if not word or not _CAP_TOKEN.fullmatch(word):
+        return None
+    return re.sub(r"'s$", "", word.lower()) or None
+
+
+def _subject(text: str, own: frozenset[str]) -> str | None:
+    """The first company-like word of ``text`` that is not one of ``own``: the subject of a
+    passive deal headline ("Activision agrees to be acquired by ..." -> "activision")."""
+    for raw in text.split():
+        if raw.endswith(":"):
+            continue  # "EXCLUSIVE:"
+        key = _cap_key(re.sub(r"^\d+-", "", raw))  # "UPDATE 2-Activision"
+        if key is None or key in _SKIP or key in _LEAD_TAGS or key in own:
+            continue
+        return key
+    return None
+
+
+def counterparty(text: str, own: Iterable[str] = ()) -> str | None:
     """The other company in a deal headline ("to buy Peloton" -> "peloton"), from the original
-    casing: the first capitalised word after a deal verb. None when there is none."""
+    casing: the first capitalised word after a deal verb. None when there is none.
+
+    ``own`` names the watched company (ticker, company name, aliases). When the word after
+    the deal verb is the watched company itself (passive voice: "Activision agrees to be
+    acquired by Microsoft", read for MSFT), the counterparty is the headline's subject
+    instead, so the active and the passive headline of one deal name the same counterparty
+    [O-64(c)]."""
+    mine = frozenset(w for name in own for w in name.lower().split())
     for m in _DEAL_LEAD.finditer(text):
         rest = text[m.end() :]
         for raw in rest.split()[:4]:
@@ -171,10 +204,12 @@ def counterparty(text: str) -> str | None:
                 continue
             if word.startswith("$") or word[0].isdigit():
                 continue
-            if _CAP_TOKEN.fullmatch(word):
-                key = re.sub(r"'s$", "", word.lower())
-                return key or None
-            break
+            key = _cap_key(word)
+            if key is None:
+                break
+            if key in mine:
+                return _subject(text[: m.start()], mine)
+            return key
     return None
 
 
