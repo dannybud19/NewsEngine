@@ -79,21 +79,31 @@ def _metric(before: str, after: str, has_next: bool) -> str:
     cannot also be a suffix of this one. Conflicting labels are unknown.
     """
     direct = set()
-    contextual = set()
+    linked = set()
+    trailing = set()
+    ends_clause = not after.strip() or after.lstrip()[0] in ",.;:!?"
     for name, pattern in _METRICS:
         for label in pattern.finditer(before):
             gap = before[label.end() :].strip()
             if not gap or gap in {":", "="}:
                 direct.add(name)
-            elif _PREFIX_LINK.fullmatch(gap):
-                contextual.add(name)
+            elif _PREFIX_LINK.fullmatch(gap) or (ends_clause and gap.isalpha()):
+                # Accept a one-word link only when the figure closes the clause.
+                linked.add(name)
         for label in pattern.finditer(after):
-            if not _SUFFIX_LINK.fullmatch(after[: label.start()]):
+            gap = after[: label.start()]
+            if not _SUFFIX_LINK.fullmatch(gap):
                 continue
-            if has_next and _PREFIX_LINK.fullmatch(after[label.end() :]):
+            rest = after[label.end() :].strip()
+            if has_next and _PREFIX_LINK.fullmatch(rest):
                 continue
-            direct.add(name)
-    labels = direct or contextual
+            # A bare label followed by prose can start the next clause.
+            # Prefer an explicit link to the left if there is one.
+            if rest and rest[0].isalpha() and not gap.strip():
+                trailing.add(name)
+            else:
+                direct.add(name)
+    labels = direct or linked or trailing
     return labels.pop() if len(labels) == 1 else ""
 
 

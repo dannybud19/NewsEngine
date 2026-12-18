@@ -437,6 +437,9 @@ ALIASES = {"MSFT": ["Microsoft"], "NVDA": ["Nvidia"], "AAPL": ["Apple"]}
         ),
         ("NVDA", "Nvidia buys Run:ai", "Run:ai to be acquired by NVDA", True),
         ("MSFT", "Microsoft buys Slack", "Microsoft to buy a rival of Slack", False),
+        ("MSFT", "Microsoft buys AMD", "Microsoft to acquire AMD from Nvidia", True),
+        ("MSFT", "Microsoft buys AMD", "Microsoft to acquire AMD from rival Nvidia", True),
+        ("MSFT", "Microsoft buys AMD", "Microsoft to acquire Intel from AMD", False),
         (
             "MSFT",
             "Microsoft to buy TikTok rival, backed by SoftBank",
@@ -776,6 +779,11 @@ async def test_rival_is_not_the_target(headline: str, reverse: bool) -> None:
     "phrase,metric",
     [
         ("strong sales drive $0.81 EPS", "EPS"),
+        ("EPS rose to $0.81 Revenue Beats Estimates", "EPS"),
+        ("revenue rose to $41 billion EPS misses estimates", "revenue"),
+        ("EPS was $0.81", "EPS"),
+        ("revenue hit $41 billion", "revenue"),
+        ("sales drive $4 billion buyback", ""),
         ("higher sales lead to $0.81 EPS", "EPS"),
         ("revenue growth lifts earnings to $0.81 a share", "EPS"),
         ("improved sales lift $0.81 adjusted EPS", "EPS"),
@@ -856,6 +864,34 @@ async def test_explicit_metric_wins_over_incidental_context(metric: str, conflic
         other = "EPS $0.62" if conflict else "revenue $35 billion"
     (up,) = await feed(cl, clock, make_article(prefix + other, "NVDA", T0 + M, outlet="cnbc"))
     assert up.is_new is conflict
+
+
+@pytest.mark.parametrize(
+    "subject, expected",
+    [
+        ("Electronic Arts", EventType.TAKEOVER_TARGET),
+        ("Electronic Arts Inc.", EventType.TAKEOVER_TARGET),
+        ("EA", EventType.TAKEOVER_TARGET),
+        ("Electronic", EventType.OTHER),
+        ("Electronic Arts competitor Sega", EventType.OTHER),
+        ("Electronic Arts rival", EventType.OTHER),
+        ("FIFA", EventType.OTHER),
+    ],
+)
+@pytest.mark.parametrize(
+    "action", ["agrees to be taken private", "receives a $12B takeover bid from Silver Lake"]
+)
+async def test_configured_company_as_bid_subject(subject, expected, action) -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(
+        InMemoryStore(),
+        HashingEmbedder(),
+        ClusteringSettings(),
+        clock,
+        aliases={"EA": ["Electronic Arts Inc.", "FIFA"]},
+    )
+    (update,) = await feed(cl, clock, make_article(f"{subject} {action}", "EA"))
+    assert update.story.event_type is expected
 
 
 async def test_updated_headline_refreshes_the_per_ticker_counterparty() -> None:

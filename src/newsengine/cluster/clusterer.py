@@ -42,7 +42,7 @@ from typing import Any
 
 import numpy as np
 
-from newsengine.classify.deals import Party, deal
+from newsengine.classify.deals import Party, company_name, deal
 from newsengine.classify.rules import RUMOUR_FLAG, classify
 from newsengine.clock import Clock
 from newsengine.cluster.embedder import Embedder, HashingEmbedder, embed_text
@@ -136,7 +136,7 @@ def _deal_names(ticker: str, names: Sequence[str]) -> set[str]:
     """
     result = {ticker.lower()}
     if names and names[0].strip():
-        company = names[0].lower().split()[0].rstrip(",")
+        company = company_name(names[0]).lower()
         result.update((company, company.removesuffix(".com")))
     if ticker == "GOOGL":
         result.update(name.lower() for name in names if name.lower() in {"goog", "google"})

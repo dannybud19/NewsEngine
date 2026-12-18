@@ -11,13 +11,17 @@ from newsengine.taxonomy import EventType
 
 # Match the whole verb group so the left edge bounds the subject. The right
 # edge begins the object. Multiple predicates have no unambiguous pairing.
+_BID = (
+    r"(?:a )?(?:(?:\$\s*\d[\d,.]*(?:\s*[a-z]+)? )?(?:takeover|buyout) )?"
+    r"(?:bids?|offers?|approach)"
+)
 _PREDICATE = re.compile(
     r"\b(?:(?:reportedly |is )?(?:in talks |agree[sd]? |plans? |expected |set |seeks? )?"
     r"(?:to |will )?)"
-    r"(?:(?P<passive>(?:be |being |was |is )?(?:acquired|bought|taken over|taken private) by"
-    r"|receives? (?:a )?(?:takeover |buyout )?(?:bid|offer|approach) from)"
+    r"(?:(?P<passive>(?:be |being |was |is )?(?:acquired|bought|taken over|taken private)(?: by|$)"
+    rf"|receives? {_BID}(?: from|$))"
     r"|(?:acquires?|buys?|purchases?)(?! back)"
-    r"|(?:makes? )?(?:takeover |buyout )?(?:bids?|offers?|approach) for"
+    rf"|(?:makes? )?{_BID} for"
     r"|merges? with|acquisition of|takeover of|buyout of)\b",
     re.I,
 )
@@ -26,7 +30,12 @@ _PREDICATE = re.compile(
 _DESCRIPTOR = re.compile(r"\b(?:rival|competitor|challenger|startup|maker)\b,?\s*", re.I)
 _SUFFIX = re.compile(r",?\s+(?:inc|corp|corporation|ltd|plc|llc)\.?$", re.I)
 _NAME = re.compile(r"(?=[\w&.:-]*[A-Z])[\w&.:-]+")
-_TERMS = re.compile(r"\s+(?:in|for|at|with|under)\s+")
+_TERMS = re.compile(r"\s+(?:in|for|from|at|with|under)\s+")
+
+
+def company_name(name: str) -> str:
+    """Strip legal suffixes from configured and reported names, retaining case."""
+    return _SUFFIX.sub("", name.strip(" ,."))
 
 
 @dataclass(frozen=True)
@@ -59,7 +68,7 @@ def _party(phrase: str, own: set[str], *, subject: bool) -> Party | None:
     name = phrase.strip(" ,.")
     if not subject:
         name = name.partition(",")[0]
-    name = _SUFFIX.sub("", name)
+    name = company_name(name)
     if not name:
         return None
     if name.lower() in own:

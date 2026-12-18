@@ -456,6 +456,7 @@ async def test_pending_reject_replay_preserves_both_histories(tmp_path: Path, le
         "Microsoft to buy Nvidia chip supplier",
         "Microsoft to buy NVDA's rival",
         "Microsoft to buy Jensen Huang",
+        "Nvidia receives a $40 chip offer from Microsoft",
         "Microsoft to acquire AMD from Nvidia",
         "Microsoft to acquire AMD from rival Nvidia",
         "Microsoft to acquire AMD, beating rival Nvidia",
@@ -487,6 +488,23 @@ async def test_only_target_can_confirm_takeover(other: str, reverse: bool) -> No
             )
         ]
     )
+    [push] = await bus_events(engine, "alert")
+    assert push.payload["kind"] == "critical_news" and push.payload["tickers"] == ["NVDA"]
+    await engine.stop()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_priced_bid_confirms_the_named_target(reverse: bool) -> None:
+    clock = FakeClock(et(*DAY, 10, 0))
+    engine = make_engine(clock, FakeMarket(clock))
+    await engine.start(run_children=False)
+    await _poll_group(engine, clock, {"NVDA": 100}, 2)
+    pair = ["Nvidia receives a $40 billion takeover offer from Microsoft", "MSFT to buy Nvidia"]
+    if reverse:
+        pair.reverse()
+    for title, outlet in zip(pair, ("reuters", "bloomberg"), strict=True):
+        await engine.on_news([make_article(title, "NVDA", clock.now(), outlet=outlet)])
+        clock.advance(60)
     [push] = await bus_events(engine, "alert")
     assert push.payload["kind"] == "critical_news" and push.payload["tickers"] == ["NVDA"]
     await engine.stop()
