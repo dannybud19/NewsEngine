@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import shutil
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
 
@@ -192,3 +193,60 @@ async def test_evicted_story_alert_is_not_published_again_after_restart(
         assert await bus_events(eng2, "alert", "alert_deferred", "alert_updated") == []
     await eng2.stop()
     db2.close()
+
+
+@asynccontextmanager
+async def _restart(tmp_path: Path, fake: FakeMongo, clock: FakeClock, state: str):
+    """Reopen the same outbox with a fresh process, event log and optional saved gates."""
+    db = LocalDB(tmp_path / "outbox.sqlite3")
+    store = _durable(fake, db, clock)
+    engine = make_engine(clock, FakeMarket(clock), store=store, state_dir=tmp_path / state)
+    await engine.start(run_children=False)
+    try:
+        yield engine, store
+    finally:
+        await engine.stop()
+        db.close()
+
+
+@pytest.mark.parametrize("down", [False, True])
+@pytest.mark.parametrize("tier", [Tier.INTERRUPT, Tier.DIGEST])
+async def test_refusal_never_becomes_a_restorable_alert(
+    tmp_path: Path, down: bool, tier: Tier
+) -> None:
+    fake = FakeMongo()
+    clock = FakeClock(uk(*DAY, 10, 0))
+
+    def candidate():
+        if tier is Tier.INTERRUPT:
+            return _critical(clock.now())
+        return cand(at=clock.now(), tier=tier, story_id="s1", level=None, origin="news")
+
+    async with _restart(tmp_path, fake, clock, "original") as (engine, store):
+        first = await engine.submit(candidate(), clock.now())
+        assert first.action == "new"
+        if tier is Tier.DIGEST:
+            assert [i.story_id for i in (await engine.build_digest("wake")).items] == ["s1"]
+        assert await store.flush()
+        original = await store.remote.alerts()
+        assert len(original) == 1
+
+    clock.advance(27 * 3600)
+    # First refusal, then two restarts from the snapshot written by the preceding run.
+    fake.server.down = down
+    for _ in range(3):
+        async with _restart(tmp_path, fake, clock, "later") as (engine, store):
+            assert (await engine.submit(candidate(), clock.now())).action == "drop"
+            assert (await engine.build_digest("restart")).items == []
+            assert (
+                await bus_events(engine, "digest", "alert", "alert_updated", "alert_deferred") == []
+            )
+            assert engine.gates.interrupts == []
+            assert engine.gates.last_interrupt == {}
+            assert engine.gates.alerts == engine.gates.story_alerts == {}
+            assert store.localdb.fetch_sync("SELECT op FROM outbox WHERE collection='alerts'") == []
+        clock.advance(60)
+    fake.server.down = False
+    async with _restart(tmp_path, fake, clock, "later") as (_, store):
+        assert await store.flush()
+        assert await store.remote.alerts() == original

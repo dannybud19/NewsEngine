@@ -209,7 +209,6 @@ class AlertGates:
         self.peer_cross: dict[str, tuple[int, datetime]] = {}
         self.keys: set[str] = set()
         self.alerts: dict[str, Alert] = {}
-        self.store_refused: set[str] = set()
 
     def _roll(self, now: datetime) -> None:
         day = self.calendar.session_day(now)
@@ -371,8 +370,12 @@ class AlertGates:
 
     # ------------------------------------------------------------ the gates
     def apply(self, candidate: AlertCandidate, now: datetime) -> GateResult:
-        res = self._apply(candidate, now)
-        c = candidate
+        return self._commit(candidate, self._apply(candidate, now))
+
+    def _commit(self, c: AlertCandidate, res: GateResult) -> GateResult:
+        # Only accepted rows belong in the budget, ladders and restorable snapshot.
+        if res.action == "new" and res.alert is not None:
+            self._record(res.alert, c)
         if c.story_id is not None and c.tier is Tier.INTERRUPT and c.kind in NEWS_CONDITIONS:
             # remembered whatever the outcome, so a condition true before the digest is never
             # treated as new information after it [O-66]
@@ -533,7 +536,6 @@ class AlertGates:
         if alert.dedupe_key in self.keys:
             return GateResult("drop", None, [*trace, "dedupe:key exists"])
 
-        self._record(alert, c)
         return GateResult("new", alert, alert.gate_trace)
 
     def _hold(
@@ -851,23 +853,17 @@ class AlertGates:
     async def submit(self, candidate: AlertCandidate, now: datetime, store: Store) -> GateResult:
         """``apply`` plus the store backstop: a new alert is kept only if
         ``Store.add_alert`` accepts its dedupe key; an update is written back."""
-        res = self.apply(candidate, now)
+        res = self._apply(candidate, now)
         if res.action == "new" and res.alert is not None:
             if not await store.add_alert(res.alert):
-                # the store already has this alert (e.g. from before a restart, outside what
-                # was rebuilt). Our copy stays in the gate state so the step is not tried
-                # again, but it is not the stored row: never publish or write updates of it
-                self.store_refused.add(res.alert.id)
                 log.info("gates.dedupe_store", key=res.alert.dedupe_key)
                 return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
         elif res.action == "update" and res.alert is not None:
-            if res.alert.id in self.store_refused:
-                return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
             try:
                 await store.update_alert(res.alert)
             except KeyError:
                 log.warning("gates.update_missing", alert_id=res.alert.id)
-        return res
+        return self._commit(candidate, res)
 
     async def rebuild(self, store: Store, now: datetime) -> int:
         """Rebuild from today's stored alerts plus the last 24 h of story alerts, so an
