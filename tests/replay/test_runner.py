@@ -237,13 +237,15 @@ async def test_late_summary_redacted_and_recording_failure_nonfatal(tmp_path: Pa
     from newsengine.summarise import FakeSummariser
     from tests.unit.summarise.helpers import T0, article, request
 
-    secret = "sample-contact@example.com"
+    example_contact = "sample-contact@example.com"
     clock = FakeClock(T0)
     market = fixture_day.market(clock)
-    cfg = fixture_day.settings(app={"recordings_dir": str(tmp_path)}, sec_user_agent=secret)
+    cfg = fixture_day.settings(
+        app={"recordings_dir": str(tmp_path)}, sec_user_agent=example_contact
+    )
     fake = FakeSummariser(delay_s=12, clock=clock)
     eng = fixture_day.build_engine(clock, market.transport, cfg=cfg, record=True, summariser=fake)
-    req = request(article(1, f"Company names {secret} as CEO"))
+    req = request(article(1, f"Company names {example_contact} as CEO"))
     task = asyncio.create_task(eng.summary_service.summarise(req))
     await clock.run_until(T0 + timedelta(seconds=15))
     assert (await task).status == ReasonStatus.UNSUMMARISED
@@ -251,7 +253,7 @@ async def test_late_summary_redacted_and_recording_failure_nonfatal(tmp_path: Pa
     result = runner.load_recorded_summaries(day)[req.story_id, req.story_version]
     assert result.is_model_output and "<redacted>" in result.reason
     path = day / "summaries.jsonl"
-    assert secret not in path.read_text()
+    assert example_contact not in path.read_text()
     path.unlink()
     path.mkdir()
     fake.delay_s = 0
