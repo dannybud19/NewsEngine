@@ -510,7 +510,7 @@ async def test_named_rival_at_end_of_subject(headline: str) -> None:
     assert not up.is_new and up.story.event_type is EventType.MA_ACQUIRER
 
 
-@pytest.mark.parametrize("connector", ["In", "For", "After", "Via"])
+@pytest.mark.parametrize("connector", ["In", "For", "After", "Via", "After Plans For"])
 async def test_unnamed_title_case_rivals_do_not_match(connector: str) -> None:
     clock = FakeClock(T0)
     cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)

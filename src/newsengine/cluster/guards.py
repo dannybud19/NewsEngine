@@ -270,14 +270,12 @@ def _party_name(words: list[str], index: int, key: str) -> str | None:
         target = _cap_key(words[index + 2]) if index + 2 < len(words) else None
         if target is None or target in _SKIP or _PARTY_VERB.fullmatch(target):
             return None
-        # A connector starts a phrase. A capitalized name like Via can instead
-        # finish the subject, immediately before "agrees to be acquired".
-        if (
-            _PARTY_CONNECTOR.fullmatch(target)
-            and index + 3 < len(words)
-            and not _PARTY_VERB.fullmatch(words[index + 3])
-        ):
-            return None
+        # A name like Via can finish the subject of a passive deal. Require the
+        # complete passive construction, since "After Plans For ..." is a phrase.
+        if _PARTY_CONNECTOR.fullmatch(target):
+            tail = " ".join(words[index + 3 :]).lower()
+            if tail and not re.fullmatch(r"(?:(?:agrees|agreed|set) to be|to be|is|will be)", tail):
+                return None
         return target
     return key
 
