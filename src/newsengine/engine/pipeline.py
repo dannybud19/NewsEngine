@@ -733,7 +733,10 @@ class Engine:
             await self.gates.observe_persist(sym, self._states[sym], now, self.store)
         batch = {sym: await self._decisions(sym, now) for sym in self.symbols}
         individual = tuple(
-            sym for sym, (_, rows) in batch.items() if any(map(self.gates.direct_crossing, rows))
+            (sym, row.ladder_level)
+            for sym, (_, rows) in batch.items()
+            for row in rows
+            if self.gates.direct_crossing(row)
         )
         order = sorted(batch, key=lambda sym: self.gates.capped_company_move(batch[sym][1], now))
         for sym in order:

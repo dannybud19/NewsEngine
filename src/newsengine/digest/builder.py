@@ -218,17 +218,30 @@ class DigestBuilder:
             story = await self.store.get_story(best.story_id) if best.story_id else None
             picked.append((best, members, story))
         picked.sort(key=lambda p: self._order(p[0], p[2]))
-        # A deferred story can climb in place between group formation and
-        # wake. Its higher step no longer presents the original group move.
-        higher = {
-            GROUP_PENDING + a.id: a.tickers[0]
-            for a, _, _ in picked
-            if a.ladder_level and a.ladder_level > self.cfg.price.trigger_pct
+        # Restore an omitted peer if its individual crossing lost to a
+        # different row at wake, or its deferred story climbed in place.
+        selected = {best.id for best, _, _ in picked}
+        by_id = {row.id: row for row in rows}
+        by_poll = {
+            (row.tickers[0], row.direction, row.created_at): row
+            for row in rows
+            if row.kind is AlertKind.PRICE_ONLY
         }
         for group, _, _ in picked:
             if group.kind is not AlertKind.MARKET_WIDE:
                 continue
-            restored = {higher[tag] for tag in group.gate_trace if tag in higher}
+            restored = set()
+            for tag in group.gate_trace:
+                if not tag.startswith(GROUP_PENDING):
+                    continue
+                key, _, level = tag.removeprefix(GROUP_PENDING).partition(":")
+                # Older groups recorded only the first-rung row ID.
+                expected = level or str(round(self.cfg.price.trigger_pct))
+                original = by_id.get(key) or by_poll.get((key, group.direction, group.created_at))
+                if original and (
+                    original.id not in selected or str(original.ladder_level) != expected
+                ):
+                    restored.add(original.tickers[0])
             if restored:
                 leader, *peers = group.members
                 tickers = [leader, *sorted(restored.union(peers))]

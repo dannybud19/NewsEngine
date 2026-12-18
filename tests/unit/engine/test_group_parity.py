@@ -276,6 +276,39 @@ async def test_direct_four_and_first_rung_peers(order, quiet, sign, delay):
     assert set(group["tickers"]) == {"MSFT", "NVDA"}
 
 
+@pytest.mark.parametrize("order", list(permutations(TICKERS)))
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("next_move", [-5.5, 5.5, 7.5, -4.0, None])
+async def test_wake_group_tracks_selected_crossing(order, sign, next_move):
+    clock = FakeClock(et(*DAY, 14, 0))
+    cfg = engine_settings(price={"trigger_pct": 3})
+    by_symbol = {t.symbol: t for t in cfg.tickers}
+    cfg.tickers = [by_symbol[t] for t in order]
+    engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    await engine.start(run_children=False)
+    flat = dict.fromkeys(order, 100.0)
+    await poll_group(engine, clock, flat, 1)
+    prices = {**dict.fromkeys(order, 100 + sign * 3.5), "AAPL": 100 + sign * 4.5}
+    await poll_group(engine, clock, prices, 5)
+    if next_move is None:
+        await send_news(engine, clock, "AAPL", PRODUCT)
+    else:
+        await poll_group(engine, clock, flat, 3)
+        await poll_group(engine, clock, {**flat, "AAPL": 100 + sign * next_move}, 5)
+    result = await deliveries(engine)
+    assert not result["pushes"]
+    own, group = sorted(result["digest"], key=lambda row: row["kind"], reverse=True)
+    assert own["kind"] == "price_only" and own["tickers"] == ["AAPL"]
+    if next_move is None:
+        assert own["headline"] == PRODUCT
+    replaced = next_move is not None and abs(next_move) > 4.5
+    assert own["move_pct"] == pytest.approx(sign * (next_move if replaced else 4.5))
+    assert group["kind"] == "market_wide" and group["move_pct"] == pytest.approx(sign * 3.5)
+    expected = set(TICKERS) if replaced else {"MSFT", "NVDA"}
+    assert set(group["tickers"]) == expected
+    assert ("AAPL" in group["headline"]) == replaced
+
+
 async def test_group_preserves_digest_selection_on_reversal():
     result = await random_headlines(198)
     [company] = [row for row in result["digest"] if row[2]]

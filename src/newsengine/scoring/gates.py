@@ -829,15 +829,18 @@ class AlertGates:
         # Count all eligible movers for formation and the 7% cap exemption.
         # Omit an already delivered individual step only from presentation.
         visible = [leader]
+        upcoming = dict(c.individual_peers)
         for peer in peers:
-            if peer in c.individual_peers:
-                continue
             prior = self._individual_step(peer, direction)
-            if prior is None:
+            if prior is not None:
+                if prior.tier is not Tier.INTERRUPT:
+                    trace.append(f"{GROUP_PENDING}{prior.id}:{prior.ladder_level}")
+            elif peer in upcoming:
+                # The peer has no row ID yet. Its ticker, direction and
+                # this poll's timestamp identify the upcoming crossing.
+                trace.append(f"{GROUP_PENDING}{peer}:{upcoming[peer]}")
+            else:
                 visible.append(peer)
-            elif prior.deferred and prior.ladder_level == self.first_rung:
-                # This exact row can still move up a rung before wake.
-                trace.append(GROUP_PENDING + prior.id)
         members = tuple(visible)
         states = self.peers()
         moves = [c.move_day] + [self._adjusted_move(tk, states[tk]) for tk in peers if tk in states]
