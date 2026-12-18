@@ -16,7 +16,7 @@ from newsengine.clock import FakeClock
 from newsengine.cluster import Clusterer, FixtureEmbedder, HashingEmbedder, StoryUpdate
 from newsengine.cluster.clusterer import LATE_COPY_FIELD, NEEDS_REVIEW_FLAG
 from newsengine.cluster.embedder import Embedder
-from newsengine.config import ClusteringSettings, EmbedderThresholds
+from newsengine.config import DEFAULT_TICKERS, ClusteringSettings, EmbedderThresholds
 from newsengine.models import Article, Corroboration, StoryStatus
 from newsengine.news.outlets import count_outlets
 from newsengine.store.memory import InMemoryStore
@@ -555,6 +555,27 @@ async def test_deal_merges_when_the_other_watched_company_is_named_by_ticker() -
     (msft,), (nvda,) = cl.stories("MSFT"), cl.stories("NVDA")
     assert msft.event_type is EventType.MA_ACQUIRER and len(msft.article_ids) == 2
     assert nvda.event_type is EventType.TAKEOVER_TARGET and len(nvda.article_ids) == 2
+
+
+@pytest.mark.parametrize(
+    ("company", "other"),
+    [
+        ("Apple", "Tim Hortons"),
+        ("Apple", "iPhone"),
+        ("Nvidia", "Jensen Group"),
+        ("Microsoft", "Satya Holdings"),
+        ("Microsoft", "Azure Power"),
+        ("Amazon", "AWS"),
+        ("Google", "YouTube"),
+    ],
+)
+async def test_relevance_alias_is_not_a_deal_counterparty_synonym(company: str, other: str) -> None:
+    clock = FakeClock(T0)
+    aliases = {t.symbol: [t.company, *t.aliases] for t in DEFAULT_TICKERS}
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=aliases)
+    await feed(cl, clock, make_article(f"Oracle to acquire {company}", "ORCL"))
+    (up,) = await feed(cl, clock, make_article(f"Oracle to acquire {other}", "ORCL", T0 + M))
+    assert up.is_new and len(cl.stories("ORCL")) == 2
 
 
 async def test_deal_merges_when_the_counterparty_has_two_names() -> None:

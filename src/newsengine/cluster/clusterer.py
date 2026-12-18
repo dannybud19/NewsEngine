@@ -130,6 +130,19 @@ def _cos(a: np.ndarray, b: np.ndarray) -> float:
     return float(a @ b) / (na * nb)
 
 
+def _deal_names(ticker: str, names: Sequence[str]) -> set[str]:
+    """Engine supplies the legal company name first, followed by relevance aliases.
+    Only company names and ticker symbols identify the parties to a deal [O-64(c)].
+    """
+    result = {ticker.lower()}
+    if names and names[0].strip():
+        company = names[0].lower().split()[0].rstrip(",")
+        result.update((company, company.removesuffix(".com")))
+    if ticker == "GOOGL":
+        result.update(name.lower() for name in names if name.lower() in {"goog", "google"})
+    return result
+
+
 class Clusterer:
     """Online per-ticker clusterer. One instance per engine; not thread safe (one loop)."""
 
@@ -147,12 +160,8 @@ class Clusterer:
         self.cfg = cfg
         self.clock = clock
         self.aliases = {k.upper(): list(v) for k, v in (aliases or {}).items()}
-        self._canon = {
-            name.lower().split()[0]: t.lower()
-            for t, names in self.aliases.items()
-            for name in (t, *names)
-            if name.strip()
-        }
+        self._deal_names = {t: _deal_names(t, names) for t, names in self.aliases.items()}
+        self._canon = {name: t.lower() for t, names in self._deal_names.items() for name in names}
         self._stories: dict[str, _Live] = {}
         self._by_ticker: dict[str, list[str]] = {}
         self._articles: dict[str, Article] = {}
@@ -335,7 +344,7 @@ class Clusterer:
         key = (aid, ticker)
         if key not in self._cparty:
             a = self._articles.get(aid)
-            own = [ticker, *self.aliases.get(ticker, [])]
+            own = self._deal_names.get(ticker, {ticker})
             other = counterparty(a.title, own) if a is not None else None
             # another watched company under any of its names is one counterparty:
             # "Microsoft" and "MSFT", "Google" and "Alphabet"
