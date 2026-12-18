@@ -500,6 +500,8 @@ async def test_passive_headline_for_another_target_stays_split() -> None:
         "Uber rival Via plans to be acquired by Alphabet",
         "Uber rival Via expected to be acquired by Alphabet",
         "Uber rival Via in talks to be acquired by Alphabet",
+        "Uber rival Via Transportation to be acquired by Alphabet",
+        "Alphabet to acquire Uber rival Via in a $2 billion deal",
         "Alphabet to acquire Uber rival Via for $2 billion",
         "Alphabet to acquire Uber rival Via",
     ],
@@ -514,7 +516,37 @@ async def test_named_rival_at_end_of_subject(headline: str) -> None:
     assert not up.is_new and up.story.event_type is EventType.MA_ACQUIRER
 
 
-@pytest.mark.parametrize("connector", ["In", "For", "After", "Via", "After Plans For"])
+async def test_rival_name_starting_with_a_preposition() -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(
+        InMemoryStore(),
+        HashingEmbedder(),
+        ClusteringSettings(),
+        clock,
+        aliases={"AMZN": ["Amazon"]},
+    )
+    await feed(cl, clock, make_article("Amazon to buy ABOUT YOU", "AMZN", T0))
+    (up,) = await feed(
+        cl, clock, make_article("Amazon to buy ASOS rival ABOUT YOU", "AMZN", T0 + M)
+    )
+    assert not up.is_new and up.story.event_type is EventType.MA_ACQUIRER
+
+
+@pytest.mark.parametrize(
+    "connector",
+    [
+        "In",
+        "For",
+        "After",
+        "Via",
+        "After Plans For",
+        "About",
+        "Via Outside",
+        "Via New",
+        "Via Expected",
+        "Via Transportation Sector",
+    ],
+)
 async def test_unnamed_title_case_rivals_do_not_match(connector: str) -> None:
     clock = FakeClock(T0)
     cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)

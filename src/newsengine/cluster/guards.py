@@ -256,6 +256,11 @@ _PARTY_PREDICATE = re.compile(
     r"expected|reportedly|likely|said|being|now|ready|poised|acquired|bought|gets|eyes|weighs",
     re.IGNORECASE,
 )
+_DEAL_TERMS = re.compile(
+    r"(?:for|at|in)\s+(?:(?:a|an|about|around|roughly|nearly|up to|estimated|all-stock|cash)\s+)*"
+    r"(?:[$£€\d]|deal\b|transaction\b|bid\b)",
+    re.IGNORECASE,
+)
 
 
 def _cap_key(raw: str) -> str | None:
@@ -266,25 +271,35 @@ def _cap_key(raw: str) -> str | None:
     return re.sub(r"'s$", "", word.lower()) or None
 
 
+def _via_is_name(name: list[str]) -> bool:
+    """Distinguish Via (Transportation) from a phrase such as Via Outside Financing."""
+    full_name = len(name) > 1 and _cap_key(name[1]) == "transportation"
+    tail = name[2:] if full_name else name[1:]
+    if not tail:
+        return True
+    clause = " ".join(tail).lower()
+    if _DEAL_TERMS.match(clause):
+        return True
+    # A passive subject ends immediately before "acquired by" or "bought by".
+    return tail[-1].lower() in {"be", "is", "was", "being", "been"} and (
+        _PARTY_PREDICATE.fullmatch(tail[0]) is not None or clause.startswith(("in talks ", "to be"))
+    )
+
+
 def _party_name(words: list[str], index: int, key: str) -> str | None:
     """In 'TikTok rival Triller', the first name describes the target.
     An unnamed rival provides no positive evidence of a match.
     """
     if index + 1 < len(words) and words[index + 1].lower() in {"rival", "competitor", "challenger"}:
-        target = _cap_key(words[index + 2]) if index + 2 < len(words) else None
-        if (
-            target is None
-            or target in _SKIP
-            or _PARTY_CONNECTOR.fullmatch(target)
-            or _PARTY_PREDICATE.fullmatch(target)
-        ):
+        name = words[index + 2 :]
+        target = _cap_key(name[0]) if name else None
+        if target is None or target in _SKIP or _PARTY_PREDICATE.fullmatch(target):
             return None
-        # Via is also a company. Require a name boundary right after it, as
-        # in "Via plans ...", "Via for $2bn" or "Via in talks ...".
-        if target == "via" and index + 3 < len(words):
-            following = words[index + 3].lower()
-            if not (_PARTY_CONNECTOR.fullmatch(following) or _PARTY_PREDICATE.fullmatch(following)):
-                return None
+        # Recognise company names that also start with a preposition.
+        if target == "about" and len(name) > 1 and _cap_key(name[1]) == "you":
+            return target
+        if _PARTY_CONNECTOR.fullmatch(target) or (target == "via" and not _via_is_name(name)):
+            return None
         return target
     return key
 
