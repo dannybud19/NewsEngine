@@ -76,7 +76,14 @@ _SUFFIX_LINK = re.compile(
 _RANGE_LINK = re.compile(r"\s*(?:to|-|vs\.?)\s*", re.I)
 
 
-def _metric(before: str, after: str, has_previous: bool, has_next: bool, is_range: bool) -> str:
+def _prefix_link(gap: str, *, transition: bool = False) -> bool:
+    link = _PREFIX_LINK.fullmatch(gap)
+    return bool(link and (transition or not link["source"]))
+
+
+def _metric(
+    before: str, after: str, *, has_previous: bool, has_next: bool, transition: bool
+) -> str:
     """Bind a label to at most one amount. A prepositional suffix belongs
     to the previous amount even if a comparison with another amount follows.
     A bare label introducing a figure belongs to that next figure instead.
@@ -89,8 +96,7 @@ def _metric(before: str, after: str, has_previous: bool, has_next: bool, is_rang
             if has_previous and _quantity_suffix(before[: label.start()]):
                 continue
             gap = before[label.end() :].strip()
-            link = _PREFIX_LINK.fullmatch(gap)
-            if not link or (link["source"] and not is_range):
+            if not _prefix_link(gap, transition=transition):
                 continue
             if not gap or gap in {":", "="}:
                 direct.add(name)
@@ -101,7 +107,7 @@ def _metric(before: str, after: str, has_previous: bool, has_next: bool, is_rang
             if not _SUFFIX_LINK.fullmatch(gap):
                 continue
             rest = after[label.end() :].strip()
-            if has_next and not _quantity_suffix(gap) and _PREFIX_LINK.fullmatch(rest):
+            if has_next and not _quantity_suffix(gap) and _prefix_link(rest):
                 continue
             if rest and rest[0].isalpha() and not gap.strip():
                 trailing.add(name)
@@ -116,6 +122,25 @@ def _quantity_suffix(gap: str) -> bool:
     return bool(link and link["preposition"])
 
 
+def _transition(before: str, between: str) -> str | None:
+    """Return the optional metric inside a from/to comparison, or None
+    for independent amounts. Only the destination reports a current value.
+    """
+    if not re.search(r"\bfrom\s*$", before, re.I):
+        return None
+    connector = re.search(r"\bto\s*$", between, re.I)
+    if not connector:
+        return None
+    suffix = between[: connector.start()].rstrip()
+    if not suffix:
+        return ""
+    for name, pattern in _METRICS:
+        for label in pattern.finditer(suffix):
+            if label.end() == len(suffix) and _SUFFIX_LINK.fullmatch(suffix[: label.start()]):
+                return name
+    return None
+
+
 def parse_money_metrics(text: str) -> list[tuple[float, str]]:
     """Bind labels to dollar amounts or whole ranges within the headline."""
     amounts = list(_MONEY.finditer(text))
@@ -126,6 +151,11 @@ def parse_money_metrics(text: str) -> list[tuple[float, str]]:
         previous_end = amounts[i - 1].end() if i else 0
         before = text[previous_end : amounts[i].start()]
         i += 1
+        interior = None
+        if i < len(amounts):
+            interior = _transition(before, text[amounts[start].end() : amounts[i].start()])
+            if interior is not None:
+                i += 1
         while i < len(amounts) and _RANGE_LINK.fullmatch(
             text[amounts[i - 1].end() : amounts[i].start()]
         ):
@@ -133,12 +163,19 @@ def parse_money_metrics(text: str) -> list[tuple[float, str]]:
         next_start = amounts[i].start() if i < len(amounts) else len(text)
         after = text[amounts[i - 1].end() : next_start]
         metric = _metric(
-            before, after, has_previous=start > 0, has_next=i < len(amounts), is_range=i - start > 1
+            before,
+            after,
+            has_previous=start > 0,
+            has_next=i < len(amounts),
+            transition=interior is not None,
         )
-        for amount in amounts[start:i]:
+        if interior:
+            metric = interior if not metric or metric == interior else ""
+        for index, amount in enumerate(amounts[start:i]):
             value = float(amount["num"].replace(",", ""))
             unit = (amount["unit"] or "").lower()
-            out.append((round(value * _UNITS.get(unit, 1.0), 2), metric))
+            label = "" if index == 0 and interior is not None else metric
+            out.append((round(value * _UNITS.get(unit, 1.0), 2), label))
     return out
 
 
