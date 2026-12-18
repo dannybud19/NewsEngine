@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, nullcontext
+from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from typing import Any
 
@@ -88,7 +88,11 @@ class EdgarFilings:
         limiter: AbstractAsyncContextManager[Any] | None = None,
     ) -> None:
         self._client = client
-        self.limiter = limiter  # acquired per HTTP request, never per poll [O-60(b)]
+        # One token per outbound HTTP request, never per poll [O-60(b)]. A request hook, not
+        # a wrapper around fetch(): httpx runs it for every hop of a redirect as well.
+        self.limiter = limiter
+        if limiter is not None:
+            client.event_hooks["request"] = [*client.event_hooks["request"], self._take_token]
         self._ua = (user_agent or "").strip() or None
         self._clock = clock
         self.forms = tuple(forms)
@@ -110,39 +114,43 @@ class EdgarFilings:
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    async def _take_token(self, request: httpx.Request) -> None:
+        del request
+        assert self.limiter is not None
+        async with self.limiter:
+            pass
+
     def _headers(self) -> dict[str, str]:
         assert self._ua is not None
         return {"User-Agent": self._ua, "Accept-Encoding": "gzip, deflate"}
 
     # ------------------------------------------------------------ requests
     async def _getcurrent(self, form: str) -> list[FeedEntry]:
-        async with self.limiter or nullcontext():
-            resp = await fetch(
-                self._client,
-                GETCURRENT_URL,
-                params={
-                    "action": "getcurrent",
-                    "type": form,
-                    "company": "",
-                    "dateb": "",
-                    "owner": "include",
-                    "start": "0",
-                    "count": "100",
-                    "output": "atom",
-                },
-                headers=self._headers(),
-                now=self._clock.now(),
-            )
+        resp = await fetch(
+            self._client,
+            GETCURRENT_URL,
+            params={
+                "action": "getcurrent",
+                "type": form,
+                "company": "",
+                "dateb": "",
+                "owner": "include",
+                "start": "0",
+                "count": "100",
+                "output": "atom",
+            },
+            headers=self._headers(),
+            now=self._clock.now(),
+        )
         return list(parse_feed(resp.content))
 
     async def submissions(self, cik: str) -> dict[str, Any]:
-        async with self.limiter or nullcontext():
-            resp = await fetch(
-                self._client,
-                SUBMISSIONS_URL.format(cik=pad_cik(cik)),
-                headers=self._headers(),
-                now=self._clock.now(),
-            )
+        resp = await fetch(
+            self._client,
+            SUBMISSIONS_URL.format(cik=pad_cik(cik)),
+            headers=self._headers(),
+            now=self._clock.now(),
+        )
         try:
             data = resp.json()
         except ValueError as exc:
