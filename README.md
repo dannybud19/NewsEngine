@@ -16,6 +16,7 @@ Status: being built overnight by an orchestrated set of agents. Start here:
 ```
 make install    # .venv with the package and dev tools (uv, pip fallback)
 make check      # lint + typecheck + tests, fully offline
+make check-all  # also run full-day replays, Mongo outage and 60-day retention simulations
 ```
 
 Config lives in `config.toml`; secrets go in `.env` (copy `.env.example`).

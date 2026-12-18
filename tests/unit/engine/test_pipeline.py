@@ -35,6 +35,7 @@ def _pushes(run: fixture_day.DayRun) -> list[tuple[str, str, tuple[str, ...]]]:
     ]
 
 
+@pytest.mark.slow
 async def test_fixture_day_end_to_end() -> None:
     run = await fixture_day.cached_day()
     assert run.misses == 0  # every request the engine made was in the recordings
@@ -98,6 +99,7 @@ def _canon(run: fixture_day.DayRun) -> list[Any]:
     return [events, rows]
 
 
+@pytest.mark.slow
 async def test_fixture_day_deterministic() -> None:
     a = await fixture_day.replay_day(until=et(*D1, 17, 0))
     b = await fixture_day.replay_day(until=et(*D1, 17, 0))

@@ -57,6 +57,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra --strict-markers"
 markers = [
+    "slow: full-day and long-running simulations (make check-all)",
     "integration: may open 127.0.0.1 sockets (run by make test-integration)",
     "mongo: needs a real MongoDB (skipped unless MONGODB_URI is set)",
     "needs_model: needs a downloaded embedding model (skipped offline)",

@@ -34,6 +34,7 @@ async def _stories_of_fixture() -> list[Any]:
     return (await fixture_run()).result.stories
 
 
+@pytest.mark.slow
 async def test_replay_never_calls_network_or_claude(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -77,6 +78,7 @@ async def test_replay_never_calls_network_or_claude(
     assert not result.settings.has_secret("anthropic_api_key")
 
 
+@pytest.mark.slow
 async def test_replay_runs_on_fake_time_only() -> None:
     run = await fixture_run()
     r = run.result
@@ -89,6 +91,7 @@ async def test_replay_runs_on_fake_time_only() -> None:
     assert r.providers == ["finnhub", "alpaca", "finnhub_news"]
 
 
+@pytest.mark.slow
 async def test_outputs_written() -> None:
     run = await fixture_run()
     out = run.out
@@ -156,6 +159,7 @@ async def test_empty_folder_and_missing_days(tmp_path: Path) -> None:
         await run_days([("2026-12-01", tmp_path / "nope")], fixture_day.settings(), None)
 
 
+@pytest.mark.slow
 async def test_multi_day_run_combines_reports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -195,3 +199,13 @@ def test_recording_lines_skip_summaries(tmp_path: Path) -> None:
     shutil.copyfile(FIXTURE_DIR / "alpaca.jsonl.gz", tmp_path / "alpaca.jsonl.gz")
     (tmp_path / "summaries.jsonl").write_text('{"story_id": "s", "story_version": "v"}\n')
     assert len(runner.recording_lines(tmp_path)) == len(load_lines(tmp_path)) - 1
+
+
+async def test_first_alert_in_short_replay() -> None:
+    result = await replay_dir(
+        FIXTURE_DIR, fixture_day.settings(), end=fixture_day.START + timedelta(minutes=30)
+    )
+    assert result.misses == 0
+    assert [
+        (a.kind.value, list(a.tickers)) for a in result.alerts if a.tier.value == "interrupt"
+    ] == [("early_move", ["NVDA"])]

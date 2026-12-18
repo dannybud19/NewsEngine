@@ -169,6 +169,7 @@ def ticks_for(day: datetime, minutes: int) -> list[PriceTick]:
     ]
 
 
+@pytest.mark.slow
 async def test_rollups_before_expiry() -> None:
     """1m bars exist for every tick before ticks expire (14 d); 5m before 1m expire; 1h before
     5m expire; 1d is kept forever."""

@@ -380,6 +380,7 @@ OUTAGE_TO = et(2026, 12, 16, 10, 40)
 ALERT_PATH_TASKS = {"supervised:prices", "supervised:news", "supervised:catch_up"}
 
 
+@pytest.mark.slow
 async def test_one_hour_mongo_outage(tmp_path: Path) -> None:
     """Mongo raises ConnectionFailure for 60 minutes of the fixture day (09:40 to 10:40 ET,
     across the NVDA news + early move). Nothing is lost, the alert path never calls Mongo,
