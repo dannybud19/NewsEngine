@@ -73,7 +73,24 @@ Try the outage path by hand: `docker stop ne-mongo`, watch `/health` go to
 `mongo_degraded` with a growing `outbox_depth` while `/state` and `/alerts` keep answering,
 then `docker start ne-mongo` and watch the depth drain to 0.
 
+### Engine inside Docker
+
+Use Docker Compose 2.24+ for the optional `env_file.required` setting. Inside the engine
+container, `localhost` points to the container itself. For MongoDB published on the laptop,
+set this in the engine's `.env` on Docker Desktop (keep the localhost URI for host commands).
+
+```
+MONGODB_URI=mongodb://host.docker.internal:27017/?directConnection=true
+```
+
+On native Linux, add `host.docker.internal:host-gateway` under the service's `extra_hosts`
+if Docker does not resolve the hostname.
+
 ## 2. Atlas (the real thing)
+
+In Atlas Network Access, check the **IP Access List** for the laptop's current public IP,
+including after a VPN or network change. Atlas can pause an idle free cluster. If it is
+paused, resume it in Atlas and wait for it to become available before running setup.
 
 1. Atlas: create a database user and add your laptop's IP to the access list.
 2. Put the `mongodb+srv://...` string in `.env` as `MONGODB_URI` (never in config.toml).

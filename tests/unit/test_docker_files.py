@@ -116,3 +116,12 @@ def test_env_example_has_no_values_for_secrets() -> None:
         assert name in SECRET_ENV, name
         if name != "SEC_USER_AGENT":  # a placeholder, not a value
             assert value == "", f"{name} must be empty in .env.example"
+
+
+def test_mongo_guide_distinguishes_container_and_host() -> None:
+    guide = (REPO_ROOT / "docs/MONGO.md").read_text()
+    assert "MONGODB_URI=mongodb://localhost:27017/?directConnection=true" in guide
+    assert "MONGODB_URI=mongodb://host.docker.internal:27017/?directConnection=true" in guide
+    assert "Compose 2.24+" in guide  # env_file.required
+    assert "IP Access List" in guide
+    assert "pause" in guide and "resume" in guide
