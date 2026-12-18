@@ -318,3 +318,33 @@ async def test_empty_digest_says_why() -> None:
     body = d.json()
     assert body["items"] == [] and "already pushed" in body["note"]
     await eng.stop()
+
+
+async def test_health_tracks_summary_fallbacks_and_active_embedder() -> None:
+    from newsengine.cluster.embedder import MiniLMEmbedder
+    from newsengine.summarise.base import SummaryRequest
+
+    clock, _, eng = await _running(minutes=1)
+    svc = eng.summary_service
+    async with _client(eng) as client:
+        before = (await client.get("/health")).json()
+        assert before["embedder"] == "hashing"
+        assert before["summariser"]["unsummarised_fallbacks"] == 0
+        eng.clusterer.embedder = MiniLMEmbedder()
+        svc.breaker.trip(retry_after=60)
+        req = SummaryRequest(
+            ticker="NVDA",
+            company="Nvidia",
+            session=Session.REGULAR,
+            as_of=clock.now(),
+            story_id="test",
+            story_version="one",
+        )
+        await svc.summarise(req)
+        after = (await client.get("/health")).json()
+        assert after["embedder"] == "minilm"
+        summary = after["summariser"]
+        assert summary["unsummarised_fallbacks"] == 1
+        assert summary["breaker"] == "open"
+        assert summary["spend_today_usd"] == 0
+    await eng.stop()

@@ -93,18 +93,22 @@ class SummaryService:
         self.hard_timeout_s = hard_timeout_s
         self.disabled_reason = disabled_reason or (None if primary is not None else "no_primary")
         self.api_calls = 0
+        self.unsummarised_fallbacks = 0
         self._pending: dict[Key, asyncio.Task[tuple[SummaryResult | None, tuple[str, ...]]]] = {}
 
     # ------------------------------------------------------------ public
     async def summarise(self, req: SummaryRequest) -> SummaryResult:
         """A reason for ``req`` within ``deadline_s``. Never raises."""
         try:
-            return await self._summarise(req)
+            result = await self._summarise(req)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # last line of defence: an alert must still ship
             _log.exception("summariser_internal_error", story_id=req.story_id)
-            return self.fallback.build(req, errors=(f"internal:{type(exc).__name__}",))
+            result = self.fallback.build(req, errors=(f"internal:{type(exc).__name__}",))
+        if not result.is_model_output:
+            self.unsummarised_fallbacks += 1
+        return result
 
     async def late_result(self, req: SummaryRequest) -> SummaryResult | None:
         """After a deadline miss: wait for the call still running (bounded by the hard timeout)

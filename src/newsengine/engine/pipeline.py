@@ -1152,10 +1152,12 @@ class Engine:
             "providers": providers,
             "tickers": tickers,
             "store": self._store_status(store_ok),
+            "embedder": self.clusterer.embedder.name,
             "summariser": {
                 "enabled": svc.primary is not None and svc.disabled_reason is None,
                 "disabled_reason": svc.disabled_reason,
                 "breaker": svc.breaker.state.value,
+                "unsummarised_fallbacks": svc.unsummarised_fallbacks,
                 "calls_today": None if budget is None else budget.calls_today(),
                 "spend_today_usd": None if budget is None else round(budget.usd_today(), 4),
                 "spend_month_usd": None if budget is None else round(budget.usd_month(), 4),
