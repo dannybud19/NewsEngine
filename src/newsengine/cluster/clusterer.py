@@ -147,6 +147,12 @@ class Clusterer:
         self.cfg = cfg
         self.clock = clock
         self.aliases = {k.upper(): list(v) for k, v in (aliases or {}).items()}
+        self._canon = {
+            name.lower().split()[0]: t.lower()
+            for t, names in self.aliases.items()
+            for name in (t, *names)
+            if name.strip()
+        }
         self._stories: dict[str, _Live] = {}
         self._by_ticker: dict[str, list[str]] = {}
         self._articles: dict[str, Article] = {}
@@ -330,7 +336,10 @@ class Clusterer:
         if key not in self._cparty:
             a = self._articles.get(aid)
             own = [ticker, *self.aliases.get(ticker, [])]
-            self._cparty[key] = counterparty(a.title, own) if a is not None else None
+            other = counterparty(a.title, own) if a is not None else None
+            # another watched company under any of its names is one counterparty:
+            # "Microsoft" and "MSFT", "Google" and "Alphabet"
+            self._cparty[key] = self._canon.get(other, other) if other else None
         return self._cparty[key]
 
     def _classify(self, a: Article) -> None:

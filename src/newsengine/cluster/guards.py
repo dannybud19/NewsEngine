@@ -61,6 +61,8 @@ _METRICS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
     ("eps", _PER_SHARE),
     ("revenue", _TOP_LINE),
 )
+# a comma ends the clause too: in "EPS of $0.81, revenue tops forecasts" the $0.81 is EPS
+_CLAUSE_END = re.compile(r"[;|,]")
 _METRIC_BEFORE: Final[int] = 40  # characters searched before the amount
 _METRIC_AFTER: Final[int] = 20  # and after it ("$0.81 a share")
 
@@ -68,8 +70,8 @@ _METRIC_AFTER: Final[int] = 20  # and after it ("$0.81 a share")
 def _metric(text: str, start: int, end: int) -> str:
     """ "eps", "revenue" or "" for the amount at ``text[start:end]``: the nearest metric word
     in the same clause wins."""
-    before = re.split(r"[;|]", text[max(0, start - _METRIC_BEFORE) : start])[-1]
-    after = re.split(r"[;|]", text[end : end + _METRIC_AFTER])[0]
+    before = _CLAUSE_END.split(text[max(0, start - _METRIC_BEFORE) : start])[-1]
+    after = _CLAUSE_END.split(text[end : end + _METRIC_AFTER])[0]
     best, best_gap = "", _METRIC_BEFORE + _METRIC_AFTER
     for name, pattern in _METRICS:
         for m in pattern.finditer(before):

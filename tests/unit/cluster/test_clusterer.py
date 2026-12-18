@@ -528,3 +528,84 @@ async def test_eps_and_revenue_earnings_headlines_stay_one_story() -> None:
         ),
     )
     assert up.is_new, "a different EPS figure is still a money conflict"
+
+
+# ------------------------------------------------------------ review round 1, findings 5 and 6
+FULL_ALIASES = {
+    "MSFT": ["Microsoft", "Microsoft Corp"],
+    "NVDA": ["Nvidia", "NVIDIA Corp"],
+    "GOOGL": ["Alphabet", "Google"],
+}
+
+
+async def test_deal_merges_when_the_other_watched_company_is_named_by_ticker() -> None:
+    """ "Microsoft" in one headline and "MSFT" in the other are one acquirer: the NVDA side
+    (target) and the MSFT side (acquirer) each stay one story."""
+    clock = FakeClock(T0)
+    cl = Clusterer(
+        InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=FULL_ALIASES
+    )
+    active = make_article("Microsoft to acquire Nvidia for $500 billion", ("MSFT", "NVDA"))
+    passive = make_article(
+        "Nvidia agrees to be acquired by MSFT", ("MSFT", "NVDA"), T0 + M, outlet="cnbc"
+    )
+    await feed(cl, clock, active)
+    ups = await feed(cl, clock, passive)
+    assert [u.is_new for u in ups] == [False, False]
+    (msft,), (nvda,) = cl.stories("MSFT"), cl.stories("NVDA")
+    assert msft.event_type is EventType.MA_ACQUIRER and len(msft.article_ids) == 2
+    assert nvda.event_type is EventType.TAKEOVER_TARGET and len(nvda.article_ids) == 2
+
+
+async def test_deal_merges_when_the_counterparty_has_two_names() -> None:
+    """Google and Alphabet are one counterparty for MSFT, and one target story for GOOGL."""
+    clock = FakeClock(T0)
+    cl = Clusterer(
+        InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=FULL_ALIASES
+    )
+    a = make_article("Microsoft to acquire Google for $2 trillion", ("MSFT", "GOOGL"))
+    b = make_article(
+        "Alphabet agrees to be acquired by Microsoft", ("MSFT", "GOOGL"), T0 + M, outlet="cnbc"
+    )
+    await feed(cl, clock, a)
+    ups = await feed(cl, clock, b)
+    assert [u.is_new for u in ups] == [False, False]
+    (msft,), (googl,) = cl.stories("MSFT"), cl.stories("GOOGL")
+    assert msft.event_type is EventType.MA_ACQUIRER and len(msft.article_ids) == 2
+    assert googl.event_type is EventType.TAKEOVER_TARGET and len(googl.article_ids) == 2
+    # a different target is still a different deal
+    (up,) = await feed(
+        cl, clock, make_article("Microsoft to acquire Zynga", "MSFT", T0 + 2 * M, outlet="wsj")
+    )
+    assert up.is_new
+
+
+async def test_eps_figure_before_a_comma_is_not_read_as_revenue() -> None:
+    """ "EPS of $0.81, revenue tops forecasts": the $0.81 is EPS, so the revenue headline of
+    the same report merges and a different EPS still splits."""
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    first = "Nvidia Q3 earnings beat estimates, EPS of $0.81, revenue tops forecasts"
+    await feed(cl, clock, make_article(first, "NVDA"))
+    (up,) = await feed(
+        cl,
+        clock,
+        make_article(
+            "Nvidia Q3 earnings beat estimates, revenue $35.1 billion",
+            "NVDA",
+            T0 + M,
+            outlet="cnbc",
+        ),
+    )
+    assert not up.is_new and len(cl.stories("NVDA")) == 1
+    (up,) = await feed(
+        cl,
+        clock,
+        make_article(
+            "Nvidia Q3 earnings beat estimates, EPS of $0.62, revenue tops forecasts",
+            "NVDA",
+            T0 + 2 * M,
+            outlet="wsj",
+        ),
+    )
+    assert up.is_new, "a different EPS figure is still a money conflict"

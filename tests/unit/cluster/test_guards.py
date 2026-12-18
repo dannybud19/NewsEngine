@@ -215,3 +215,23 @@ def test_same_metric_and_unlabelled_amounts_still_conflict() -> None:
     # a matching revenue pair does not hide nothing: eps differs but revenue agrees -> merge
     assert hard_conflict(ft("EPS $0.81, revenue $35.1B"), ft("EPS $0.80; revenue $35.1B")) is None
     assert money_conflict([490e6], [600e6])
+
+
+def test_metric_label_stops_at_a_comma() -> None:
+    """Review round 1, finding 6: the nearest metric word must be in the same clause."""
+    assert parse_money_metrics("Nvidia beats, EPS of $0.81, revenue tops forecasts") == [
+        (0.81, "eps")
+    ]
+    assert parse_money_metrics("Nvidia posts $0.81 EPS, $35.1 billion revenue") == [
+        (0.81, "eps"),
+        (35.1e9, "revenue"),
+    ]
+    assert parse_money_metrics("Revenue tops forecasts, Nvidia to pay $0.01 dividend") == [
+        (0.01, "")
+    ]
+    ft = Features.of_text
+    a = ft("Nvidia Q3 earnings beat estimates, EPS of $0.81, revenue tops forecasts")
+    assert hard_conflict(a, ft("Nvidia Q3 earnings beat estimates, revenue $35.1 billion")) is None
+    b = ft("Nvidia Q3 earnings beat estimates, EPS of $0.62, revenue tops forecasts")
+    assert hard_conflict(a, b) == "money"
+    assert hard_conflict(ft(REVENUE), ft("Nvidia Q3 revenue $30.0 billion")) == "money"
