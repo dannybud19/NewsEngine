@@ -82,6 +82,13 @@ def _metric(text: str, start: int, end: int, previous_end: int) -> str:
         for m in pattern.finditer(before):
             if len(before) - m.end() < best_gap:
                 best, best_gap = name, len(before) - m.end()
+    # In "EPS rose to $0.81 Net Sales Rose ...", the second metric starts a new
+    # clause. Prefer the introductory metric unless a conjunction separates it.
+    if best and not re.search(
+        r"\b(?:and|but|while|with|on|as)\b", before[len(before) - best_gap :], re.I
+    ):
+        return best
+    for name, pattern in _METRICS:
         nxt = pattern.search(after)
         if (
             nxt is not None
@@ -240,10 +247,11 @@ _SKIP: Final[frozenset[str]] = frozenset(
 _LEAD_TAGS: Final[frozenset[str]] = frozenset(
     {"exclusive", "update", "breaking", "corrected", "report", "sources", "wrapup", "alert"}
 )
-_PARTY_BOUNDARY = re.compile(
+_PARTY_CONNECTOR = re.compile(
     r"in|for|to|from|as|at|on|after|before|by|amid|with|and|or|of|over|under|"
-    r"following|through|during|via|says|agrees|agreed|set|plans|seeks"
+    r"following|through|during|via"
 )
+_PARTY_VERB = re.compile(r"says|agrees|agreed|set|plans|seeks|to|is|will", re.IGNORECASE)
 
 
 def _cap_key(raw: str) -> str | None:
@@ -260,7 +268,15 @@ def _party_name(words: list[str], index: int, key: str) -> str | None:
     """
     if index + 1 < len(words) and words[index + 1].lower() in {"rival", "competitor", "challenger"}:
         target = _cap_key(words[index + 2]) if index + 2 < len(words) else None
-        if target is None or target in _SKIP or _PARTY_BOUNDARY.fullmatch(target):
+        if target is None or target in _SKIP or _PARTY_VERB.fullmatch(target):
+            return None
+        # A connector starts a phrase. A capitalized name like Via can instead
+        # finish the subject, immediately before "agrees to be acquired".
+        if (
+            _PARTY_CONNECTOR.fullmatch(target)
+            and index + 3 < len(words)
+            and not _PARTY_VERB.fullmatch(words[index + 3])
+        ):
             return None
         return target
     return key

@@ -493,7 +493,24 @@ async def test_passive_headline_for_another_target_stays_split() -> None:
     assert up.is_new and len(cl.stories("MSFT")) == 2
 
 
-@pytest.mark.parametrize("connector", ["In", "For", "After"])
+@pytest.mark.parametrize(
+    "headline",
+    [
+        "Uber Rival Via Agrees to Be Acquired by Alphabet",
+        "Alphabet to acquire Uber rival Via",
+    ],
+)
+async def test_named_rival_at_end_of_subject(headline: str) -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(
+        InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=FULL_ALIASES
+    )
+    await feed(cl, clock, make_article("Alphabet to buy Via", "GOOGL", T0))
+    (up,) = await feed(cl, clock, make_article(headline, "GOOGL", T0 + M))
+    assert not up.is_new and up.story.event_type is EventType.MA_ACQUIRER
+
+
+@pytest.mark.parametrize("connector", ["In", "For", "After", "Via"])
 async def test_unnamed_title_case_rivals_do_not_match(connector: str) -> None:
     clock = FakeClock(T0)
     cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
@@ -528,6 +545,17 @@ async def test_rival_is_not_the_target(headline: str, reverse: bool) -> None:
     (up,) = await feed(cl, clock, make_article("Microsoft to buy Triller", "MSFT", T0 + 2 * M))
     assert not up.is_new
     assert len(cl.stories("MSFT")) == 2
+
+
+@pytest.mark.parametrize("other", ["EPS $0.62", "revenue $21 billion"])
+async def test_following_metric_clause_does_not_steal_label(other: str) -> None:
+    cl, clock = make()
+    prefix = "Nvidia Q3 earnings: "
+    await feed(
+        cl, clock, make_article(prefix + "EPS rose to $0.81 Net Sales Rose to $35 Billion", "NVDA")
+    )
+    (up,) = await feed(cl, clock, make_article(prefix + other, "NVDA", T0 + M))
+    assert up.is_new
 
 
 @pytest.mark.parametrize(
