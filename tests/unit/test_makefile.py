@@ -29,3 +29,28 @@ def test_docker_lint_optional_offline(tmp_path: Path) -> None:
     # An installed linter finding errors must still fail the target.
     (tmp_path / "hadolint").symlink_to("/bin/false")
     assert subprocess.run(args, cwd=REPO_ROOT, env={"PATH": str(tmp_path)}).returncode != 0
+
+
+def test_install_twice_reuses_venv(tmp_path: Path) -> None:
+    uv = tmp_path / "uv"
+    uv.write_text("""#!/bin/sh
+set -eu
+case "$1" in
+    venv)
+        mkdir "$2" "$2/bin"
+        ln -s /bin/true "$2/bin/python"
+        ;;
+    pip)
+        test "$2" = install && test "$3" = --python && test -x "$4"
+        echo "$4"
+        ;;
+    *) exit 1 ;;
+esac
+""")
+    uv.chmod(0o755)
+    venv = tmp_path / ".venv"
+    for _ in range(2):
+        output = subprocess.check_output(
+            ["make", "install", f"UV={uv}", f"VENV={venv}"], cwd=REPO_ROOT, text=True
+        )
+        assert str(venv / "bin/python") in output
