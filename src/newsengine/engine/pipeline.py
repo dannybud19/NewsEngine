@@ -399,6 +399,12 @@ class Engine:
     async def start(self, *, run_children: bool = True) -> None:
         """Serve local state first. Reconcile gates before any polling [D-02, O-38]."""
         self.started_at = self.clock.now()
+        if self.clusterer.embedder.name == "hashing":
+            log.warning(
+                "engine.semantic_clustering_disabled",
+                embedder="hashing",
+                action="For MiniLM install the ml extra or build Docker with --build-arg ML=1",
+            )
         data = self.snapshot.load() if self.snapshot is not None else None
         if data is not None:
             self._restore(data)

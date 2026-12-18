@@ -160,3 +160,19 @@ async def test_summary_sweeper_patches_unsummarised() -> None:
     stored = next(a for a in await eng.store.alerts(limit=10) if a.id == first["id"])
     assert stored.reason_status is ReasonStatus.SUMMARISED and stored.seq == alerts[0].seq
     await eng.stop()
+
+
+async def test_start_warns_about_hashing_even_when_explicitly_selected() -> None:
+    from structlog.testing import capture_logs
+
+    clock = FakeClock(et(*D1, 9, 40))
+    eng = make_engine(clock, FakeMarket(clock))
+    with capture_logs() as logs:
+        await eng.start()
+    assert any(
+        row["log_level"] == "warning"
+        and row.get("embedder") == "hashing"
+        and "ML=1" in row.get("action", "")
+        for row in logs
+    )
+    await eng.stop()
