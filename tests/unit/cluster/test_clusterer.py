@@ -788,6 +788,11 @@ async def test_rival_is_not_the_target(headline: str, reverse: bool) -> None:
         ("EPS rose to $0.81 Revenue Beats Estimates", "EPS"),
         ("revenue rose to $41 billion EPS misses estimates", "revenue"),
         ("EPS was $0.81", "EPS"),
+        ("revenue rose 20% from $30 billion to $36 billion", ""),
+        ("EPS climbed 18.5% from $0.72 to $0.85", "EPS"),
+        ("revenue totals $41 billion", "revenue"),
+        ("$35 billion in revenue was $2 billion above estimates", ""),
+        ("$0.62 in EPS was $0.12 above estimates", ""),
         ("higher EPS from $41 billion revenue this quarter", "revenue"),
         ("higher sales from $0.81 EPS this quarter", "EPS"),
         ("sales shortfall $4 billion", ""),
@@ -818,6 +823,25 @@ async def test_earnings_labels_attach_to_their_figure(phrase, metric, other, rev
         assert up.story.event_type is EventType.EARNINGS
     conflict = metric in {"both", other.split()[0]}
     assert len(cl.stories()) == (2 if conflict else 1)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "phrase, other",
+    [
+        ("revenue rose 20% from $30 billion to $36 billion", "revenue $42 billion"),
+        ("$35 billion in revenue was $2 billion above estimates", "revenue $2 billion"),
+        ("$0.62 in EPS was $0.12 above estimates", "EPS $0.12"),
+    ],
+)
+async def test_metric_names_the_reported_amount(phrase, other, reverse) -> None:
+    cl, clock = make()
+    titles = [f"Nvidia Q3 earnings: {phrase}", f"Nvidia Q3 earnings: {other}"]
+    if reverse:
+        titles.reverse()
+    for i, title in enumerate(titles):
+        await feed(cl, clock, make_article(title, at=T0 + i * M))
+    assert len(cl.stories()) == 2
 
 
 @pytest.mark.parametrize("reverse", [False, True])

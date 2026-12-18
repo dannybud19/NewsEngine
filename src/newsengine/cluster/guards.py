@@ -65,48 +65,55 @@ _METRICS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
 # Bind a label only through a grammatical link to an amount. Free prose
 # between them is context, not evidence of the quantity being reported.
 _PREFIX_LINK = re.compile(
-    r"\s*(?:[:=]|of|at|is|are|was|were|hits?|(?:\w+\s+(?:\d+(?:\.\d+)?%\s+)?)?to)?\s*", re.I
+    r"(?:[:=]|of|at|is|are|was|were|hits?|total(?:s|ed)?|"
+    r"(?:\w+\s+(?:\d+(?:\.\d+)?%\s+)?)?(?:to|(?P<source>from)))?",
+    re.I,
 )
 _SUFFIX_LINK = re.compile(
-    r"\s*(?:(?:in|of)\s+)?(?:(?:adjusted|diluted|basic|non-gaap|gaap|net|total)\s+)*",
+    r"\s*(?:(?P<preposition>in|of)\s+)?(?:(?:adjusted|diluted|basic|non-gaap|gaap|net|total)\s+)*",
     re.I,
 )
 _RANGE_LINK = re.compile(r"\s*(?:to|-|vs\.?)\s*", re.I)
 
 
-def _metric(before: str, after: str, has_next: bool, is_range: bool) -> str:
-    """Consider both neighbours. A label introducing the next figure
-    cannot also be a suffix of this one. Conflicting labels are unknown.
+def _metric(before: str, after: str, has_previous: bool, has_next: bool, is_range: bool) -> str:
+    """Bind a label to at most one amount. A prepositional suffix belongs
+    to the previous amount even if a comparison with another amount follows.
+    A bare label introducing a figure belongs to that next figure instead.
     """
     direct = set()
     linked = set()
     trailing = set()
-    # A source ("from") only introduces the measured quantity when it
-    # gives the start of a range. Otherwise it may describe the cause.
     for name, pattern in _METRICS:
         for label in pattern.finditer(before):
+            if has_previous and _quantity_suffix(before[: label.start()]):
+                continue
             gap = before[label.end() :].strip()
+            link = _PREFIX_LINK.fullmatch(gap)
+            if not link or (link["source"] and not is_range):
+                continue
             if not gap or gap in {":", "="}:
                 direct.add(name)
-            elif _PREFIX_LINK.fullmatch(gap) or (
-                is_range and re.fullmatch(r"(?:\w+ )?from", gap, re.I)
-            ):
+            else:
                 linked.add(name)
         for label in pattern.finditer(after):
             gap = after[: label.start()]
             if not _SUFFIX_LINK.fullmatch(gap):
                 continue
             rest = after[label.end() :].strip()
-            if has_next and _PREFIX_LINK.fullmatch(rest):
+            if has_next and not _quantity_suffix(gap) and _PREFIX_LINK.fullmatch(rest):
                 continue
-            # A bare label followed by prose can start the next clause.
-            # Prefer an explicit link to the left if there is one.
             if rest and rest[0].isalpha() and not gap.strip():
                 trailing.add(name)
             else:
                 direct.add(name)
     labels = direct or linked or trailing
     return labels.pop() if len(labels) == 1 else ""
+
+
+def _quantity_suffix(gap: str) -> bool:
+    link = _SUFFIX_LINK.fullmatch(gap)
+    return bool(link and link["preposition"])
 
 
 def parse_money_metrics(text: str) -> list[tuple[float, str]]:
@@ -125,7 +132,9 @@ def parse_money_metrics(text: str) -> list[tuple[float, str]]:
             i += 1
         next_start = amounts[i].start() if i < len(amounts) else len(text)
         after = text[amounts[i - 1].end() : next_start]
-        metric = _metric(before, after, i < len(amounts), is_range=i - start > 1)
+        metric = _metric(
+            before, after, has_previous=start > 0, has_next=i < len(amounts), is_range=i - start > 1
+        )
         for amount in amounts[start:i]:
             value = float(amount["num"].replace(",", ""))
             unit = (amount["unit"] or "").lower()
