@@ -103,6 +103,8 @@ class Recorder:
         self.clock = clock
         self.provider = provider
         self.kind = kind
+        self._summary_path: Path | None = None
+        self._summary_lines: set[str] = set()
         # longest first, so a secret containing another is replaced whole
         self._secrets = sorted(
             {s for s in secrets if s and len(s) >= _MIN_SECRET_LEN}, key=len, reverse=True
@@ -185,9 +187,19 @@ class Recorder:
         """Apply the same final secret scrub to HTTP and summary recordings."""
         text = self._redact(json.dumps(line, ensure_ascii=False, sort_keys=True))
         path = self.path_for(ts)
+        if self.provider == "summaries":
+            # Index just this day's scrubbed results. A cache hit may follow a restart.
+            if path != self._summary_path:
+                lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+                self._summary_lines = set(lines)
+                self._summary_path = path
+            if text in self._summary_lines:
+                return path
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as fh:
             fh.write(text + "\n")
+        if self.provider == "summaries":
+            self._summary_lines.add(text)
         return path
 
     # ------------------------------------------------------------ httpx hooks

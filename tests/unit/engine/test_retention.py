@@ -291,7 +291,10 @@ async def test_watermark_waits_for_mongo() -> None:
 
 
 @pytest.mark.parametrize("age", [14, 3])
-async def test_engine_prunes_only_expired_raw_recordings(tmp_path: Path, age: int) -> None:
+@pytest.mark.parametrize("record", [True, False])
+async def test_engine_prunes_only_expired_raw_recordings(
+    tmp_path: Path, age: int, record: bool
+) -> None:
     from tests.fakes.market import FakeMarket, engine_settings, make_engine
 
     clock = FakeClock(T0)
@@ -310,10 +313,10 @@ async def test_engine_prunes_only_expired_raw_recordings(tmp_path: Path, age: in
     (expired / "notes.txt").touch()
     (root / "2020-01-01").symlink_to(keep, target_is_directory=True)
     cfg = engine_settings(
-        app={"record": True, "recordings_dir": str(root)},
+        app={"record": record, "recordings_dir": str(root)},
         retention={} if age == 14 else {"recordings_days": age},
     )
-    eng = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    eng = make_engine(clock, FakeMarket(clock), cfg=cfg, state_dir=tmp_path / "state")
     await eng.start()
     await clock.run_until(T0 + timedelta(minutes=1))
     assert sorted(p.name for p in expired.iterdir()) == ["notes.txt", "summaries.jsonl"]

@@ -254,6 +254,17 @@ async def test_late_summary_redacted_and_recording_failure_nonfatal(tmp_path: Pa
     assert result.is_model_output and "<redacted>" in result.reason
     path = day / "summaries.jsonl"
     assert example_contact not in path.read_text()
+    # Repeated hits reuse the late result. Each day's replay still needs its own copy.
+    assert (await eng.summary_service.summarise(req)).is_model_output
+    assert len(path.read_text().splitlines()) == 1
+    tomorrow = T0 + timedelta(days=1)
+    next_req = req.model_copy(update={"as_of": tomorrow})
+    assert (await eng.summary_service.summarise(next_req)).is_model_output
+    assert runner.load_recorded_summaries(tmp_path / tomorrow.date().isoformat()) == {
+        (req.story_id, req.story_version): result
+    }
+    assert (await eng.summary_service.summarise(req)).is_model_output
+    assert len(path.read_text().splitlines()) == 1
     path.unlink()
     path.mkdir()
     fake.delay_s = 0

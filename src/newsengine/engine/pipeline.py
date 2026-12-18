@@ -91,6 +91,7 @@ from newsengine.news.relevance import RelevanceGate
 from newsengine.prices.book import PriceBook, PriceState
 from newsengine.prices.poller import PricePoller
 from newsengine.prices.service import PriceService
+from newsengine.recording.replay import ReplayTransport
 from newsengine.reliability.netgate import NetworkGate
 from newsengine.scheduling import Cadence
 from newsengine.scoring.candidates import AlertCandidate
@@ -168,7 +169,7 @@ class Engine:
         summary_service: SummaryService,
         embedder: Embedder,
         snapshot: Snapshot | None,
-        record: bool = False,
+        prune_recordings: bool = False,
         heartbeat_tick: float = 5.0,
         heartbeat_gap: float = 30.0,
     ) -> None:
@@ -180,7 +181,7 @@ class Engine:
         self.event_log = event_log
         self.providers = providers
         self.snapshot = snapshot
-        self.record = record
+        self.prune_recordings = prune_recordings
         self.symbols = list(settings.symbols)
         self.quiet = QuietHours(settings.quiet_hours)
         self.bus = EventBus(event_log, clock)
@@ -358,7 +359,10 @@ class Engine:
             providers=provs,
             summary_service=service,
             embedder=embedder or make_embedder(settings.clustering),
-            record=record,
+            # Serve mode owns prior recordings even when recording is now off.
+            # Demo and replay must never prune the live directory.
+            prune_recordings=not isinstance(transport, ReplayTransport)
+            and (record or state is not None),
             snapshot=Snapshot(state / SNAPSHOT_FILE, clock) if state is not None else None,
             heartbeat_tick=heartbeat_tick,
         )
@@ -1153,7 +1157,7 @@ class Engine:
                 await self.retention.run(self.clock.now())
             except Exception as exc:
                 log.warning("retention.failed", error=type(exc).__name__, detail=str(exc)[:200])
-            if self.record:
+            if self.prune_recordings:
                 try:
                     self._prune_recordings(self.clock.now().date())
                 except OSError as exc:
