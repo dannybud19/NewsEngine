@@ -705,6 +705,9 @@ class Clusterer:
         restored = self._stories[other_id]
         for m in move[1:]:
             self._join(restored, m, touched, layer="type")
+        # A late copy may split a closed story. Restore its status before
+        # attaching the copy so it cannot extend either activity window.
+        restored.story.status = s.status
         for m in keep + move:
             m.flags = [f for f in m.flags if f != RELAXED_PREFIX + ticker]
             await self.store.upsert_article(m)
@@ -865,8 +868,8 @@ class Clusterer:
                 changed = frozenset(after)
             else:
                 changed = frozenset(k for k, v in after.items() if tc.before.get(k) != v)
-                if tc.late_copy:
-                    changed |= {LATE_COPY_FIELD}
+            if tc.late_copy:
+                changed |= {LATE_COPY_FIELD}
             out.append(
                 StoryUpdate(
                     story=s.model_copy(deep=True),

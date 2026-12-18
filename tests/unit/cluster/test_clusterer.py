@@ -395,6 +395,30 @@ async def test_generic_rewrite_finds_ordinary_story_after_optional_merge(layer, 
     assert stored and stored.syndicated_of == (first.id if layer == "copy" else None)
 
 
+@pytest.mark.parametrize("detached", [True, False])
+async def test_late_copy_preserves_closure_after_optional_merge(detached: bool) -> None:
+    cl, clock = make()
+    snippet = " ".join(f"n{i}" for i in range(90))
+    revenue = make_article("Nvidia Q3 earnings: revenue $35 billion", at=T0, snippet=snippet)
+    eps = make_article("Nvidia Q3 earnings: EPS $0.81", at=T0, outlet="local")
+    for article in [eps, revenue] if detached else [revenue, eps]:
+        await feed(cl, clock, article)
+    clock.advance(25 * 3600)
+    [closed] = await cl.sweep(clock.now())
+    assert closed.status is StoryStatus.CLOSED
+    copy = make_article(
+        "Nvidia brought in $35 billion", at=T0 + 23 * H, outlet="bloomberg", snippet=snippet
+    )
+    updates = await feed(cl, clock, copy)
+    assert sorted(members(cl)) == sorted([[revenue.id, copy.id], [eps.id]])
+    for update in updates:
+        stored = await cl.store.get_story(update.story.id)
+        assert stored and stored.status is StoryStatus.CLOSED
+        assert stored.first_seen == stored.last_seen == T0
+        if copy.id in stored.article_ids:
+            assert LATE_COPY_FIELD in update.changed_fields
+
+
 async def test_load_active_restores_vectors() -> None:
     emb = FixtureEmbedder.from_texts(
         {"nvidia alpha one": [1.0, 0.0], "nvidia beta two": [0.95, 0.05]}
