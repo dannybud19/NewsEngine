@@ -510,6 +510,28 @@ async def test_priced_bid_confirms_the_named_target(reverse: bool) -> None:
     await engine.stop()
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_bid_for_assets_does_not_confirm_a_takeover(reverse: bool) -> None:
+    clock = FakeClock(et(*DAY, 10, 0))
+    engine = make_engine(clock, FakeMarket(clock))
+    await engine.start(run_children=False)
+    await _poll_group(engine, clock, {"NVDA": 100}, 2)
+    pair = [
+        "Nvidia receives a $4 billion buyout offer from Microsoft for its networking division",
+        "Nvidia receives $4B takeover bid from MSFT for its networking unit",
+    ]
+    if reverse:
+        pair.reverse()
+    for title, outlet in zip(pair, ("reuters", "bloomberg"), strict=True):
+        await engine.on_news([make_article(title, "NVDA", clock.now(), outlet=outlet)])
+        clock.advance(60)
+    assert not await bus_events(engine, "alert")
+    assert all(
+        s.event_type is not EventType.TAKEOVER_TARGET for s in engine.clusterer.stories("NVDA")
+    )
+    await engine.stop()
+
+
 async def _poll_group(engine, clock, prices, minutes):
     for _ in range(minutes):
         now = clock.now()

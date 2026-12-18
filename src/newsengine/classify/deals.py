@@ -18,8 +18,9 @@ _BID = (
 _PREDICATE = re.compile(
     r"\b(?:(?:reportedly |is )?(?:in talks |agree[sd]? |plans? |expected |set |seeks? )?"
     r"(?:to |will )?)"
-    r"(?:(?P<passive>(?:be |being |was |is )?(?:acquired|bought|taken over|taken private)(?: by|$)"
-    rf"|receives? {_BID}(?: from|$))"
+    r"(?:(?P<passive>(?:be |being |was |is )?(?:acquired|bought|taken over|taken private)"
+    r"(?: by|(?P<agentless>$))"
+    rf"|(?P<received>receives? {_BID})(?: from|$))"
     r"|(?:acquires?|buys?|purchases?)(?! back)"
     rf"|(?:makes? )?{_BID} for"
     r"|merges? with|acquisition of|takeover of|buyout of)\b",
@@ -98,12 +99,23 @@ def deal(text: str, aliases: Iterable[str]) -> tuple[EventType | None, Party | N
     """
     headline, _ = normalise_title(text, preserve_case=True)
     predicates = list(_PREDICATE.finditer(headline))
+    # An agentless passive inside an apposition can describe the object
+    # of the main verb. A second named acquisition remains ambiguous.
+    if len(predicates) == 2 and predicates[1]["agentless"] is not None:
+        between = headline[predicates[0].end() : predicates[1].start()]
+        if re.search(r", (?:a|an|the) ", between, re.I):
+            predicates.pop()
     if len(predicates) != 1:
         return None, None
     verb = predicates[0]
     own = {alias.lower() for alias in aliases}
     left = _party(headline[: verb.start()], own, subject=True)
-    right = _party(headline[verb.end() :], own, subject=False)
+    obj = headline[verb.end() :]
+    # An offer's recipient is not its target when the bid has its own object.
+    # Only a monetary consideration is unambiguous after "for".
+    if verb["received"] and re.search(r"\bfor (?!\$\s*\d)", obj, re.I):
+        return None, None
+    right = _party(obj, own, subject=False)
     buyer, target = (right, left) if verb["passive"] else (left, right)
     buying = buyer is not None and buyer.name in own
     selling = target is not None and target.name in own

@@ -65,7 +65,7 @@ _METRICS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
 # Bind a label only through a grammatical link to an amount. Free prose
 # between them is context, not evidence of the quantity being reported.
 _PREFIX_LINK = re.compile(
-    r"\s*(?:[:=]|of|at|(?:\w+\s+(?:\d+(?:\.\d+)?%\s+)?)?(?:to|from))?\s*", re.I
+    r"\s*(?:[:=]|of|at|is|are|was|were|hits?|(?:\w+\s+(?:\d+(?:\.\d+)?%\s+)?)?to)?\s*", re.I
 )
 _SUFFIX_LINK = re.compile(
     r"\s*(?:(?:in|of)\s+)?(?:(?:adjusted|diluted|basic|non-gaap|gaap|net|total)\s+)*",
@@ -74,21 +74,23 @@ _SUFFIX_LINK = re.compile(
 _RANGE_LINK = re.compile(r"\s*(?:to|-|vs\.?)\s*", re.I)
 
 
-def _metric(before: str, after: str, has_next: bool) -> str:
+def _metric(before: str, after: str, has_next: bool, is_range: bool) -> str:
     """Consider both neighbours. A label introducing the next figure
     cannot also be a suffix of this one. Conflicting labels are unknown.
     """
     direct = set()
     linked = set()
     trailing = set()
-    ends_clause = not after.strip() or after.lstrip()[0] in ",.;:!?"
+    # A source ("from") only introduces the measured quantity when it
+    # gives the start of a range. Otherwise it may describe the cause.
     for name, pattern in _METRICS:
         for label in pattern.finditer(before):
             gap = before[label.end() :].strip()
             if not gap or gap in {":", "="}:
                 direct.add(name)
-            elif _PREFIX_LINK.fullmatch(gap) or (ends_clause and gap.isalpha()):
-                # Accept a one-word link only when the figure closes the clause.
+            elif _PREFIX_LINK.fullmatch(gap) or (
+                is_range and re.fullmatch(r"(?:\w+ )?from", gap, re.I)
+            ):
                 linked.add(name)
         for label in pattern.finditer(after):
             gap = after[: label.start()]
@@ -123,7 +125,7 @@ def parse_money_metrics(text: str) -> list[tuple[float, str]]:
             i += 1
         next_start = amounts[i].start() if i < len(amounts) else len(text)
         after = text[amounts[i - 1].end() : next_start]
-        metric = _metric(before, after, i < len(amounts))
+        metric = _metric(before, after, i < len(amounts), is_range=i - start > 1)
         for amount in amounts[start:i]:
             value = float(amount["num"].replace(",", ""))
             unit = (amount["unit"] or "").lower()

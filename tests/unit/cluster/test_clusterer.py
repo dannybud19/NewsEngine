@@ -438,6 +438,12 @@ ALIASES = {"MSFT": ["Microsoft"], "NVDA": ["Nvidia"], "AAPL": ["Apple"]}
         ("NVDA", "Nvidia buys Run:ai", "Run:ai to be acquired by NVDA", True),
         ("MSFT", "Microsoft buys Slack", "Microsoft to buy a rival of Slack", False),
         ("MSFT", "Microsoft buys AMD", "Microsoft to acquire AMD from Nvidia", True),
+        (
+            "MSFT",
+            "Microsoft buys Activision, the latest game studio to be acquired",
+            "Activision agrees to be acquired by MSFT",
+            True,
+        ),
         ("MSFT", "Microsoft buys AMD", "Microsoft to acquire AMD from rival Nvidia", True),
         ("MSFT", "Microsoft buys AMD", "Microsoft to acquire Intel from AMD", False),
         (
@@ -782,6 +788,10 @@ async def test_rival_is_not_the_target(headline: str, reverse: bool) -> None:
         ("EPS rose to $0.81 Revenue Beats Estimates", "EPS"),
         ("revenue rose to $41 billion EPS misses estimates", "revenue"),
         ("EPS was $0.81", "EPS"),
+        ("higher EPS from $41 billion revenue this quarter", "revenue"),
+        ("higher sales from $0.81 EPS this quarter", "EPS"),
+        ("sales shortfall $4 billion", ""),
+        ("EPS excludes $0.20", ""),
         ("revenue hit $41 billion", "revenue"),
         ("sales drive $4 billion buyback", ""),
         ("higher sales lead to $0.81 EPS", "EPS"),
