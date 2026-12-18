@@ -348,3 +348,30 @@ async def test_health_tracks_summary_fallbacks_and_active_embedder() -> None:
         assert summary["breaker"] == "open"
         assert summary["spend_today_usd"] == 0
     await eng.stop()
+
+
+async def test_placeholder_edgar_contact_blocks_polling_and_explains_why() -> None:
+    from dotenv import dotenv_values
+
+    from newsengine.cli import enabled_providers
+    from tests.conftest import REPO_ROOT
+
+    ua = dotenv_values(REPO_ROOT / ".env.example")["SEC_USER_AGENT"]
+    assert ua
+    cfg = engine_settings(sec_user_agent=ua, providers={"news": {"primaries": ["edgar"]}})
+    clock = FakeClock(START)
+    market = FakeMarket(clock)
+    eng = make_engine(clock, market, cfg=cfg)
+    await eng.start()
+    await clock.run_until(START + timedelta(minutes=5))
+    async with _client(eng) as client:
+        health = (await client.get("/health")).json()
+    await eng.stop()
+    assert market.requests and not any("sec.gov" in req.url.host for req in market.requests)
+    assert not enabled_providers(cfg)["news"]["edgar"]
+    status = next(p for p in health["providers"] if p["name"] == "edgar")
+    assert not status["enabled"]
+    assert (
+        "SEC_USER_AGENT" in status["disabled_reason"] and "placeholder" in status["disabled_reason"]
+    )
+    assert ua not in str(health)

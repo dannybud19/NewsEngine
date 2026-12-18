@@ -140,6 +140,9 @@ def _replay_source_args(p: argparse.ArgumentParser) -> None:
 # ---------------------------------------------------------------- check-config
 def enabled_providers(settings: Settings) -> dict[str, dict[str, bool]]:
     """Which configured providers can run with the keys present (D-02: missing = off)."""
+    from newsengine.providers.news.edgar import disabled_reason
+
+    ua = settings.sec_user_agent
     has = settings.has_secret
     price = {
         "finnhub": has("finnhub_api_key"),
@@ -147,7 +150,7 @@ def enabled_providers(settings: Settings) -> dict[str, dict[str, bool]]:
         "yfinance": _yfinance_installed(),
     }
     news = {
-        "edgar": has("sec_user_agent"),
+        "edgar": disabled_reason(ua.get_secret_value() if ua else None) is None,
         "ir_rss": any(t.ir_feeds for t in settings.tickers),
         "finnhub_news": has("finnhub_api_key"),
         "massive_news": has("massive_api_key"),

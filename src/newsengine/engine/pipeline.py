@@ -1143,6 +1143,7 @@ class Engine:
                     "name": p.name,
                     "kind": "news_primary",
                     "enabled": bool(p.capabilities),
+                    "disabled_reason": getattr(p, "disabled_reason", None),
                     "last_ok": None if st is None or st.last_success is None else st.last_success,
                     "consecutive_failures": 0 if st is None else st.consecutive_failures,
                     "last_error": None if st is None else st.last_error,
