@@ -732,7 +732,7 @@ class Engine:
         for sym in self.symbols:
             await self.gates.observe_persist(sym, self._states[sym], now, self.store)
         batch = {sym: await self._decisions(sym, now) for sym in self.symbols}
-        order = self.gates.quote_order({sym: rows for sym, (_, rows) in batch.items()}, now)
+        order = sorted(batch, key=lambda sym: self.gates.capped_company_move(batch[sym][1], now))
         for sym in order:
             await self._apply_decisions(sym, now, *batch[sym])
 

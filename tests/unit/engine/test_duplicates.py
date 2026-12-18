@@ -638,7 +638,7 @@ async def test_news_wins_its_own_step(trigger, price, peer_price, news_poll, tic
 
 @pytest.mark.parametrize("order", list(permutations(("NVDA", "MSFT", "AAPL"))))
 @pytest.mark.parametrize("trigger, peer", [(4, 95.5), (3, 96.5)])
-async def test_pending_company_step_precedes_price_group(order, trigger, peer) -> None:
+async def test_pending_company_step_keeps_main_delivery(order, trigger, peer) -> None:
     clock = FakeClock(et(*DAY, 10, 0))
     cfg = engine_settings(price={"trigger_pct": trigger})
     by_symbol = {t.symbol: t for t in cfg.tickers}
@@ -654,9 +654,26 @@ async def test_pending_company_step_precedes_price_group(order, trigger, peer) -
     await engine.on_news([make_article(headline, "AAPL", clock.now())])
     await _poll_group(engine, clock, prices, 4)
     pushes = await bus_events(engine, "alert")
-    [apple] = [p.payload for p in pushes if "AAPL" in p.payload["tickers"]]
-    assert apple["kind"] == "news_and_move" and headline in apple["reason"]
-    assert all("AAPL" not in row.members for row in await engine.store.alerts())
+    [group] = [p.payload for p in pushes if p.payload["kind"] == "market_wide"]
+    digest = await engine.build_digest("wake")
+    # On main a group-first cooldown sends the headline to the digest.
+    # The 4% escalation at the 3% trigger still bypasses that cooldown.
+    if order[0] == "AAPL" or trigger == 3:
+        assert len(pushes) == 2
+        [apple] = [p.payload for p in pushes if p.payload["kind"] == "news_and_move"]
+        assert apple["tickers"] == ["AAPL"] and headline in apple["reason"]
+        assert digest is None or not digest.items
+        if order[0] == "AAPL":
+            assert pushes[0].payload == apple and apple["ladder_level"] == 4
+            assert set(group["members"]) == {"MSFT", "NVDA"}
+        else:
+            assert pushes[0].payload == group and set(group["members"]) == set(order)
+            assert apple["ladder_level"] is None and apple["move_pct"] is None
+    else:
+        assert len(pushes) == 1 and set(group["members"]) == set(order)
+        [apple_item] = digest.items
+        assert apple_item.headline == headline and apple_item.story_id
+        assert apple_item.move_pct is None
     await engine.stop()
 
 

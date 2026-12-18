@@ -574,56 +574,26 @@ class AlertGates:
 
         return GateResult("new", alert, alert.gate_trace)
 
-    def quote_order(self, batch: dict[str, list[AlertCandidate]], now: datetime) -> list[str]:
-        """Resolve competing claims to a grouped step without sorting unrelated alerts."""
-        order = list(batch)
-        # Only reorder when all interrupt candidates compete for one
-        # group. Other news or moves must keep their place in the budget.
-        moves = {}
-        for ticker, rows in batch.items():
-            for row in rows:
-                if row.tier is not Tier.INTERRUPT:
-                    continue
-                if row.ladder_level not in self.group_rungs or row.direction is None:
-                    if self.can_push_individually(row, now):
-                        return order
-                    continue
-                moves[ticker] = row
-        companies = [c for c in moves.values() if c.kind is AlertKind.NEWS_AND_MOVE]
-        price = next((c for c in moves.values() if c.kind is AlertKind.PRICE_ONLY), None)
-        if not companies or price is None or price.direction is None:
-            return order
-        peers = self._peers_with(price.ticker, price.direction, now, price.reference_type)
-        if len(peers) + 1 < self.mw_min or not moves.keys() <= {price.ticker, *peers}:
-            return order
+    def capped_company_move(self, rows: list[AlertCandidate], now: datetime) -> bool:
+        """Only a capped company step may wait for a same-poll group [O-71(f)].
 
-        # Let company headlines claim their step before a group. A capped
-        # headline instead leaves the step on the group [O-71(f)].
-        first = {
-            c.ticker
-            for c in companies
-            if self.will_defer(c, now) or self.can_push_individually(c, now)
-        }
-        capped = {c.ticker for c in companies} - first
-        # Preserve the order of all possible pushes when slots are scarce.
-        slots, _ = self._budget(now)
-        if slots <= len(first):
-            return sorted(order, key=capped.__contains__)
-        return sorted(order, key=lambda tk: (tk in capped, tk not in first))
-
-    def _budget(self, now: datetime) -> tuple[int, int]:
-        """Return remaining ordinary slots and the rolling hour count."""
-        hour = sum(1 for t in self.interrupts if now - t < timedelta(hours=1))
-        return min(self.max_hour - hour, self.max_day - len(self.interrupts)), hour
-
-    def will_defer(self, c: AlertCandidate, now: datetime) -> bool:
-        return c.is_backfill or (self.quiet.is_quiet(now) and not self._breaks_through(c))
-
-    def can_push_individually(self, c: AlertCandidate, now: datetime) -> bool:
-        if c.tier is not Tier.INTERRUPT or self.will_defer(c, now):
+        Preserve watchlist order for every potential push, including a
+        separate news interrupt that can bypass the ladder's cooldown.
+        """
+        if not rows:
             return False
-        tier, _ = self._interrupt_limits(c, now, [])
-        return tier is Tier.INTERRUPT
+        move = rows[0]
+        if (
+            move.kind is not AlertKind.NEWS_AND_MOVE
+            or move.ladder_level not in self.group_rungs
+            or self.quiet.is_quiet(now)
+        ):
+            return False
+        return all(
+            row.tier is not Tier.INTERRUPT
+            or self._interrupt_limits(row, now, [])[0] is not Tier.INTERRUPT
+            for row in rows
+        )
 
     def _interrupt_limits(
         self, c: AlertCandidate, now: datetime, trace: list[str]
@@ -651,8 +621,9 @@ class AlertGates:
 
         # ---- global budget [O-13, O-40, O-49]
         if tier is Tier.INTERRUPT:
-            slots, hour = self._budget(now)
-            if slots <= 0:
+            hour = sum(1 for t in self.interrupts if now - t < timedelta(hours=1))
+            spent = hour >= self.max_hour or len(self.interrupts) >= self.max_day
+            if spent:
                 exempt = c.is_critical_confirmed or self._top_step(c) >= self.exempt_pct
                 if exempt:
                     exempt_used = True
