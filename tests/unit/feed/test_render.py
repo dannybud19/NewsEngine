@@ -222,7 +222,7 @@ async def _no_sleep(_s: float) -> None:
 
 
 async def test_run_down_prints_one_loud_line_then_recovers(eng: Engine) -> None:
-    app_transport = httpx.ASGITransport(app=create_app(eng.settings, engine=eng))
+    app_transport = httpx.ASGITransport(app=create_app(eng.settings, engine=eng, test_mode=True))
     fails = {"left": 3}
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -263,7 +263,7 @@ async def test_run_down_prints_one_loud_line_then_recovers(eng: Engine) -> None:
 async def test_run_resumes_with_last_event_id_and_fetches_digest_on_resync(eng: Engine) -> None:
     for i in range(3):
         await eng.bus.publish("status", {"kind": "test", "n": i})
-    app_transport = httpx.ASGITransport(app=create_app(eng.settings, engine=eng))
+    app_transport = httpx.ASGITransport(app=create_app(eng.settings, engine=eng, test_mode=True))
     seen: list[str | None] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -306,7 +306,7 @@ async def test_run_resumes_with_last_event_id_and_fetches_digest_on_resync(eng: 
 
 async def test_run_fetches_digest_on_resync(eng: Engine) -> None:
     await eng.bus.publish("status", {"kind": "test"})
-    app_transport = httpx.ASGITransport(app=create_app(eng.settings, engine=eng))
+    app_transport = httpx.ASGITransport(app=create_app(eng.settings, engine=eng, test_mode=True))
     paths: list[str] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:

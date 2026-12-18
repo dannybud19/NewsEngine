@@ -16,7 +16,9 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from anyio import BrokenResourceError
 from fastapi import FastAPI
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from newsengine import __version__
 from newsengine.api.routes import router
@@ -29,6 +31,32 @@ from newsengine.store.base import Store
 from newsengine.store.memory import InMemoryStore
 
 
+class StreamDisconnectMiddleware:
+    """FastAPI's SSE producer can outlive its AnyIO receiver during disconnect."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["path"] != "/stream":
+            await self.app(scope, receive, send)
+            return
+        disconnected = False
+
+        async def observe_disconnect() -> Message:
+            nonlocal disconnected
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                disconnected = True
+            return message
+
+        try:
+            await self.app(scope, observe_disconnect, send)
+        except* BrokenResourceError:
+            if not disconnected:
+                raise
+
+
 def create_app(
     settings: Settings,
     *,
@@ -36,6 +64,7 @@ def create_app(
     clock: Clock | None = None,
     store: Store | None = None,
     manage_engine: bool | None = None,
+    test_mode: bool = False,
 ) -> FastAPI:
     manage = engine is None if manage_engine is None else manage_engine
 
@@ -66,6 +95,8 @@ def create_app(
         docs_url="/docs",
         redoc_url=None,
     )
+    app.add_middleware(StreamDisconnectMiddleware)
+    app.state.test_mode = test_mode
     app.state.engine = engine
     app.state.views = Views(engine) if engine is not None else None
     app.state.settings = settings
