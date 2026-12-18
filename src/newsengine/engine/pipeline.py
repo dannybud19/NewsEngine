@@ -148,7 +148,7 @@ def _fingerprint(a: Alert) -> tuple[Any, ...]:
         a.tier,
         a.story_id,
         tuple(a.members),
-        a.ladder_level,
+        a.dedupe_key,  # includes the ladder rung, direction, arm and session day
         a.reason,
         a.reason_status,
         a.corroboration,

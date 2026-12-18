@@ -737,6 +737,35 @@ async def test_overnight_upgrade_uses_current_session(tmp_path: Path, month, day
         assert not await bus_events(engine, "alert", "alert_deferred")
 
 
+@pytest.mark.parametrize("month,day", [(3, 18), (10, 28)])
+async def test_overnight_upgrade_same_rung_survives_memory_restart(tmp_path, month, day) -> None:
+    clock = FakeClock(et(2026, month, day - 1, 16, 5))
+    log = MemoryEventLog()
+    engine = make_engine(clock, FakeMarket(clock), state_dir=tmp_path, event_log=log)
+    await engine.start(run_children=False)
+    await _poll_group(engine, clock, {"MSFT": 100}, 2)
+    await engine.on_news(
+        [make_article("Microsoft Q3 earnings beat forecasts", "MSFT", clock.now())]
+    )
+    await _poll_group(engine, clock, {"MSFT": 104.5}, 6)
+    [first] = await bus_events(engine, "alert_deferred")
+    clock.advance((et(2026, month, day, 4, 1) - clock.now()).total_seconds())
+    await _poll_group(engine, clock, {"MSFT": 105.5}, 7)
+    row = engine.gates.alerts[first.payload["id"]]
+    assert row.session_day == engine.calendar.session_day(clock.now())
+    assert row.price == 105.5 and row.ladder_level == 4
+    await engine.stop()
+
+    engine = make_engine(clock, FakeMarket(clock), state_dir=tmp_path, event_log=log)
+    await engine.start(run_children=False)
+    [saved] = await engine.store.alerts_on(row.session_day)
+    assert saved.id == row.id and saved.price == row.price
+    assert (4, "up", 0) in engine.gates.ladders["MSFT"].fired
+    await _poll_group(engine, clock, {"MSFT": 105.5}, 4)
+    assert len(await bus_events(engine, "alert_deferred", "alert")) == 1
+    await engine.stop()
+
+
 async def test_deferred_upgrade_refused_key_is_not_committed(tmp_path: Path) -> None:
     clock = FakeClock(uk(*DAY, 19, 0))
     async with _restart(tmp_path, FakeMongo(), clock, "collision") as (engine, store):
