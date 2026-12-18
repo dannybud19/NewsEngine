@@ -326,3 +326,44 @@ async def test_run_fetches_digest_on_resync(eng: Engine) -> None:
     assert shown == 1
     assert paths == ["/stream", "/digest"]
     assert "missed too much" in out and "DIGEST" in out
+
+
+async def test_feed_backoff_caps_and_resets_after_recovery() -> None:
+    delays: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if len(delays) == 6:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text="retry: 1000\n\nevent: status\ndata: {}\n\n",
+            )
+        raise httpx.ConnectError("offline", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        shown = await run(console=_console()[0], client=client, max_attempts=9, sleep=sleep)
+    assert shown == 1
+    assert delays == [3, 6, 12, 24, 30, 30, 1, 1, 2]
+
+
+async def test_feed_survives_bad_event_and_digest_json() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/digest":
+            return httpx.Response(200, text="broken")
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="event: alert\ndata: {\n\nevent: resync\ndata: {}\n\n"
+            'event: status\ndata: {"kind":"recovered"}\n\n',
+        )
+
+    console, buf = _console()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        shown = await run(console=console, client=client, max_attempts=1, sleep=_no_sleep)
+    assert shown == 2
+    assert "invalid JSON" in buf.getvalue()
+    assert "could not fetch the digest" in buf.getvalue()
+    assert "recovered" in buf.getvalue()
