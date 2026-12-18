@@ -614,8 +614,15 @@ class Clusterer:
         if self._type(aid, s.ticker) is not s.event_type:
             return None
         if s.event_type is EventType.EARNINGS:
-            metric = self._features[aid].metric
-            return ("earnings", metric == "eps") if metric else None
+            features = self._features[aid]
+            if not features.metric:
+                return None
+            # A leading qualifier can occupy the issuer slot. Match it to
+            # the configured company, or compare literally without aliases.
+            issuer = features.issuer
+            if issuer and self.aliases and self._company_ids.get(issuer) != s.ticker:
+                return None
+            return (s.ticker if self.aliases else issuer, features.metric == "eps")
         if s.event_type in (EventType.MA_ACQUIRER, EventType.TAKEOVER_TARGET):
             return deal_side(self._articles[aid].title, s.ticker, s.event_type, self._company_ids)
         return None

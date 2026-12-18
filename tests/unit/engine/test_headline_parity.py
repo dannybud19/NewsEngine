@@ -296,6 +296,14 @@ QUALIFIED = (
         )
     ]
     + [
+        ("NVDA", qualifier + " Q3 earnings: " + figure, Q3 + other)
+        for qualifier in ("Year-ago", "Expected", "Forecast", "Consensus")
+        for figure, other in (
+            ("EPS $0.25", "revenue $35 billion"),
+            ("revenue $35 billion", "EPS $0.62"),
+        )
+    ]
+    + [
         ("NVDA", Q3 + phrase, EPS)
         for phrase in (
             "insiders disclose $2 million in sales",
@@ -312,6 +320,7 @@ QUALIFIED = (
         for phrase in ("fall short of estimates", "come in below estimates", "miss estimates")
     ]
     + [
+        ("NVDA", Q3 + "year-ago EPS $0.25", Q3 + "revenue $35 billion"),
         ("NVDA", EPS, REVENUE),
         ("NVDA", BEAT + ", EPS $0.81", Q3 + "revenue $35 billion"),
         ("NVDA", BEAT + " as EPS climbs to $0.81 on sales growth", REVENUE),

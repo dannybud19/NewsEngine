@@ -86,7 +86,7 @@ def parse_money_metrics(text: str) -> list[tuple[float, str]]:
 # Match the whole result, including its context. An isolated label inside
 # a longer clause cannot establish what the figure measures [O-64(d)].
 _RESULT = re.compile(
-    r"(?:(?:[A-Z][\w.-]* )?(?:Q[1-4](?: earnings)?|quarterly earnings|earnings)"
+    r"(?:(?:(?P<issuer>[A-Z][\w.-]*) )?(?:Q[1-4](?: earnings)?|quarterly earnings|earnings)"
     r"(?P<before> (?:beats?|tops?|miss(?:es)?) estimates)?(?:[:,] | as | ))?"
     r"(?:(?:adjusted |diluted )?EPS(?: of)? \$|\$ (?:adjusted |diluted )?EPS"
     r"|revenue(?: of)? \$|\$ (?:in )?revenue)"
@@ -95,17 +95,19 @@ _RESULT = re.compile(
 )
 
 
-def _reported_metric(text: str, label: str) -> tuple[str, str]:
+def _reported_metric(text: str, label: str) -> tuple[str, str, str]:
     """Use only a single, directly reported amount and an unambiguous result."""
     match = _RESULT.fullmatch(_MONEY.sub("$", text))
     if not match:
-        return "", ""
+        return "", "", ""
     directions = {
-        "miss" if "miss" in phrase.lower() else "beat" for phrase in match.groups() if phrase
+        "miss" if "miss" in phrase.lower() else "beat"
+        for phrase in (match["before"], match["after"])
+        if phrase
     }
     if len(directions) > 1:
-        return "", ""
-    return label, next(iter(directions), "")
+        return "", "", ""
+    return label, next(iter(directions), ""), (match["issuer"] or "").lower()
 
 
 def money_conflict(
@@ -312,14 +314,15 @@ class Features:
     guidance: str | None = None
     metric: str = ""
     result_direction: str = ""
+    issuer: str = ""
 
     @classmethod
     def of_text(
         cls, text: str, event_type: EventType | None = None, *, roundup: bool = False
     ) -> Features:
         figures = parse_money_metrics(text)
-        metric, result_direction = (
-            _reported_metric(text, figures[0][1]) if len(figures) == 1 else ("", "")
+        metric, result_direction, issuer = (
+            _reported_metric(text, figures[0][1]) if len(figures) == 1 else ("", "", "")
         )
         return cls(
             event_type=event_type,
@@ -327,6 +330,7 @@ class Features:
             money=tuple(value for value, _ in figures),
             metric=metric,
             result_direction=result_direction,
+            issuer=issuer,
             direction=direction(text),
             counterparty=counterparty(text),
             roundup=roundup,
