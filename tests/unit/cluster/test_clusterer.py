@@ -497,6 +497,8 @@ async def test_passive_headline_for_another_target_stays_split() -> None:
     "headline",
     [
         "Uber Rival Via Agrees to Be Acquired by Alphabet",
+        "Uber rival Via plans to be acquired by Alphabet",
+        "Uber rival Via expected to be acquired by Alphabet",
         "Alphabet to acquire Uber rival Via",
     ],
 )

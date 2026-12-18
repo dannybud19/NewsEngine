@@ -262,7 +262,7 @@ def _cap_key(raw: str) -> str | None:
     return re.sub(r"'s$", "", word.lower()) or None
 
 
-def _party_name(words: list[str], index: int, key: str) -> str | None:
+def _party_name(words: list[str], index: int, key: str, *, passive: bool = False) -> str | None:
     """In 'TikTok rival Triller', the first name describes the target.
     An unnamed rival provides no positive evidence of a match.
     """
@@ -270,12 +270,14 @@ def _party_name(words: list[str], index: int, key: str) -> str | None:
         target = _cap_key(words[index + 2]) if index + 2 < len(words) else None
         if target is None or target in _SKIP or _PARTY_VERB.fullmatch(target):
             return None
-        # A name like Via can finish the subject of a passive deal. Require the
-        # complete passive construction, since "After Plans For ..." is a phrase.
-        if _PARTY_CONNECTOR.fullmatch(target):
-            tail = " ".join(words[index + 3 :]).lower()
-            if tail and not re.fullmatch(r"(?:(?:agrees|agreed|set) to be|to be|is|will be)", tail):
-                return None
+        # With an ambiguous name like Via, use the passive construction just
+        # before "acquired by" rather than guessing which verb introduced it.
+        if (
+            _PARTY_CONNECTOR.fullmatch(target)
+            and index + 3 < len(words)
+            and (not passive or words[-1].lower() not in {"be", "is", "was", "being", "been"})
+        ):
+            return None
         return target
     return key
 
@@ -290,7 +292,7 @@ def _subject(text: str, own: frozenset[str]) -> str | None:
         key = _cap_key(re.sub(r"^\d+-", "", raw))  # "UPDATE 2-Activision"
         if key is None or key in _SKIP or key in _LEAD_TAGS or key in own:
             continue
-        return _party_name(words, i, key)
+        return _party_name(words, i, key, passive=True)
     return None
 
 
