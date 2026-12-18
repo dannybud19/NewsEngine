@@ -213,6 +213,7 @@ async def test_snapshot_served_while_mongo_hangs(tmp_path: Path, release: bool) 
             assert next(r["price"] for r in rows if r["symbol"] == "NVDA") == price
             assert (await c.get("/healthz")).status_code == 200
             assert not (await c.get("/health")).json()["store"]["ok"]
+            assert eng.supervisor.status()["outbox"]["running"]
             assert "prices" not in eng.supervisor.status()
             if release:
                 ready.set()

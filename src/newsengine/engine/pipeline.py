@@ -415,7 +415,7 @@ class Engine:
         if isinstance(self.store, DurableStore) and run_children:
             await self.store.init_local()
             self.supervisor.add("heartbeat", self.heartbeat.run)
-            self.supervisor.add("startup", lambda: self._start_durable(data))
+            self.supervisor.add("outbox", lambda: self._run_outbox(data))
             await self.supervisor.start()
             return
         await self.store.init()
@@ -425,11 +425,14 @@ class Engine:
             self._add_children()
             await self.supervisor.start()
 
-    async def _start_durable(self, data: dict[str, Any] | None) -> None:
+    async def _run_outbox(self, data: dict[str, Any] | None) -> None:
+        """The drainer owns Mongo startup. A drainer restart skips reconciliation."""
         assert isinstance(self.store, DurableStore)
-        await self.store.connect()
-        await self._resume(data)
-        self._add_children()
+        if not self.running:
+            await self.store.connect()
+            await self._resume(data)
+            self._add_children()
+        await self.store.run()
 
     async def _resume(self, data: dict[str, Any] | None) -> None:
         now = self.clock.now()
@@ -465,8 +468,6 @@ class Engine:
             sup.add("snapshot", self._snapshot_loop)
         if self.settings.retention.enabled:
             sup.add("retention", self._retention_loop)
-        if isinstance(self.store, DurableStore):
-            sup.add("outbox", self.store.run)
 
     async def stop(self) -> None:
         await self.supervisor.stop()

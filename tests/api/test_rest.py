@@ -285,7 +285,10 @@ async def test_events_endpoint_lists_bus_events(news_engine: Engine) -> None:
     assert gap.status_code == 410
 
 
+@respx.mock(assert_all_called=False)
 async def test_lifespan_builds_and_stops_engine(clean_env: Path) -> None:
+    # Keyless RSS polls can start as soon as the lifespan yields. Keep them offline.
+    respx.route().mock(side_effect=httpx.ConnectError("offline"))
     cfg = Settings(_env_file=None, app={"state_dir": str(clean_env / "state")})  # type: ignore[call-arg]
     app = create_app(cfg, clock=FakeClock(START), store=InMemoryStore())
     async with LifespanManager(app):
