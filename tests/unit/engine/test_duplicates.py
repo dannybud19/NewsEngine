@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from itertools import permutations
 from pathlib import Path
 
 import pytest
@@ -600,6 +601,30 @@ async def test_news_wins_its_own_step(trigger, price, peer_price, news_poll, tic
     await _poll_group(engine, clock, {**prices, ticker: 92 if price < 100 else 108}, 4)
     higher = (await bus_events(engine, "alert"))[-1]
     assert higher.payload["ladder_level"] == 7 and higher.payload["tickers"] == [ticker]
+    await engine.stop()
+
+
+@pytest.mark.parametrize("order", list(permutations(("NVDA", "MSFT", "AAPL"))))
+@pytest.mark.parametrize("trigger, peer", [(4, 95.5), (3, 96.5)])
+async def test_pending_company_step_precedes_price_group(order, trigger, peer) -> None:
+    clock = FakeClock(et(*DAY, 10, 0))
+    cfg = engine_settings(price={"trigger_pct": trigger})
+    by_symbol = {t.symbol: t for t in cfg.tickers}
+    cfg.tickers = [by_symbol[ticker] for ticker in order]
+    engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    await engine.start(run_children=False)
+    assert tuple(engine.symbols) == order
+    prices = {"NVDA": peer, "MSFT": peer, "AAPL": 100.0}
+    await _poll_group(engine, clock, prices, 1)
+    prices["AAPL"] = 94.5
+    await _poll_group(engine, clock, prices, 1)
+    headline = "Apple CEO Tim Cook resigns"
+    await engine.on_news([make_article(headline, "AAPL", clock.now())])
+    await _poll_group(engine, clock, prices, 4)
+    pushes = await bus_events(engine, "alert")
+    [apple] = [p.payload for p in pushes if "AAPL" in p.payload["tickers"]]
+    assert apple["kind"] == "news_and_move" and headline in apple["reason"]
+    assert all("AAPL" not in row.members for row in await engine.store.alerts())
     await engine.stop()
 
 

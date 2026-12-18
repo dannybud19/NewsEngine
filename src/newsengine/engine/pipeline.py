@@ -731,8 +731,25 @@ class Engine:
         self.observe_all(now)
         for sym in self.symbols:
             await self.gates.observe_persist(sym, self._states[sym], now, self.store)
-        for sym in self.symbols:
-            await self.evaluate(sym, now)
+        # Price-only candidates can claim peers before their own gates run.
+        # Give confirmed company moves first use of their step [O-71(f)].
+        batch = {sym: await self._decisions(sym, now) for sym in self.symbols}
+        company = {
+            sym
+            for sym, (_, candidates) in batch.items()
+            if any(
+                c.kind is AlertKind.NEWS_AND_MOVE
+                and c.origin == "ladder"
+                and c.tier is Tier.INTERRUPT
+                and c.ladder_level in self.gates.group_rungs
+                for c in candidates
+            )
+        }
+        order = (
+            sorted(batch, key=lambda sym: (sym not in company, sym)) if company else self.symbols
+        )
+        for sym in order:
+            await self._apply_decisions(sym, now, *batch[sym])
 
     def observe_all(self, now: datetime) -> dict[str, PriceState]:
         self._states = {sym: self.book.state(sym, now) for sym in self.symbols}
@@ -825,22 +842,44 @@ class Engine:
         """The decision table and the gates for one ticker (ARCH 10.2, 10.3)."""
         now = now or self.clock.now()
         ticker = ticker.upper()
+        stories, candidates = await self._decisions(ticker, now)
+        return await self._apply_decisions(
+            ticker, now, stories, candidates, is_backfill=is_backfill, divert=divert
+        )
+
+    async def _decisions(
+        self, ticker: str, now: datetime
+    ) -> tuple[list[Story], list[AlertCandidate]]:
         ps = self.book.state(ticker, now)
         self._states[ticker] = ps
         stories = self.clusterer.stories(ticker)
-        open_ = [s for s in stories if s.status is StoryStatus.OPEN]
-        await self._fill_first_seen(open_)
+        await self._fill_first_seen([s for s in stories if s.status is StoryStatus.OPEN])
+        return stories, self.decider.evaluate(ticker, now, ps, stories)
+
+    async def _apply_decisions(
+        self,
+        ticker: str,
+        now: datetime,
+        stories: list[Story],
+        candidates: list[AlertCandidate],
+        *,
+        is_backfill: bool = False,
+        divert: Divert | None = None,
+    ) -> list[GateResult]:
         by_id = {s.id: s for s in stories}
         out: list[GateResult] = []
-        for c in self.decider.evaluate(ticker, now, ps, stories):
+        for c in candidates:
             if is_backfill:
                 c = c.with_(is_backfill=True)
             if divert is not None and divert(c):
                 continue
             out.append(await self.submit(c, now, by_id.get(c.story_id or "")))
         if self.enrichment is not None and not is_backfill:
-            for s in open_:
-                self.enrichment.submit(s, judge(s, self.settings, stories).n, ps)
+            for s in stories:
+                if s.status is StoryStatus.OPEN:
+                    self.enrichment.submit(
+                        s, judge(s, self.settings, stories).n, self._states[ticker]
+                    )
         return out
 
     async def submit(
