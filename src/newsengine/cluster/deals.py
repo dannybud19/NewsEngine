@@ -40,6 +40,11 @@ def deal_side(
     left, right = match["left"].lower(), match["right"].lower()
     buyer, target = (right, left) if passive else (left, right)
     own, other = (buyer, target) if role is EventType.MA_ACQUIRER else (target, buyer)
-    if names.get(own) != ticker or other not in names or names[other] == ticker:
+    if names.get(own) != ticker or names.get(other) == ticker:
         return None
-    return names[other], passive
+    # A multiword object could equally be a product or shares. Require
+    # a configured identity for that case. Compare an unknown single
+    # name literally on the opposite side of the active/passive pair.
+    if other not in names and " " in other:
+        return None
+    return names.get(other, other), passive

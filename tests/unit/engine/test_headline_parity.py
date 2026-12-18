@@ -106,6 +106,11 @@ MERGES = {
         "Activision agrees to be acquired by Microsoft",
     ): "Microsoft buys Activision",
     (
+        "MSFT",
+        ACTIVISION,
+        "Activision agrees to be acquired by Microsoft",
+    ): "Microsoft buys Activision without a published price",
+    (
         "MSFT NVDA",
         BUY + " for $500 billion",
         "Nvidia agrees to be acquired by Microsoft",
@@ -332,7 +337,7 @@ PAIRS = [
 ]
 
 
-EXTRA_COMPANIES = {"ATVI": "Activision", "EA": "Electronic Arts", "NXT": "Next", "RUN": "Run:ai"}
+EXTRA_COMPANIES = {"EA": "Electronic Arts"}
 
 
 async def outcome(
@@ -352,7 +357,7 @@ async def outcome(
     tickers = symbols.split()
     clock = FakeClock(et(2026, 12, 16, 10, 0))
     cfg = engine_settings()
-    if configured and pair in MERGES:
+    if configured and pair in MERGES and "Electronic Arts" in first:
         cfg.tickers = [
             *cfg.tickers,
             *(TickerConfig(symbol=s, company=name) for s, name in EXTRA_COMPANIES.items()),
@@ -439,12 +444,23 @@ async def test_delivery(pair, reverse):
 
 
 @pytest.mark.parametrize(
-    "pair", [p for p in MERGES if any(n in p[1] for n in EXTRA_COMPANIES.values())]
+    "pair",
+    [
+        p
+        for p in MERGES
+        if any(n in p[1] for n in ("Activision", "Next", "Run:ai", "Electronic Arts"))
+    ],
 )
 @pytest.mark.parametrize("reverse", [False, True])
 async def test_unconfigured_party_follows_ordinary_match(pair, reverse):
     result = await outcome(pair, reverse, configured=False)
-    assert len(result["stories"]) == 2
+    if "Electronic Arts" in pair[1]:
+        assert len(result["stories"]) == 2
+    else:
+        [story] = result["stories"]
+        assert len(story["article_ids"]) == 2
+        assert story["event_type"] == "ma_acquirer"
+        assert story["corroboration"] == "confirmed"
     assert not result["pushes"]
 
 
