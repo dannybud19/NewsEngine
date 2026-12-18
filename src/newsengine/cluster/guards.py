@@ -256,12 +256,10 @@ _PARTY_PREDICATE = re.compile(
     r"expected|reportedly|likely|said|being|now|ready|poised|acquired|bought|gets|eyes|weighs",
     re.IGNORECASE,
 )
-_DEAL_CLAUSE = re.compile(
-    r"(?:for|in|at|with|under)\s+"
-    r"(?:(?:a|an|the|about|roughly|nearly|up to|undisclosed|unspecified|estimated|"
-    r"all[- ](?:cash|stock)|cash[- ]and[- ]stock)\s+)*"
-    r"(?:[$£€\d]|(?:cash|stock|shares|sum|amount|terms|price|deal|bid|transaction|"
-    r"agreement|offer|valuation|talks)\b)",
+_DEAL_TERMS = re.compile(
+    r"[$£€]\s*\d|\b\d+(?:\.\d+)?\s*(?:billion|million|bn|mln)\b|"
+    r"\b(?:cash|stock|shares|fee|sum|amount|terms|price|deal|bid|transaction|"
+    r"agreement|offer|valuation|talks)\b",
     re.IGNORECASE,
 )
 
@@ -282,8 +280,10 @@ def _via_is_name(name: list[str]) -> bool:
         return True
     # A preposition alone is ambiguous ("in house funding", "as yet
     # undisclosed financing"). Require a price or a deal phrase.
-    if _DEAL_CLAUSE.match(" ".join(tail)):
-        return True
+    if tail[0].lower() in {"for", "in", "at", "with", "under"}:
+        # Allow qualifiers like "more than" without crossing into a later clause.
+        clause = _CLAUSE_END.split(" ".join(tail[1:8]), maxsplit=1)[0]
+        return _DEAL_TERMS.search(clause) is not None
     # A passive subject ends immediately before "acquired by" or "bought by".
     return tail[-1].lower() in {"be", "is", "was", "being", "been"} and (
         tail[0].lower() == "to" or _PARTY_PREDICATE.fullmatch(tail[0]) is not None
