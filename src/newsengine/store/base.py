@@ -80,7 +80,7 @@ COMPACT_MODELS: Final[dict[str, type[Article] | type[Story] | type[Alert]]] = {
 }
 
 
-def check_compact(kind: str, unset_fields: Sequence[str]) -> None:
+def check_compact(kind: str, unset_fields: Sequence[str], *, skip_alerted: bool = False) -> None:
     """The input rules every ``compact()`` enforces before touching a row (ValueError):
     a known kind, real optional fields only, and never a forever field [D-12]."""
     model = COMPACT_MODELS.get(kind)
@@ -89,6 +89,8 @@ def check_compact(kind: str, unset_fields: Sequence[str]) -> None:
     forbidden = FOREVER_FIELDS[kind].intersection(unset_fields)
     if forbidden:
         raise ValueError(f"{kind}: {sorted(forbidden)} are kept forever and cannot be unset")
+    if skip_alerted and kind != "stories":
+        raise ValueError("skip_alerted only applies to stories")
     for name in unset_fields:
         field = model.model_fields.get(name)
         if field is None:
@@ -158,5 +160,11 @@ class Store(Protocol):
         to_tier: int,
         older_than: datetime,
         unset_fields: Sequence[str],
-    ) -> int: ...
+        *,
+        skip_alerted: bool = False,
+    ) -> int:
+        """``skip_alerted`` (stories only): leave every story that has an alert row untouched,
+        at its old tier, for a later unconditional step [O-74]."""
+        ...
+
     async def expire(self, now: datetime) -> int: ...  # memory emulates TTL; Mongo no-op

@@ -378,6 +378,7 @@ class DurableStore:
                 data["to_tier"],
                 data["older_than"],
                 data["unset_fields"],
+                skip_alerted=bool(data.get("skip_alerted", False)),
             )
         elif op == "expire":
             await target.expire(data["now"])
@@ -712,10 +713,14 @@ class DurableStore:
         to_tier: int,
         older_than: datetime,
         unset_fields: Sequence[str],
+        *,
+        skip_alerted: bool = False,
     ) -> int:
         """Compacts the hot rows now (the count returned) and queues the same step for
         Mongo, where it runs as one ``update_many`` when the row drains."""
-        n = await self.hot.compact(kind, from_tier, to_tier, older_than, unset_fields)
+        n = await self.hot.compact(
+            kind, from_tier, to_tier, older_than, unset_fields, skip_alerted=skip_alerted
+        )
         self._enqueue(
             kind,
             "compact",
@@ -725,6 +730,7 @@ class DurableStore:
                 "to_tier": to_tier,
                 "older_than": older_than,
                 "unset_fields": list(unset_fields),
+                "skip_alerted": skip_alerted,
             },
         )
         return n

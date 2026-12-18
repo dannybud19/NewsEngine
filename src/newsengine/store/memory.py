@@ -265,6 +265,8 @@ class InMemoryStore:
         to_tier: int,
         older_than: datetime,
         unset_fields: Sequence[str],
+        *,
+        skip_alerted: bool = False,
     ) -> int:
         """Like Mongo ``update_many({tier: from, age < older_than}, {$unset, $set: {tier}})``.
         Unset fields go back to their model default. Forever fields are refused [D-12]."""
@@ -278,6 +280,9 @@ class InMemoryStore:
         forbidden = FOREVER_FIELDS[kind].intersection(unset_fields)
         if forbidden:
             raise ValueError(f"{kind}: {sorted(forbidden)} are kept forever and cannot be unset")
+        if skip_alerted and kind != "stories":
+            raise ValueError("skip_alerted only applies to stories")
+        alerted = {a.story_id for a in self._alerts.values()} if skip_alerted else set()
         resets: dict[str, Any] = {}
         for name in unset_fields:
             field = model.model_fields.get(name)
@@ -292,6 +297,8 @@ class InMemoryStore:
         for doc_id, doc in coll.items():
             if getattr(doc, tier_field) != from_tier or getattr(doc, age_field) >= older_than:
                 continue
+            if doc_id in alerted:
+                continue  # an alerted story keeps its detail until the unconditional step
             data = doc.model_dump()
             data.update(resets)
             data[tier_field] = to_tier

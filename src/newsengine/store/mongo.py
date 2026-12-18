@@ -747,10 +747,21 @@ class MongoStore:
         to_tier: int,
         older_than: datetime,
         unset_fields: Sequence[str],
+        *,
+        skip_alerted: bool = False,
     ) -> int:
         """Unset ``unset_fields`` and move the tier, for rows at ``from_tier`` older than
         ``older_than``. The validators refuse any update that would drop a forever field."""
+        check_compact(kind, unset_fields, skip_alerted=skip_alerted)
         query, update = self.compact_ops(kind, from_tier, to_tier, older_than, unset_fields)
+        if skip_alerted:
+            # "alerted" comes from the alert rows (Story.alerted_tier is never set) [O-74]
+            due = [d["_id"] for d in await self._to_list(self._coll(kind).find(query))]
+            if not due:
+                return 0
+            rows = await self._to_list(self._coll("alerts").find({"story_id": {"$in": due}}))
+            alerted = {r.get("story_id") for r in rows}
+            query = {**query, "_id": {"$in": [i for i in due if i not in alerted]}}
         res = await self._coll(kind).update_many(query, update)
         return int(res.matched_count)
 
