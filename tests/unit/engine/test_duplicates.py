@@ -504,6 +504,28 @@ async def test_bystander_keeps_main_confirmation(other, msft_count, nvda_count, 
     await engine.stop()
 
 
+async def test_deal_with_mixed_voice_anchors_keeps_both_major_reports() -> None:
+    clock = FakeClock(et(*DAY, 10, 0))
+    engine = make_engine(clock, FakeMarket(clock))
+    await engine.start(run_children=False)
+    await _poll_group(engine, clock, {"NVDA": 100}, 2)
+    seed = "Microsoft to acquire Nvidia"
+    headline = "Nvidia agrees to be acquired by Microsoft"
+    for title, outlet in [(seed, "local"), (headline, "reuters")]:
+        await engine.on_news([make_article(title, "NVDA", clock.now(), outlet=outlet)])
+        clock.advance(60)
+    [story] = engine.clusterer.stories("NVDA")
+    assert story.headline == headline and story.corroboration is Corroboration.MULTI_SOURCE
+    assert not await bus_events(engine, "alert")
+    third = "Nvidia to be bought by Microsoft for $500 billion"
+    await engine.on_news([make_article(third, "NVDA", clock.now(), outlet="bloomberg")])
+    [confirmed] = engine.clusterer.stories("NVDA")
+    assert len(confirmed.article_ids) == 3 and confirmed.corroboration is Corroboration.CONFIRMED
+    [push] = await bus_events(engine, "alert")
+    assert push.payload["kind"] == "critical_news" and push.payload["tickers"] == ["NVDA"]
+    await engine.stop()
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 async def test_priced_bid_confirms_the_named_target(reverse: bool) -> None:
     clock = FakeClock(et(*DAY, 10, 0))

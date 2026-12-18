@@ -606,14 +606,19 @@ class Clusterer:
                 continue
             if self._story_conflict(fa, s) is not None:
                 continue
+            opposite = False
             for aid in {s.seed_article_id, s.headline_article_id}:
                 anchor = self._articles.get(aid)
                 if anchor is None or self._type(aid, ticker) is not role:
                     break
-                if deal_side(anchor.title, ticker, role, self._company_ids) != (other, not passive):
+                identified = deal_side(anchor.title, ticker, role, self._company_ids)
+                if identified is None or identified[0] != other:
                     break
+                opposite |= identified[1] != passive
             else:
-                return lv
+                # The displayed headline may already be in the new report's voice.
+                if opposite:
+                    return lv
         return None
 
     # ------------------------------------------------------------ story mutation
