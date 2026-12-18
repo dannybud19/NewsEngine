@@ -175,3 +175,49 @@ async def test_engine_start_survives_unauthorized_mongo() -> None:
     await clock.run_until(et(2026, 12, 16, 9, 50))
     assert (await eng.health())["store"]["mode"] == "mongo"
     await eng.stop()
+
+
+@pytest.mark.parametrize("release", [True, False])
+async def test_snapshot_served_while_mongo_hangs(tmp_path: Path, release: bool) -> None:
+    import asyncio
+
+    import httpx
+    from asgi_lifespan import LifespanManager
+
+    from newsengine.api.app import create_app
+
+    clock = FakeClock(et(2026, 12, 16, 9, 40))
+    first = make_engine(clock, FakeMarket(clock), state_dir=tmp_path)
+    await first.start()
+    await clock.run_until(et(2026, 12, 16, 9, 42))
+    price = first.book.state("NVDA").price
+    assert price is not None
+    await first.stop()
+    entered, ready = asyncio.Event(), asyncio.Event()
+
+    class HangingMongo(InMemoryStore):
+        async def init(self) -> None:
+            entered.set()
+            await ready.wait()
+
+    db = LocalDB(":memory:")
+    store = DurableStore(HangingMongo(), InMemoryStore(), db, clock)
+    eng = make_engine(clock, FakeMarket(clock), store=store, state_dir=tmp_path)
+    app = create_app(eng.settings, engine=eng, manage_engine=True)
+    async with LifespanManager(app, startup_timeout=1, shutdown_timeout=1):
+        await asyncio.wait_for(entered.wait(), 1)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://n"
+        ) as c:
+            rows = (await c.get("/state")).json()
+            assert next(r["price"] for r in rows if r["symbol"] == "NVDA") == price
+            assert (await c.get("/healthz")).status_code == 200
+            assert not (await c.get("/health")).json()["store"]["ok"]
+            assert "prices" not in eng.supervisor.status()
+            if release:
+                ready.set()
+                await clock.run_until(et(2026, 12, 16, 9, 43))
+                assert "prices" in eng.supervisor.status()
+                assert (await c.get("/health")).json()["store"]["ok"]
+    assert not eng.supervisor.started
+    db.close()

@@ -397,13 +397,34 @@ class Engine:
 
     # ================================================================ lifecycle
     async def start(self, *, run_children: bool = True) -> None:
-        """Restore state, rebuild gates [O-38], then start the supervised children."""
-        now = self.clock.now()
-        self.started_at = now
-        await self.store.init()
+        """Serve local state first. Reconcile gates before any polling [D-02, O-38]."""
+        self.started_at = self.clock.now()
         data = self.snapshot.load() if self.snapshot is not None else None
         if data is not None:
-            await self._restore(data)
+            self._restore(data)
+        if isinstance(self.store, DurableStore) and run_children:
+            await self.store.init_local()
+            self.supervisor.add("heartbeat", self.heartbeat.run)
+            self.supervisor.add("startup", lambda: self._start_durable(data))
+            await self.supervisor.start()
+            return
+        await self.store.init()
+        await self._resume(data)
+        if run_children:
+            self.supervisor.add("heartbeat", self.heartbeat.run)
+            self._add_children()
+            await self.supervisor.start()
+
+    async def _start_durable(self, data: dict[str, Any] | None) -> None:
+        assert isinstance(self.store, DurableStore)
+        await self.store.connect()
+        await self._resume(data)
+        self._add_children()
+
+    async def _resume(self, data: dict[str, Any] | None) -> None:
+        now = self.clock.now()
+        if data is not None:
+            await self._restore_rows(data)
         await self._rehydrate_alerts()
         await self._seed_closes(now)
         if self.last_price_poll is None:
@@ -419,13 +440,9 @@ class Engine:
         self._request_catch_up(CatchUp(DigestReason.RESTART, now))
         self.running = True
         log.info("engine.started", tickers=self.symbols, snapshot=data is not None)
-        if run_children:
-            self._add_children()
-            await self.supervisor.start()
 
     def _add_children(self) -> None:
         sup = self.supervisor
-        sup.add("heartbeat", self.heartbeat.run)
         sup.add("prices", self._price_loop)
         sup.add("news", self._news_loop)
         if self.enrichment is not None:
@@ -488,7 +505,7 @@ class Engine:
         self.book = book
         self.price_service.book = book
 
-    async def _restore(self, data: dict[str, Any]) -> None:
+    def _restore(self, data: dict[str, Any]) -> None:
         if data.get("book"):
             self._set_book(
                 PriceBook.from_snapshot(
@@ -497,17 +514,23 @@ class Engine:
             )
         if data.get("gates"):
             self.gates.restore(data["gates"])
-        for raw in data.get("latest") or []:
-            await self.store.set_latest(LatestPrice.model_validate(raw))
-        for raw in data.get("ingest") or []:
-            st = IngestState.model_validate(raw)
-            if await self.store.get_ingest_state(st.key) is None:
-                await self.store.set_ingest_state(st)
         if data.get("last_digest_at"):
             self.last_digest_at = datetime.fromisoformat(str(data["last_digest_at"]))
         if data.get("last_price_poll"):
             self.last_price_poll = datetime.fromisoformat(str(data["last_price_poll"]))
         log.info("engine.snapshot_loaded", saved_at=data.get("saved_at"))
+
+    async def _restore_rows(self, data: dict[str, Any]) -> None:
+        """Use the snapshot only for rows missing after outbox replay and warm-up."""
+        for raw in data.get("latest") or []:
+            price = LatestPrice.model_validate(raw)
+            current = await self.store.latest(price.symbol)
+            if current is None or current.as_of < price.as_of:
+                await self.store.set_latest(price)
+        for raw in data.get("ingest") or []:
+            st = IngestState.model_validate(raw)
+            if await self.store.get_ingest_state(st.key) is None:
+                await self.store.set_ingest_state(st)
 
     async def _rehydrate_alerts(self) -> None:
         """Put back alerts the store lost but the durable event log (or the snapshot) knows,
@@ -1155,7 +1178,7 @@ class Engine:
 
     def alive(self) -> bool:
         """``/healthz``: heartbeat within 3 ticks and the supervisor alive."""
-        return self.running and self.supervisor.alive() and self.heartbeat.healthy()
+        return self.supervisor.alive() and self.heartbeat.healthy()
 
 
 class _ComposerBook:

@@ -209,7 +209,7 @@ class DurableStore:
         """For ``/health``: mode, queue depth and the last remote error (never the URI)."""
         return {
             "mode": self.mode.value,
-            "ok": self.mode is StoreMode.MONGO,
+            "ok": self._remote_ok(),
             "outbox_depth": self.outbox_depth(),
             "dead_letters": self.dead_letters(),
             "degraded_since": self.degraded_since,
@@ -259,17 +259,20 @@ class DurableStore:
 
     # ================================================================ lifecycle
     async def init(self) -> None:
-        """Hot store up at once; then (bounded by ``init_timeout_s``) Mongo's read-only index
-        check and the window warm-up; then the previous run's pending outbox rows on top.
-        Any Mongo trouble here (down, timeout, Unauthorized, a bad document) only means
-        starting degraded with a status event; the drainer retries the connect with backoff
-        until the warm-up succeeds (O-25). Engine.start never fails because of Mongo."""
+        await self.init_local()
+        await self.connect()
+
+    async def init_local(self) -> None:
+        """Serve pending writes immediately. Warm-up only fills gaps in this window."""
         await self.hot.init()
+        await self._replay_pending_into_hot()
+
+    async def connect(self) -> None:
+        """Bound the first warm-up. The drainer retries failures with backoff."""
         try:
             await self._connect()
         except Exception as exc:
             self._degrade(exc)
-        await self._replay_pending_into_hot()
 
     async def _connect(self) -> None:
         """Index check + warm-up; ``_remote_ready`` only once BOTH succeeded, so a failed or
@@ -333,7 +336,8 @@ class DurableStore:
             return
         self._closed = True
         try:
-            await self.drain()
+            if self._remote_ready:  # never restart a cancelled warm-up on shutdown
+                await self.drain()
         except Exception as exc:
             log.warning("store.final_drain_failed", error=type(exc).__name__)
         try:
@@ -344,7 +348,7 @@ class DurableStore:
 
     async def ping(self) -> bool:
         """The store always answers (hot window); ``False`` means Mongo is behind."""
-        return self.mode is StoreMode.MONGO
+        return self._remote_ok()
 
     # ================================================================ outbox
     def _enqueue(self, collection: str, op: str, payload: Any) -> None:
