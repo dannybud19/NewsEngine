@@ -12,6 +12,10 @@ Paused by Danny on Thu 17 Dec 2026, 11:40 UK. Read this first when resuming.
 | Scheduled check-ins | Stopped (none pending) |
 | Consultant reviews | #10, #11 answered; #24 (full system) open, items fed into H1/H2 |
 
+## Continuing on Devin
+
+Paste `docs/devin/PROMPT.md` into a new Devin session. It is self-contained.
+
 ## How to resume
 
 1. `gh api repos/dannybud19/NewsEngine/pulls` to see open PRs (H1 #26, H2 #25). Neither has been independently reviewed yet.
