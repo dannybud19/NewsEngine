@@ -324,3 +324,27 @@ async def test_engine_prunes_only_expired_raw_recordings(
     assert (keep / "edgar.jsonl").exists()
     assert not old.exists()
     await eng.stop()
+
+
+async def test_state_dir_does_not_prune_repository_recordings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.fakes.market import FakeMarket, make_engine
+
+    # Reproduce the repository layout entirely under tmp_path.
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "data" / "recordings"
+    files = []
+    for day in ("2025-03-01", "2026-06-01", "2026-11-20", "2026-12-10", "2026-12-18"):
+        folder = root / day
+        folder.mkdir(parents=True)
+        for name in ("finnhub.jsonl.gz", "summaries.jsonl"):
+            path = folder / name
+            path.write_bytes(b"owner recording")
+            files.append(path)
+    clock = FakeClock(datetime(2026, 12, 17, 15, tzinfo=UTC))
+    eng = make_engine(clock, FakeMarket(clock), state_dir=tmp_path / "state")
+    await eng.start()
+    await clock.run_until(clock.now() + timedelta(minutes=1))
+    await eng.stop()
+    assert all(path.is_file() and path.read_bytes() == b"owner recording" for path in files)

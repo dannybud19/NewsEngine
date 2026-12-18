@@ -19,6 +19,7 @@ import json
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -274,8 +275,14 @@ def make_engine(
     from newsengine.store.memory import InMemoryStore
     from newsengine.summarise import FakeSummariser
 
+    cfg = cfg or engine_settings()
+    # Serve-mode retention runs even with capture off. Keep the default directory
+    # inside the test's temporary state tree, preserving explicit retention fixtures.
+    if state_dir is not None and "recordings_dir" not in cfg.app.model_fields_set:
+        app = cfg.app.model_copy(update={"recordings_dir": str(Path(state_dir) / "recordings")})
+        cfg = cfg.model_copy(update={"app": app})
     return Engine.build(
-        cfg or engine_settings(),
+        cfg,
         clock,
         store if store is not None else InMemoryStore(),
         transport=market.transport,
