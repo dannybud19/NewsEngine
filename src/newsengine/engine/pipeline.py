@@ -734,20 +734,20 @@ class Engine:
         # Price-only candidates can claim peers before their own gates run.
         # Give confirmed company moves first use of their step [O-71(f)].
         batch = {sym: await self._decisions(sym, now) for sym in self.symbols}
-        company = {
-            sym
-            for sym, (_, candidates) in batch.items()
-            if any(
-                c.kind is AlertKind.NEWS_AND_MOVE
-                and c.origin == "ladder"
-                and c.ladder_level in self.gates.group_rungs
-                and (self.gates.will_defer(c, now) or self.gates.can_push_individually(c, now))
-                for c in candidates
-            )
-        }
-        order = (
-            sorted(batch, key=lambda sym: (sym not in company, sym)) if company else self.symbols
-        )
+
+        def priority(sym: str) -> int:
+            for c in batch[sym][1]:
+                if (
+                    c.kind is AlertKind.NEWS_AND_MOVE
+                    and c.origin == "ladder"
+                    and c.ladder_level in self.gates.group_rungs
+                ):
+                    if self.gates.will_defer(c, now) or self.gates.can_push_individually(c, now):
+                        return 0
+                    return 2
+            return 1
+
+        order = sorted(batch, key=priority)
         for sym in order:
             await self._apply_decisions(sym, now, *batch[sym])
 

@@ -32,7 +32,8 @@ O-71(f) market-wide member double alert; O-76 after-hours measured from today's 
 - Investigate false NVDA takeover interrupts on chip or share purchase lists, two bids for Nvidia's networking division, and two headlines about Microsoft buying an Nvidia chip supplier. The existing classifier and singleton match can confirm a takeover of Nvidia even at flat prices.
 - Check deal conflicts before enrichment attaches an article. A Microsoft $40 billion Nvidia bid and an Apple $70 billion bid can confirm one story through the enrichment callback.
 - Distinguish current EPS from comparisons. A matching prior-year EPS or shared revenue can confirm stories with conflicting current EPS.
-- Revisit the ordinary earnings splits for "total revenue was $35 billion", "EPS $0.81 for the quarter" and "EPS $0.81, revenue misses estimates". An EPS rise from $0.62 to $0.81 paired with revenue also stays split.
+- Revisit the ordinary earnings splits for "total revenue was $35 billion", "EPS $0.81 for the quarter" and "EPS $0.81, revenue misses estimates". An EPS rise from $0.62 to $0.81 paired with revenue also stays split. Check adjusted EPS in longer clauses separately from direct "$0.81 adjusted EPS".
+- Check explicit "net sales" and "earnings per share" wording alongside those direct EPS and revenue forms.
 
 ## H2 scope (runtime and ops)
 

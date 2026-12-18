@@ -163,6 +163,27 @@ def test_market_wide_exempt_when_a_member_moved_seven() -> None:
     assert res.alert.tier is Tier.INTERRUPT and res.alert.hourly_cap_exempt
 
 
+def test_individual_step_still_counts_for_group_exemption_and_cooldown() -> None:
+    from tests.fakes.scenarios import bare_gates, price_state, push
+
+    peers: dict[str, PriceState] = {}
+    gates = bare_gates(peers=peers)
+    push(gates, "GOOGL", T - timedelta(minutes=15))
+    apple = push(gates, "AAPL", T - timedelta(minutes=5), move=-4.5)
+    assert apple.alert and apple.alert.tier is Tier.INTERRUPT
+    peers.update({"AAPL": price_state("AAPL", -8.5, T), "MSFT": price_state("MSFT", -3.5, T)})
+    for ticker, state in peers.items():
+        gates.observe(ticker, state, T)
+    group = push(gates, "NVDA", T, move=-4.2).alert
+    assert group and group.kind is AlertKind.MARKET_WIDE
+    assert group.hourly_cap_exempt and group.tier is Tier.INTERRUPT
+    assert group.members == ["NVDA", "MSFT"]
+    rebuilt = bare_gates()
+    rebuilt.rebuild_from_alerts(gates.alerts.values(), group.session_day)
+    for state_after in (gates, rebuilt):
+        assert state_after.last_interrupt["AAPL"] == (group.created_at, group.priority)
+
+
 def test_market_wide_not_exempt_when_members_small() -> None:
     from tests.fakes.scenarios import bare_gates, price_state, push
 

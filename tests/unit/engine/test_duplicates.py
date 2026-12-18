@@ -749,7 +749,10 @@ async def test_news_group_respects_opted_in_quiet_hours_exception() -> None:
     await engine.on_news([make_article("Apple plans new product line", "AAPL", clock.now())])
     await _poll_group(engine, clock, prices, 3)
     [push] = await bus_events(engine, "alert")
-    assert push.payload["kind"] == "market_wide" and push.payload["story_id"] is None
+    assert push.payload["kind"] == "news_and_move" and push.payload["story_id"]
+    assert "Apple plans new product line" in push.payload["reason"]
+    [group] = [a for a in await engine.store.alerts() if a.kind is AlertKind.MARKET_WIDE]
+    assert group.deferred and set(group.members) == {"MSFT", "GOOGL"}
     await engine.stop()
 
 

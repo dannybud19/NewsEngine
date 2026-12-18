@@ -1,0 +1,226 @@
+"""Compare O-71(f) deliveries with main through the real quote, news and wake paths."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+from datetime import timedelta
+from itertools import permutations, product
+from pathlib import Path
+
+import pytest
+
+from newsengine.clock import FakeClock
+from tests.fakes.market import FakeMarket, bus_events, engine_settings, et, make_engine
+from tests.fakes.prices import quote
+from tests.unit.cluster.helpers import make_article
+
+DAY = (2026, 12, 16)
+TICKERS = ("AAPL", "MSFT", "NVDA")
+PRODUCT = "Apple unveils new iPhone lineup"
+CEO = "Apple CEO Tim Cook resigns"
+CASES = list(
+    product(
+        ("critical", "ceo", "product", "none"),
+        ("free", "used", "deferred"),
+        ("below", "at", "later"),
+        (-1, 1),
+        (False, True),  # reversal after a group
+        (False, True),  # quiet
+        permutations(TICKERS),
+    )
+)
+
+
+async def poll_group(engine, clock, prices, minutes, *, backfill=False):
+    for _ in range(minutes):
+        now = clock.now()
+        quotes = [
+            quote(
+                price,
+                now,
+                pc=100,
+                pc_date=engine.book.expected_close(engine.calendar.session_day(now)).date(),
+                ticker=symbol,
+            )
+            for symbol, price in prices.items()
+        ]
+        for q in quotes:
+            engine.book.update(q)
+        if backfill:
+            engine.observe_all(now)
+            for symbol in engine.symbols:
+                engine.gates.observe(symbol, engine.book.state(symbol, now), now)
+                await engine.evaluate(symbol, now, is_backfill=True)
+        else:
+            await engine.on_price_quotes(quotes, now)
+        clock.advance(60)
+
+
+async def outcome(news, cap, peers, sign, reversal, quiet, order):
+    # Seed the opposite move before the close of UK work hours, expiring
+    # its cooldown only for a free reversal. The deferred seed is a backfill.
+    start = et(*DAY, 13 if quiet else 11, 15)
+    clock = FakeClock(start - timedelta(minutes=75 if cap == "free" else 30))
+    cfg = engine_settings()
+    by_symbol = {t.symbol: t for t in cfg.tickers}
+    cfg.tickers = [by_symbol[t] for t in order]
+    engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    await engine.start(run_children=False)
+    flat = dict.fromkeys(order, 100.0)
+    await poll_group(engine, clock, flat, 1)
+    if reversal or cap != "free":
+        prior = (
+            dict.fromkeys(order, 100 - sign * 4.5)
+            if reversal
+            else {**flat, "AAPL": 100 - sign * 4.5}
+        )
+        await poll_group(engine, clock, prior, 4, backfill=cap == "deferred")
+        [seed] = await engine.store.alerts()
+        assert (seed.kind.value == "market_wide") == reversal
+        assert seed.deferred == (cap == "deferred")
+        assert (seed.tier.value == "interrupt") == (cap != "deferred")
+        await poll_group(engine, clock, flat, 3)
+    clock.advance((start - clock.now()).total_seconds())
+    await poll_group(engine, clock, flat, 1)
+    assert engine.gates.quiet.is_quiet(clock.now()) == quiet
+    previous = engine.gates.last_interrupt.get("AAPL")
+    assert bool(previous and clock.now() - previous[0] < timedelta(hours=1)) == (cap == "used")
+    if news == "critical":
+        await engine.on_news(
+            [
+                make_article("Microsoft to acquire Apple for $500 billion", "AAPL", clock.now()),
+                make_article(
+                    "Microsoft agrees to buy Apple", "AAPL", clock.now(), outlet="bloomberg"
+                ),
+            ]
+        )
+        [story] = engine.clusterer.stories("AAPL")
+        assert story.corroboration.value == "confirmed"
+    elif news != "none":
+        await engine.on_news([make_article(CEO if news == "ceo" else PRODUCT, "AAPL", clock.now())])
+    move = 100 + sign * 4.5
+    if peers == "later":
+        await poll_group(engine, clock, {**flat, "AAPL": move}, 4)
+    peer = 100 + sign * {"below": 3.2, "at": 4.0, "later": 4.5}[peers]
+    await poll_group(engine, clock, {**dict.fromkeys(order, peer), "AAPL": move}, 5)
+    digest = await engine.build_digest("wake")
+    rows = {a.id: a for a in await engine.store.alerts()}
+    pushes = [dict(e.payload) for e in await bus_events(engine, "alert")]
+    for push in pushes:
+        # Trace strings describe internal gate decisions. O-76 adds two
+        # fields on this branch, both measured against the fixture's $100.
+        push.pop("gate_trace")
+        if "prev_close_price" in push:
+            assert push.pop("prev_close_price") == 100
+            assert push.pop("move_prev_close_pct") == push["move_pct"]
+    result = {
+        "pushes": pushes,
+        "digest": [
+            dict(
+                item.model_dump(mode="json"),
+                kind=rows[item.alert_id].kind.value,
+                tickers=rows[item.alert_id].tickers,
+                ladder_level=rows[item.alert_id].ladder_level,
+                # Only a ladder or a group has a step direction to compare.
+                direction=(
+                    rows[item.alert_id].direction
+                    if rows[item.alert_id].ladder_level or rows[item.alert_id].members
+                    else None
+                ),
+            )
+            for item in digest.items
+        ],
+    }
+    await engine.stop()
+    return result
+
+
+@pytest.mark.parametrize("news", ["ceo", "product"])
+@pytest.mark.parametrize("sign", [-1, 1])
+async def test_capped_apple_with_subtrigger_peers(news, sign):
+    result = await outcome(news, "used", "below", sign, False, False, TICKERS)
+    first, *later = result["pushes"]
+    assert first["kind"] == "price_only"
+    if news == "ceo":
+        [apple] = later
+        assert apple["kind"] == "news_and_move" and CEO in apple["reason"]
+    else:
+        assert not later
+        assert any(PRODUCT in row["headline"] for row in result["digest"])
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("order", list(permutations(TICKERS)))
+async def test_group_before_company_confirmation(sign, order):
+    clock = FakeClock(et(*DAY, 14, 0))
+    cfg = engine_settings()
+    by_symbol = {t.symbol: t for t in cfg.tickers}
+    cfg.tickers = [by_symbol[t] for t in order]
+    engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    await engine.start(run_children=False)
+    prices = dict.fromkeys(order, 100 + sign * 4.5)
+    await poll_group(engine, clock, {**dict.fromkeys(order, 100), "MSFT": prices["MSFT"]}, 2)
+    await poll_group(engine, clock, prices, 1)
+    [group] = await engine.store.alerts()
+    assert group.deferred and set(group.members) == set(order)
+    await engine.on_news([make_article(PRODUCT, "AAPL", clock.now())])
+    await poll_group(engine, clock, prices, 4)
+    digest = await engine.build_digest("wake")
+    assert not await bus_events(engine, "alert")
+    [headline, move] = digest.items
+    assert headline.headline == PRODUCT and headline.story_id
+    assert headline.move_pct is None
+    assert move.alert_id == group.id and "AAPL" in move.headline and move.move_pct == sign * 4.5
+    await engine.stop()
+
+
+def without_duplicate(result):
+    """All movers count toward group formation. Display an individual step only once."""
+    rows = result["pushes"] + result["digest"]
+    for group in rows:
+        if group["kind"] != "market_wide":
+            continue
+        covered = {
+            row["tickers"][0]
+            for row in rows
+            if row["ladder_level"] == 4 and row["direction"] == group["direction"]
+        }
+        original = group["tickers"]
+        members = [t for t in original if t not in covered]
+        if members == original:
+            continue
+        assert original[0] == members[0]
+        group["tickers"] = members
+        if "members" in group:
+            group["members"] = members
+        for field in ("reason", "headline", "one_line"):
+            if field in group:
+                group[field] = group[field].replace(", ".join(original), ", ".join(members))
+    return result
+
+
+async def differential(record, compare):
+    baseline = json.loads(compare.read_text()) if compare else {}
+    results = {}
+    for case in CASES:
+        key = json.dumps(case)
+        result = await outcome(*case)
+        results[key] = result
+        if compare:
+            assert without_duplicate(baseline[key]) == result, case
+    if record:
+        record.write_text(json.dumps(results, sort_keys=True))
+    else:
+        assert results.keys() == baseline.keys()
+    print(len(results), "grouping cases")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--record", type=Path)
+    action.add_argument("--compare", type=Path)
+    args = parser.parse_args()
+    asyncio.run(differential(args.record, args.compare))
