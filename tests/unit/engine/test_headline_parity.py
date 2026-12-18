@@ -130,21 +130,9 @@ MERGES = {
         BEAT + ", EPS of $0.81, revenue tops forecasts",
         BEAT + ", revenue $35.1 billion",
     ): "EPS of $0.81 vs revenue $35.1 billion",
-    (
-        "NVDA",
-        BEAT + " as EPS climbs to $0.81 on sales growth",
-        REVENUE,
-    ): "EPS climbs to $0.81 vs revenue $35 billion",
-    (
-        "NVDA",
-        BEAT + " as strong sales drive $0.81 EPS",
-        REVENUE,
-    ): "$0.81 EPS vs revenue $35 billion",
-    (
-        "NVDA",
-        BEAT + " as revenue growth lifts earnings to $0.81 a share",
-        REVENUE,
-    ): "$0.81 a share vs revenue $35 billion",
+    ("NVDA", Q3 + "EPS $0.81", Q3 + "revenue of $35 billion"): "EPS vs revenue of",
+    ("NVDA", Q3 + "$0.81 EPS", Q3 + "$35 billion in revenue"): "EPS vs in revenue",
+    ("NVDA", Q3 + "EPS of $0.81", Q3 + "revenue $35 billion"): "EPS of vs revenue",
     (
         "NVDA",
         Q3 + "adjusted EPS $0.81",
@@ -280,7 +268,59 @@ BYSTANDERS = [
     "Microsoft to acquire AMD, beating rival Nvidia",
     "AMD to be acquired by Nvidia rival Microsoft",
 ]
+QUALIFIED = (
+    [
+        ("NVDA", Q3 + template.format(figure), Q3 + other)
+        for figure, other in (
+            ("EPS $0.72", "revenue $35 billion"),
+            ("$0.72 EPS", "revenue $35 billion"),
+            ("revenue $35 billion", "EPS $0.62"),
+            ("$35 billion in revenue", "EPS $0.62"),
+        )
+        for template in (
+            "Wall Street expects {}",
+            "year-ago {}",
+            "forecast {}",
+            "analysts estimate {}",
+            "expected {}",
+            "{} last year",
+            "{} forecast",
+            "{}, according to analyst estimates",
+            "{} below expectations",
+            "{} in prior quarter",
+        )
+    ]
+    + [
+        ("NVDA", Q3 + phrase, EPS)
+        for phrase in (
+            "insiders disclose $2 million in sales",
+            "shortfall of $2 billion in sales",
+            "executives report $2 billion in share sales",
+            "insiders report $2 million in stock sales",
+            "$2 billion in sales below estimates",
+            "shortfall of $2 billion in revenue",
+            "loss on $2 billion revenue",
+        )
+    ]
+    + [
+        ("NVDA", "Nvidia Q3 earnings " + phrase + ", EPS $0.62", REVENUE)
+        for phrase in ("fall short of estimates", "come in below estimates", "miss estimates")
+    ]
+    + [
+        ("NVDA", EPS, REVENUE),
+        ("NVDA", BEAT + ", EPS $0.81", Q3 + "revenue $35 billion"),
+        ("NVDA", BEAT + " as EPS climbs to $0.81 on sales growth", REVENUE),
+        ("NVDA", BEAT + " as strong sales drive $0.81 EPS", REVENUE),
+        ("NVDA", BEAT + " as revenue growth lifts earnings to $0.81 a share", REVENUE),
+        ("NVDA", Q3 + "total revenue was $35 billion", EPS),
+        ("NVDA", Q3 + "EPS $0.81 for the quarter", Q3 + "revenue $35 billion"),
+        ("NVDA", Q3 + "EPS $0.81, revenue misses estimates", Q3 + "revenue $35 billion"),
+    ]
+)
+
+
 PAIRS = [
+    *QUALIFIED,
     *INTERRUPT,
     CHIPS,
     *SPLIT,
@@ -377,7 +417,7 @@ async def outcome(
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("pair", [*INTERRUPT, *SPLIT, INTERVAL, *MERGES])
+@pytest.mark.parametrize("pair", [*INTERRUPT, *SPLIT, *QUALIFIED, INTERVAL, *MERGES])
 async def test_delivery(pair, reverse):
     result = await outcome(pair, reverse)
     stories = result["stories"]
@@ -387,7 +427,7 @@ async def test_delivery(pair, reverse):
         assert story["corroboration"] == "confirmed"
         [push] = result["pushes"]
         assert push["kind"] == "critical_news"
-    elif pair in SPLIT:
+    elif pair in SPLIT or pair in QUALIFIED:
         assert len(stories) == 2 and not result["pushes"]
         if all(s["event_type"] == "earnings" for s in stories):
             assert len(result["digest"]) == 2

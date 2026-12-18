@@ -63,42 +63,49 @@ def _amount(m: re.Match[str]) -> float:
     return round(value * _UNITS.get(unit, 1.0), 2)
 
 
-# A single reported figure with a directly attached label [O-64(d)].
-# A competing label, another amount or an indirect reference leaves the
-# ordinary comparison in charge.
-_LABEL = (
-    r"(?P<eps>(?:adjusted |diluted )?(?:eps|earnings per share))"
-    r"|(?P<revenue>revenue|(?:net )?sales)"
-)
-_BEFORE = re.compile(
-    rf"\b(?:{_LABEL})(?: (?:of|was|hit|totals|(?:climbs?|rose|rises?) to))?[: ]+$", re.I
-)
-_AFTER = re.compile(rf"^ (?:in )?(?:{_LABEL}|(?P<share>(?:a|per) share))\b", re.I)
-_EARNED = re.compile(r"\b(?:earns?|earned|earnings(?: to)?) $", re.I)
-_END_LABEL = re.compile(r"^(?:$|[.,;:]| (?:this|on|as|beats?|tops?)\b)", re.I)
-# Only a standalone revenue clause establishes the company's reported total.
-_TOTAL = re.compile(r"(?:^|[,;:]|\b(?:q[1-4]|earnings|as|reports?|posts?|share on))\s*$", re.I)
-_MISS = re.compile(r"\bmiss(?:ed|es)?\b", re.I)
+# Keep amount labelling separate from evidence for an optional join.
+# Multi-figure titles still use all their amounts in the ordinary guard.
+_LABEL = r"(?P<eps>(?:adjusted |diluted )?eps)|(?P<revenue>revenue|(?:net )?sales)"
+_BEFORE = re.compile(rf"\b(?:{_LABEL})(?: of)? $", re.I)
+_AFTER = re.compile(rf"^ (?:in )?(?:{_LABEL}|(?P<share>a share))\b", re.I)
 
 
 def parse_money_metrics(text: str) -> list[tuple[float, str]]:
     result = []
     for match in _MONEY.finditer(text):
         left, right = text[: match.start()], text[match.end() :]
-        before, after = _BEFORE.search(left), _AFTER.match(right)
-        labels = {"revenue" if m["revenue"] else "eps" for m in (before, after) if m}
-        if before and before["revenue"] and not _TOTAL.search(left[: before.start()]):
-            labels.clear()
-        if before and not after and not _END_LABEL.match(right):
-            labels.clear()
-        # A per-share dividend and a revenue shortfall are not reported EPS/revenue.
-        if after and (
-            not _END_LABEL.match(right[after.end() :])
-            or (after["share"] and not _EARNED.search(left))
-        ):
-            labels.clear()
+        labels = {
+            "revenue" if m["revenue"] else "eps"
+            for m in (_BEFORE.search(left), _AFTER.match(right))
+            if m
+        }
         result.append((_amount(match), labels.pop() if len(labels) == 1 else ""))
     return result
+
+
+# Match the whole result, including its context. An isolated label inside
+# a longer clause cannot establish what the figure measures [O-64(d)].
+_RESULT = re.compile(
+    r"(?:(?:[A-Z][\w.-]* )?(?:Q[1-4](?: earnings)?|quarterly earnings|earnings)"
+    r"(?P<before> (?:beats?|tops?|miss(?:es)?) estimates)?(?:[:,] | as | ))?"
+    r"(?:(?:adjusted |diluted )?EPS(?: of)? \$|\$ (?:adjusted |diluted )?EPS"
+    r"|revenue(?: of)? \$|\$ (?:in )?revenue)"
+    r"(?P<after> (?:beats?|tops?|miss(?:es)?) estimates|, revenue tops forecasts)?\.?",
+    re.I,
+)
+
+
+def _reported_metric(text: str, label: str) -> tuple[str, str]:
+    """Use only a single, directly reported amount and an unambiguous result."""
+    match = _RESULT.fullmatch(_MONEY.sub("$", text))
+    if not match:
+        return "", ""
+    directions = {
+        "miss" if "miss" in phrase.lower() else "beat" for phrase in match.groups() if phrase
+    }
+    if len(directions) > 1:
+        return "", ""
+    return label, next(iter(directions), "")
 
 
 def money_conflict(
@@ -304,17 +311,22 @@ class Features:
     roles: frozenset[str] = frozenset()
     guidance: str | None = None
     metric: str = ""
+    result_direction: str = ""
 
     @classmethod
     def of_text(
         cls, text: str, event_type: EventType | None = None, *, roundup: bool = False
     ) -> Features:
         figures = parse_money_metrics(text)
+        metric, result_direction = (
+            _reported_metric(text, figures[0][1]) if len(figures) == 1 else ("", "")
+        )
         return cls(
             event_type=event_type,
             periods=fiscal_periods(text),
             money=tuple(value for value, _ in figures),
-            metric=figures[0][1] if len(figures) == 1 and not _MISS.search(text) else "",
+            metric=metric,
+            result_direction=result_direction,
             direction=direction(text),
             counterparty=counterparty(text),
             roundup=roundup,
@@ -354,7 +366,8 @@ def hard_conflict(
         fa.metric,
         fb.metric,
     } == {"eps", "revenue"}
-    if not (cross_metric and unlike_metrics) and money_conflict(fa.money, fb.money, money_tol):
+    allow_pair = cross_metric and unlike_metrics and fa.result_direction == fb.result_direction
+    if not allow_pair and money_conflict(fa.money, fb.money, money_tol):
         return "money"
     if fa.direction and fb.direction and fa.direction is not fb.direction:
         return "direction"
