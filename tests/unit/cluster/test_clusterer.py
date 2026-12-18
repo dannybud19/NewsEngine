@@ -334,6 +334,39 @@ async def test_load_active_after_restart() -> None:
     assert await cl2.load_active(clock2.now()) == 1  # idempotent
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_relaxed_members_survive_reload_and_restore_ordinary_matches(reverse):
+    store = InMemoryStore()
+    cl, clock = make(store=store)
+    prefix = "Nvidia Q3 earnings: "
+    revenue = make_article(prefix + "revenue $35 billion", at=T0)
+    eps = make_article(prefix + "EPS $0.81", at=T0, outlet="local")
+    for item in [eps, revenue] if reverse else [revenue, eps]:
+        await feed(cl, clock, item)
+    restored, clock = make(store=store)
+    assert await restored.load_active(clock.now()) == 1
+    later = make_article(prefix + "EPS $0.62, revenue $35 billion", at=T0 + M, outlet="bloomberg")
+    await feed(restored, clock, later)
+    again, clock = make(store=store)
+    assert await again.load_active(clock.now()) == 2
+    by_id = {s.id: s.article_ids for s in again.stories()}
+    assert sorted(by_id.values()) == sorted([[revenue.id, later.id], [eps.id]])
+    articles = await store.recent_articles("NVDA", T0)
+    assert len(articles) == 3
+    assert all(a.id in by_id[a.story_ids["NVDA"]] for a in articles)
+
+
+async def test_relaxed_earnings_enrichment_checks_every_member():
+    cl, clock = make()
+    prefix = "Nvidia Q3 earnings: "
+    revenue = make_article(prefix + "revenue $35 billion", at=T0)
+    eps = make_article(prefix + "EPS $0.81", at=T0 + M, outlet="local")
+    [merged] = await feed(cl, clock, revenue, eps)
+    later = make_article(prefix + "EPS $0.62, revenue $35 billion", at=T0, outlet="bloomberg")
+    await cl.attach(merged.story.id, [later])
+    assert sorted(s.article_ids for s in cl.stories()) == sorted([[revenue.id, later.id], [eps.id]])
+
+
 async def test_load_active_restores_vectors() -> None:
     emb = FixtureEmbedder.from_texts(
         {"nvidia alpha one": [1.0, 0.0], "nvidia beta two": [0.95, 0.05]}
@@ -628,6 +661,19 @@ async def test_active_and_passive_merge_keeps_per_ticker_roles() -> None:
     (msft,), (nvda,) = cl.stories("MSFT"), cl.stories("NVDA")
     assert msft.event_type is EventType.MA_ACQUIRER and len(msft.article_ids) == 2
     assert nvda.event_type is EventType.TAKEOVER_TARGET and len(nvda.article_ids) == 2
+
+
+async def test_opposite_voice_cannot_extend_an_already_conflicting_story():
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    seed = "Microsoft to acquire Nvidia"
+    for i, title in enumerate((seed, seed + " for $40 billion", seed + " for $70 billion")):
+        await feed(cl, clock, make_article(title, at=T0 + i * M))
+    [ordinary] = cl.stories()
+    assert len(ordinary.article_ids) == 3
+    passive = make_article("Nvidia to be bought by Microsoft", at=T0 + 3 * M, outlet="bloomberg")
+    [update] = await feed(cl, clock, passive)
+    assert update.is_new
 
 
 async def test_passive_headline_for_another_target_stays_split() -> None:

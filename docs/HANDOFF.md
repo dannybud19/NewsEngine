@@ -29,7 +29,7 @@ O-71(f) market-wide member double alert; O-76 after-hours measured from today's 
 
 ### Alert-quality follow-ups from baseline comparisons
 
-- Investigate false NVDA takeover interrupts on two chip or share purchase lists, division bids, and bystander references. The existing classifier and singleton match can confirm those reports even at flat prices.
+- Investigate false NVDA takeover interrupts on chip or share purchase lists, two bids for Nvidia's networking division, and two headlines about Microsoft buying an Nvidia chip supplier. The existing classifier and singleton match can confirm a takeover of Nvidia even at flat prices.
 - Check deal conflicts before enrichment attaches an article. A Microsoft $40 billion Nvidia bid and an Apple $70 billion bid can confirm one story through the enrichment callback.
 - Distinguish current EPS from comparisons. A matching prior-year EPS or shared revenue can confirm stories with conflicting current EPS.
 

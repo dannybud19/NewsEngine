@@ -6,6 +6,8 @@ The pytest cases also check delivery without requiring git history.
 import argparse
 import asyncio
 import json
+from datetime import timedelta
+from itertools import permutations
 from pathlib import Path
 
 import pytest
@@ -210,6 +212,11 @@ FALLBACK = (
         ("NVDA", "Nvidia buys AMD chips", "AMD to be bought by NVDA"),
         (
             "NVDA",
+            "Microsoft to acquire Nvidia chip supplier",
+            "Microsoft to buy Nvidia chip supplier",
+        ),
+        (
+            "NVDA",
             "Microsoft to acquire Nvidia, AMD shares",
             "Microsoft to buy Nvidia, Intel shares",
         ),
@@ -288,7 +295,9 @@ PAIRS = [
 EXTRA_COMPANIES = {"ATVI": "Activision", "EA": "Electronic Arts", "NXT": "Next", "RUN": "Run:ai"}
 
 
-async def outcome(pair, reverse, *, enrich=False, configured=True):
+async def outcome(
+    pair, reverse, *, enrich=False, configured=True, triple=None, order=None, middle="local"
+):
     symbols, first, second = pair
     if reverse:
         first, second = second, first
@@ -318,11 +327,21 @@ async def outcome(pair, reverse, *, enrich=False, configured=True):
             on_result=engine._on_enriched,
         )
     types = []
-    for title, outlet in ((first, "reuters"), (second, "bloomberg")):
+    reports = [(first, "reuters"), (second, "bloomberg")]
+    if triple:
+        reports = [(triple[i], ("reuters", middle, "bloomberg")[i]) for i in order]
+    ids = {}
+    for title, outlet in reports:
         if enrich and outlet == "bloomberg":
             assert await engine.enrichment.run_once() == 1
         else:
-            article = make_article(title, tickers, clock.now(), outlet=outlet)
+            delay = timedelta()
+            if triple and outlet == "reuters" and order[:2] == (1, 0):
+                delay = timedelta(minutes=1)
+            article = make_article(
+                title, tickers, clock.now() - delay, outlet=outlet, seen_after=delay
+            )
+            ids[article.id] = title
             await engine.on_news([article])
             types.append([engine.clusterer._type(article.id, ticker) for ticker in tickers])
         clock.advance(60)
@@ -335,6 +354,9 @@ async def outcome(pair, reverse, *, enrich=False, configured=True):
         "digest": [item.model_dump(mode="json") for item in digest.items],
     }
     await engine.stop()
+    if triple:
+        for story in result["stories"]:
+            story["titles"] = sorted(ids[aid] for aid in story["article_ids"])
     return result
 
 
@@ -370,6 +392,187 @@ async def test_unconfigured_party_follows_ordinary_match(pair, reverse):
     assert not result["pushes"]
 
 
+PASSIVE_40 = "Nvidia agrees to be acquired by Microsoft for $40 billion"
+PASSIVE_70 = "Nvidia to be bought by Microsoft for $70 billion"
+REV = Q3 + "revenue $35 billion"
+CURRENT = Q3 + "EPS $0.81"
+ORDERS = list(permutations(range(3)))
+# Title positions fix outlet identity (Reuters, local, Bloomberg). Each entry
+# specifies the only permitted links across otherwise distinct main stories.
+TRIPLES = [
+    (("NVDA", BUY, PASSIVE_40), (BUY, PASSIVE_40, PASSIVE_70), [(0, 1), (0, 2)]),
+    *[
+        (("NVDA", BUY, PASSIVE_40), (PASSIVE_40, BUY, followup), [(0, 1)])
+        for followup in (
+            "Nvidia to be acquired by Microsoft in $40B deal",
+            "Nvidia to be acquired by Microsoft, sources say",
+        )
+    ],
+    (("NVDA", REV, CURRENT), (REV, CURRENT, EPS + ", revenue $35 billion"), [(0, 1)]),
+    (("NVDA", REV, CURRENT), (REV, CURRENT, Q3 + "revenue $35 billion and EPS $0.62"), [(0, 1)]),
+    (
+        ("NVDA", REV, CURRENT),
+        (
+            BEAT + ", revenue $35.1 billion",
+            BEAT + ", EPS of $0.81",
+            BEAT + ", EPS of $0.65, revenue $35.1 billion",
+        ),
+        [(0, 1)],
+    ),
+    (
+        ("NVDA", REV, CURRENT),
+        (
+            "Nvidia quarterly earnings: revenue $35 billion",
+            CURRENT,
+            "Nvidia Q4 earnings: revenue $35 billion",
+        ),
+        [(0, 1)],
+    ),
+    (
+        ("NVDA", BUY, PASSIVE_40),
+        (
+            "Nvidia agrees to be acquired by Microsoft",
+            BUY,
+            "Nvidia to be bought by Microsoft for $500 billion",
+        ),
+        [(0, 1), (1, 2)],
+    ),
+    *[
+        ((symbols, first, second), (first, second, third), links)
+        for symbols, first, second in MERGES
+        for third, links in (
+            [
+                # Either EPS can arrive alongside revenue first, and vice versa.
+                (Q3 + "EPS $0.42", [(0, 1), (1, 2)]),
+                (Q3 + "revenue $21 billion", [(0, 1), (0, 2)]),
+                ("Nvidia Q4 earnings: EPS $0.81", [(0, 1)]),
+            ]
+            if "earnings" in first
+            else [
+                ("Microsoft to buy AMD after Nvidia retreats", [(0, 1)]),
+                ("Apple to acquire Nvidia for $80 billion", [(0, 1)]),
+                (
+                    "Microsoft to acquire Nvidia",
+                    [(0, 1), (1, 2)] if "NVDA" in symbols and "MSFT" in symbols else [(0, 1)],
+                ),
+            ]
+        )
+    ],
+    *[
+        (
+            (symbols, first, second),
+            (first, second, "Nvidia supplier opens new manufacturing plant"),
+            [],
+        )
+        for symbols, first, second in PAIRS
+        if (symbols, first, second) not in MERGES
+    ],
+]
+
+
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("pair,titles,links", TRIPLES[:7])
+async def test_third_report_preserves_ordinary_confirmation(pair, titles, links, order):
+    result = await outcome(pair, False, triple=titles, order=order)
+    groups = [s["titles"] for s in result["stories"]]
+    if titles[2] == PASSIVE_70:
+        assert not any(PASSIVE_40 in g and PASSIVE_70 in g for g in groups)
+        if order[:2] == (0, 1):
+            assert not result["pushes"]
+    else:
+        assert sorted([titles[0], titles[2]]) in groups
+        assert [titles[1]] in groups
+        if titles[1] == BUY and order == (1, 2, 0):
+            # The passive story first appeared a minute after the local
+            # report. Main discounts it as a follow-up under O-38.
+            assert not result["pushes"]
+        elif titles[1] == BUY:
+            [push] = result["pushes"]
+            assert push["kind"] == "critical_news"
+        else:
+            assert len(result["digest"]) == 2
+
+
+@pytest.mark.parametrize("pair,titles,links", TRIPLES[1:3])
+async def test_already_pushed_takeover_keeps_one_interrupt_after_separation(pair, titles, links):
+    result = await outcome(pair, False, triple=titles, order=(1, 0, 2), middle="wsj")
+    [push] = result["pushes"]
+    assert push["kind"] == "critical_news"
+    assert sorted([titles[0], titles[2]]) in [s["titles"] for s in result["stories"]]
+    assert len(result["digest"]) == 1
+
+
+def compare_three(before, result, titles, links):
+    assert result["types"] == before["types"]
+    if not links:
+        compare_exact(before, result)
+        return
+    joined = 0
+    remaining_pushes = list(result["pushes"])
+    remaining_digest = list(result["digest"])
+    assert sorted(
+        (s["ticker"], title) for s in result["stories"] for title in s["titles"]
+    ) == sorted((s["ticker"], title) for s in before["stories"] for title in s["titles"])
+    for story in result["stories"]:
+        originals = [
+            s
+            for s in before["stories"]
+            if s["ticker"] == story["ticker"] and set(s["titles"]) & set(story["titles"])
+        ]
+        assert sorted(t for s in originals for t in s["titles"]) == story["titles"]
+        assert all(s["event_type"] == story["event_type"] for s in originals)
+        confirmed = sum(s["corroboration"] == "confirmed" for s in originals)
+        original_ids = {s["id"] for s in originals}
+        pushes = [p for p in result["pushes"] if p["story_id"] == story["id"]]
+        old_pushes = [p for p in before["pushes"] if p["story_id"] in original_ids]
+        digest = [d for d in result["digest"] if d["story_id"] == story["id"]]
+        old_digest = [d for d in before["digest"] if d["story_id"] in original_ids]
+        for push in pushes:
+            remaining_pushes.remove(push)
+        for item in digest:
+            remaining_digest.remove(item)
+        assert len(pushes) >= len(old_pushes)
+        for push in pushes:
+            assert push["tickers"] == [story["ticker"]]
+            assert push["kind"] == "critical_news"
+            assert story["corroboration"] == "confirmed"
+            assert story["event_type"] == "takeover_target"
+        if len(originals) == 1:
+            assert story["corroboration"] == originals[0]["corroboration"]
+            assert len(pushes) == len(old_pushes)
+            assert len(digest) == len(old_digest)
+            continue
+        assert len(originals) == 2
+        assert any(
+            titles[i] in a["titles"] and titles[j] in b["titles"]
+            for i, j in links
+            for a, b in permutations(originals)
+        )
+        joined += 1
+        assert (story["corroboration"] == "confirmed") >= confirmed
+        assert len(pushes) <= 1
+        if pushes and not old_pushes and confirmed:
+            # A mixed-voice story can retain the seed's novelty instead of
+            # being scored as a follow-up. Require a direct allowlisted
+            # connection for every headline contributing to that push.
+            linked = {titles[i] for link in links for i in link}
+            assert set(story["titles"]) <= linked
+        assert 0 <= len(old_digest) - len(digest) <= 1
+    assert len(before["stories"]) - len(result["stories"]) == joined
+    assert not remaining_pushes and not remaining_digest
+    assert len(result["pushes"]) >= len(before["pushes"])
+    assert 0 <= len(before["digest"]) - len(result["digest"]) <= joined
+
+
+def compare_exact(before, result):
+    # O-76 adds two previous-close fields at the flat $100 fixture.
+    for field in ("alerts", "pushes"):
+        for row in result[field]:
+            assert row.pop("prev_close_price") == 100
+            assert row.pop("move_prev_close_pct") == 0
+    assert before == result
+
+
 async def differential(record, compare):
     baseline = json.loads(compare.read_text()) if compare else {}
     results = {}
@@ -395,15 +598,17 @@ async def differential(record, compare):
                         assert story["corroboration"] == "confirmed", key
                     print(MERGES[pair], reverse)
                 else:
-                    # O-76 adds two previous-close fields. Assert their precise
-                    # values at the flat $100 fixture before comparing every
-                    # other field, including alert ids, reasons and scores.
-                    for field in ("alerts", "pushes"):
-                        for row in result[field]:
-                            assert row.pop("prev_close_price") == 100
-                            assert row.pop("move_prev_close_pct") == 0
-                    if before != result:
-                        failures.append(key)
+                    compare_exact(before, result)
+    for pair, titles, links in TRIPLES:
+        for order in ORDERS:
+            key = json.dumps([pair, titles, order])
+            result = await outcome(pair, False, triple=titles, order=order)
+            results[key] = result
+            if compare:
+                try:
+                    compare_three(baseline[key], result, titles, links)
+                except AssertionError as error:
+                    failures.append((key, error.__traceback__.tb_next.tb_lineno))
     if record:
         record.write_text(json.dumps(results, sort_keys=True))
     else:
