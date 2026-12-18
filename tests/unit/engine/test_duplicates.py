@@ -29,7 +29,7 @@ from newsengine.store.memory import InMemoryStore
 from newsengine.store.mongo import MongoStore
 from tests.fakes import fixture_day
 from tests.fakes.fake_mongo import FakeMongo
-from tests.fakes.market import FakeMarket, bus_events, et, make_engine, uk
+from tests.fakes.market import FakeMarket, bus_events, engine_settings, et, make_engine, uk
 from tests.fakes.prices import quote
 from tests.fakes.scenarios import cand
 from tests.unit.cluster.helpers import make_article
@@ -456,6 +456,114 @@ async def _poll_group(engine, clock, prices, minutes):
             engine.book.update(q)
         await engine.on_price_quotes(quotes, now)
         clock.advance(60)
+
+
+@pytest.mark.parametrize("symbol", ["AAPL", "MSFT"])
+async def test_group_still_in_wake_digest_after_company_news(symbol: str) -> None:
+    clock = FakeClock(et(*DAY, 14, 0))
+    cfg = engine_settings(price={"trigger_pct": 3.0})
+    engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    await engine.start(run_children=False)
+    prices = dict.fromkeys(["AAPL", "MSFT", "GOOGL"], 96.6)
+    await _poll_group(engine, clock, prices, 4)
+    [group] = await engine.store.alerts()
+    assert group.kind is AlertKind.MARKET_WIDE and group.deferred
+    await _poll_group(engine, clock, {**prices, symbol: 95.5}, 3)
+    name = "Apple" if symbol == "AAPL" else "Microsoft"
+    await engine.on_news([make_article(f"{name} plans new product line", symbol, clock.now())])
+    await _poll_group(engine, clock, {**prices, symbol: 95.5}, 2)
+    digest = await engine.build_digest("wake")
+    [entry] = [item for item in digest.items if item.alert_id == group.id]
+    assert entry.story_id is None and all(tk in entry.headline for tk in prices)
+    assert engine.gates.alerts[group.id].story_id is None
+    await engine.stop()
+
+
+@pytest.mark.parametrize("trigger,price", [(3, 96.6), (4, 104.5)])
+@pytest.mark.parametrize("news_poll", [1, 2])
+async def test_news_during_confirmation_keeps_one_group(trigger, price, news_poll) -> None:
+    clock = FakeClock(et(*DAY, 10, 0))
+    cfg = engine_settings(price={"trigger_pct": trigger})
+    engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    await engine.start(run_children=False)
+    prices = dict.fromkeys(["AAPL", "MSFT", "GOOGL"], price)
+    await _poll_group(engine, clock, prices, news_poll)
+    await engine.on_news([make_article("Apple plans new product line", "AAPL", clock.now())])
+    await _poll_group(engine, clock, prices, 4)
+    [push] = await bus_events(engine, "alert")
+    assert push.payload["kind"] == "market_wide" and set(push.payload["members"]) == set(prices)
+    assert push.payload["story_id"] is None
+    assert len(engine.gates.interrupts) == 1
+    await _poll_group(engine, clock, {**prices, "AAPL": 92 if price < 100 else 108}, 4)
+    _, higher = await bus_events(engine, "alert")
+    assert higher.payload["ladder_level"] == 7 and higher.payload["tickers"] == ["AAPL"]
+    await engine.stop()
+
+
+def _fail_updates(db: LocalDB) -> None:
+    db.execute_sync(
+        "CREATE TEMP TRIGGER fail_update BEFORE INSERT ON outbox WHEN NEW.op='update_alert' "
+        "BEGIN SELECT RAISE(ABORT, 'update failed'); END"
+    )
+
+
+async def test_failed_story_attachment_can_retry(tmp_path: Path) -> None:
+    clock = FakeClock(et(*DAY, 10, 0))
+    async with _restart(tmp_path, FakeMongo(), clock, "attach") as (engine, store):
+        await _poll_group(engine, clock, {"AAPL": 104.5}, 4)
+        [initial] = await store.hot.alerts()
+        _fail_updates(store.localdb)
+        with pytest.raises(sqlite3.IntegrityError, match="update failed"):
+            await engine.on_news(
+                [make_article("Apple plans new product line", "AAPL", clock.now())]
+            )
+        store.localdb.execute_sync("DROP TRIGGER fail_update")
+        assert engine.gates.alerts[initial.id].story_id is None
+        await _poll_group(engine, clock, {"AAPL": 104.5}, 2)
+        assert await store.flush()
+        [remote] = await store.remote.alerts()
+        assert remote.story_id and remote.id == initial.id
+        assert len(await bus_events(engine, "alert")) == 1
+        assert len(await bus_events(engine, "alert_updated")) == 1
+
+
+async def test_later_peers_do_not_regroup_a_company_step(tmp_path: Path) -> None:
+    clock = FakeClock(et(*DAY, 10, 0))
+    async with _restart(tmp_path, FakeMongo(), clock, "peers") as (engine, _):
+        await engine.on_news([make_article("Apple plans new product line", "AAPL", clock.now())])
+        prices = {"AAPL": 104.5}
+        await _poll_group(engine, clock, prices, 3)
+        prices.update(dict.fromkeys(["MSFT", "GOOGL", "NVDA"], 104.6))
+        await _poll_group(engine, clock, prices, 4)
+        first, group = await bus_events(engine, "alert")
+        assert first.payload["tickers"] == ["AAPL"]
+        assert set(group.payload["members"]) == {"MSFT", "GOOGL", "NVDA"}
+        await engine.submit(_critical(clock.now()), clock.now())
+        assert (await bus_events(engine, "alert"))[-1].payload["kind"] == "critical_news"
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+async def test_group_join_retries_after_failed_update(tmp_path: Path, sign: int) -> None:
+    clock = FakeClock(et(*DAY, 10, 0))
+    async with _restart(tmp_path, FakeMongo(), clock, "group") as (engine, store):
+        prices = dict.fromkeys(["AAPL", "MSFT", "GOOGL"], 100 + sign * 4.5)
+        await _poll_group(engine, clock, prices, 4)
+        [initial] = await store.hot.alerts()
+        assert set(initial.members) == set(prices)
+        prices["NVDA"] = 100 + sign * 4.6
+        _fail_updates(store.localdb)
+        with pytest.raises(sqlite3.IntegrityError, match="update failed"):
+            await _poll_group(engine, clock, prices, 4)
+        store.localdb.execute_sync("DROP TRIGGER fail_update")
+        assert engine.gates.alerts[initial.id].members == initial.members
+        assert engine.gates.groups[initial.direction.value].members == initial.members
+        await _poll_group(engine, clock, prices, 5)
+        assert await store.flush()
+        [remote] = await store.remote.alerts()
+        assert remote.id == initial.id and set(remote.members) == set(prices)
+        assert engine.gates.alerts[initial.id].members == remote.members
+        assert len(await bus_events(engine, "alert")) == 1
+        assert len(await bus_events(engine, "alert_updated")) == 1
 
 
 @pytest.mark.parametrize("move", [8.0, -8.0, 5.5])

@@ -102,6 +102,8 @@ class GateResult:
     alert: Alert | None
     trace: list[str]
     deferred_update: bool = False
+    group_join: bool = False
+    story_attachment: bool = False
 
 
 @dataclass
@@ -358,6 +360,13 @@ class AlertGates:
                 continue
             if reference is not None and crossed_from is not reference:
                 continue
+            # A company may already have pushed before the other peers crossed. Its
+            # own sub-7% step cannot also appear in their group [O-71(f)].
+            lad = self._lad(tk)
+            fired = lad.alert_ids.get((self.first_rung, direction.value, lad.arm))
+            prior = self.alerts.get(fired) if fired else None
+            if prior is not None and prior.ladder_level in self.group_rungs:
+                continue
             if now - at <= self.mw_window:
                 out.append(tk)
         return sorted(out)
@@ -386,6 +395,19 @@ class AlertGates:
         # Only accepted rows belong in the budget, ladders and restorable snapshot.
         if res.action == "new" and res.alert is not None:
             self._record(res.alert, c)
+        elif res.group_join and res.alert is not None:
+            staged = res.alert
+            assert staged.direction is not None
+            direction = staged.direction.value
+            self.groups[direction].members = list(staged.members)
+            row = self.alerts[staged.id]
+            row.members, row.tickers = staged.members, staged.tickers
+            row.updated_at, row.gate_trace = staged.updated_at, staged.gate_trace
+            self._fire_ladder(self._lad(c.ticker), self.group_top, direction, row.id)
+            res.alert = row
+        elif res.story_attachment and res.alert is not None:
+            self.alerts[res.alert.id] = res.alert
+            self._record_rest_story(res.alert)
         elif res.deferred_update and res.alert is not None:
             # Install the exact observation persisted by the store, only after acceptance.
             row = res.alert
@@ -419,15 +441,23 @@ class AlertGates:
             elif (c.ladder_level, d, lad.arm) in lad.fired:
                 existing_id = lad.alert_ids.get((c.ladder_level, d, lad.arm))
                 existing = self.alerts.get(existing_id) if existing_id else None
-                if c.story_id and existing is not None and existing.story_id is None:
+                if (
+                    c.story_id
+                    and existing is not None
+                    and existing.kind is AlertKind.PRICE_ONLY
+                    and existing.story_id is None
+                ):
+                    existing = existing.model_copy(deep=True)
                     existing.story_id = c.story_id
                     existing.updated_at = now
                     existing.gate_trace.append(f"story attached {c.story_id}")
                     # the story now owns this alert: its news rows update it, no second push
                     # for the same move [O-15, P6b]
-                    self._record_rest_story(existing)
                     return GateResult(
-                        "update", existing, [*trace, "ladder:level fired, story attached"]
+                        "update",
+                        existing,
+                        [*trace, "ladder:level fired, story attached"],
+                        story_attachment=True,
                     )
                 return GateResult(
                     "drop", None, [*trace, f"ladder:{c.ladder_level} arm {lad.arm} fired"]
@@ -457,14 +487,27 @@ class AlertGates:
         if c.kind is AlertKind.PRICE_ONLY and c.ref_provisional:
             return GateResult("hold", None, [*trace, "ref:provisional, price-only held"])
 
-        # ---- price-only hold + peer check [O-24, O-40, O-50]
-        if is_price_interrupt and direction is not None:
-            # backfilled moves go to the digest anyway: no confirm-poll hold (P8a backfill)
-            if not released and self.hold_polls > 0 and not c.is_backfill:
-                res = self._hold(ticker, c, direction, trace)
-                if res is not None:
-                    return res
-                trace.append("hold:released")
+        # ---- price-only hold [O-40]
+        if (
+            is_price_interrupt
+            and direction is not None
+            and not released
+            and self.hold_polls > 0
+            and not c.is_backfill
+        ):
+            res = self._hold(ticker, c, direction, trace)
+            if res is not None:
+                return res
+            trace.append("hold:released")
+        # News can attach before or during confirmation. The ladder step still belongs
+        # to the group, independent news conditions still take their own path [O-71(f)].
+        news_ladder = (
+            c.kind is AlertKind.NEWS_AND_MOVE
+            and c.origin == "ladder"
+            and c.tier is Tier.INTERRUPT
+            and c.ladder_level in self.group_rungs
+        )
+        if (is_price_interrupt or news_ladder) and direction is not None:
             # only steps below the escalation step can be grouped: 7% and 10% steps always
             # push on their own (O-24 escalation, O-49 never silenced) [review #18 item 1,
             # O-71(f)]
@@ -477,9 +520,13 @@ class AlertGates:
                     and now - group.window_start <= self.mw_window
                     and self._same_reference(group, c)
                 ):
-                    return self._join_group(group, c, direction, now, trace)
+                    return self._join_group(group, c, now, trace)
                 peers = self._peers_with(ticker, direction, now, c.reference_type)
                 if len(peers) + 1 >= self.mw_min:
+                    if news_ladder and ticker in self.holds and not c.is_backfill:
+                        res = self._hold(ticker, c, direction, trace)
+                        if res is not None:
+                            return res
                     c = self._market_wide(c, direction, peers, now)
                     trace.append(f"market_wide:{'+'.join(c.members)}")
                 else:
@@ -707,6 +754,14 @@ class AlertGates:
         return c.with_(
             kind=AlertKind.MARKET_WIDE,
             origin="market_wide",
+            story_id=None,
+            corroboration=None,
+            event_type=None,
+            score=None,
+            move_since_news=None,
+            news_ref_price=None,
+            news_ref_time=None,
+            needs_summary=False,
             priority=PRIORITY_P2,
             tickers=members,
             members=members,
@@ -719,24 +774,20 @@ class AlertGates:
         self,
         group: _Group,
         c: AlertCandidate,
-        direction: Direction,
         now: datetime,
         trace: list[str],
     ) -> GateResult:
-        alert = self.alerts.get(group.alert_id)
+        # Stage both the membership and the covered steps until the store accepts the row.
+        alert = self.alerts[group.alert_id].model_copy(deep=True)
         ticker = c.ticker.upper()
-        if ticker not in group.members:
-            group.members.append(ticker)
-        lad = self._lad(ticker)
-        # joining covers the grouped rungs only (4% by default; 3% and 4% at a 3% trigger),
-        # never the escalation steps [review #18 item 1, O-71(f)]
-        self._fire_ladder(lad, self.group_top, direction.value, group.alert_id)
-        if alert is not None:
-            alert.members = list(group.members)
-            alert.tickers = list(group.members)
-            alert.updated_at = now
-            alert.gate_trace.append(f"member joined {ticker}")
-        return GateResult("update", alert, [*trace, f"market_wide:joined by {ticker}"])
+        if ticker not in alert.members:
+            alert.members.append(ticker)
+        alert.tickers = list(alert.members)
+        alert.updated_at = now
+        alert.gate_trace.append(f"member joined {ticker}")
+        return GateResult(
+            "update", alert, [*trace, f"market_wide:joined by {ticker}"], group_join=True
+        )
 
     # ------------------------------------------------------------ build and record
     def _build(
@@ -900,6 +951,7 @@ class AlertGates:
                 await store.update_alert(res.alert)
             except KeyError:
                 log.warning("gates.update_missing", alert_id=res.alert.id)
+                return GateResult("drop", None, [*res.trace, "store:missing alert"])
         return self._commit(candidate, res)
 
     async def rebuild(self, store: Store, now: datetime) -> int:
