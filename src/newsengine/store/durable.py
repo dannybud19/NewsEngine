@@ -276,7 +276,7 @@ class DurableStore:
         starting degraded with a status event; the drainer retries the connect with backoff
         until the warm-up succeeds (O-25). Engine.start never fails because of Mongo."""
         await self.hot.init()
-        self._load_alert_keys()
+        self._prune_alert_keys(load=True)
         try:
             await self._connect()
         except Exception as exc:
@@ -368,9 +368,8 @@ class DurableStore:
             (ALERT_KEY_PREFIX + a.dedupe_key, json.dumps([a.id, a.created_at.isoformat()])),
         )
 
-    def _load_alert_keys(self) -> None:
-        """Start-up: every remembered key is taken, as if its row had just been evicted. The
-        row itself can still be put back (``restore_alert``). Old keys are pruned first."""
+    def _prune_alert_keys(self, *, load: bool = False) -> None:
+        """Prune at startup and on periodic eviction. Only startup needs to load keys."""
         floor = self.clock.now() - ALERT_KEY_KEEP
         rows = self.localdb.fetch_sync(
             "SELECT k, v FROM kv WHERE k LIKE ?", (ALERT_KEY_PREFIX + "%",)
@@ -385,8 +384,9 @@ class DurableStore:
             if stale:
                 self.localdb.execute_sync("DELETE FROM kv WHERE k = ?", (k,))
                 continue
-            self.hot.retire_alert_key(str(k)[len(ALERT_KEY_PREFIX) :], str(alert_id))
-            kept += 1
+            if load:
+                self.hot.retire_alert_key(str(k)[len(ALERT_KEY_PREFIX) :], str(alert_id))
+                kept += 1
         if kept:
             log.info("store.alert_keys_loaded", keys=kept)
 
@@ -434,6 +434,9 @@ class DurableStore:
         data = _dec(raw)
         if op in _MODEL_OPS:
             model = _MODEL_OPS[op][1].model_validate(data)
+            if hot and isinstance(model, Alert):
+                # Older outboxes may predate local keys or only have the pre-upgrade key.
+                self._remember_alert_key(model)
             if op == "update_alert":
                 try:
                     await target.update_alert(model)
@@ -569,6 +572,7 @@ class DurableStore:
         if not self._remote_ready or self.outbox_depth() > 0:
             return  # only rows Mongo already has may leave the hot store
         self._last_evict = now
+        self._prune_alert_keys()
         removed = self.hot.evict_before(now - self.hot_window - EVICT_SLACK)
         if removed:
             log.info("store.hot_evicted", rows=removed)
@@ -709,40 +713,43 @@ class DurableStore:
         return merged[: max(limit, 0)]
 
     # ================================================================ alerts and digests
+    def _queue_alert(self, op: str, a: Alert) -> None:
+        # An upgrade can change the key without changing the id. Keep both steps covered.
+        with self.localdb.transaction():
+            self._remember_alert_key(a)
+            self._enqueue("alerts", op, a.model_dump(mode="python"))
+
     async def add_alert(self, a: Alert) -> bool:
         """Dedupe on the hot store, so it never waits on Mongo [O-25]; Mongo's unique index
         backs it up when the row drains."""
-        if not await self.hot.add_alert(a):
-            return False
-        self._remember_alert_key(a)
-        self._enqueue("alerts", "add_alert", a.model_dump(mode="python"))
-        return True
+        return await self.hot.add_alert(a, persist=lambda row: self._queue_alert("add_alert", row))
 
     async def restore_alert(self, a: Alert) -> bool:
         """A row that exists already but the hot store lost (start-up rehydration from the
         event log or a snapshot). Queued for Mongo too, whose unique index keeps its copy."""
-        if not await self.hot.restore_alert(a):
-            return False
-        self._remember_alert_key(a)
-        self._enqueue("alerts", "add_alert", a.model_dump(mode="python"))
-        return True
+        return await self.hot.restore_alert(
+            a, persist=lambda row: self._queue_alert("add_alert", row)
+        )
 
     async def update_alert(self, a: Alert) -> None:
-        """Hot first (merging delivered marks, O-67), then the same row for Mongo, which
-        merges them again with ``$min``. An alert only Mongo knows is added to the hot store."""
+        """Merge delivered marks (O-67) and queue the resulting row before changing hot state."""
+
+        def persist(row: Alert) -> None:
+            self._queue_alert("update_alert", row)
+
         try:
-            await self.hot.update_alert(a)
+            await self.hot.update_alert(a, persist=persist)
         except KeyError:
             # older than the hot window (e.g. a digest after days away): fetch Mongo's copy
             day = await self._remote_read(self.remote.alerts_on(a.session_day))
             known = next((x for x in day or () if x.id == a.id), None)
             if known is None and day is not None:
                 raise  # Mongo answered and does not know it either
-            if not await self.hot.restore_alert(known or a):
-                raise ValueError(f"dedupe key {a.dedupe_key!r} belongs to another alert") from None
             if known is not None:
-                await self.hot.update_alert(a)
-        self._enqueue("alerts", "update_alert", a.model_dump(mode="python"))
+                await self.hot.restore_alert(known)
+                await self.hot.update_alert(a, persist=persist)
+            elif not await self.hot.restore_alert(a, persist=persist):
+                raise ValueError(f"dedupe key {a.dedupe_key!r} belongs to another alert") from None
 
     async def alerts(
         self,

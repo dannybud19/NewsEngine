@@ -101,6 +101,7 @@ class GateResult:
     action: GateAction
     alert: Alert | None
     trace: list[str]
+    deferred_update: bool = False
 
 
 @dataclass
@@ -376,6 +377,20 @@ class AlertGates:
         # Only accepted rows belong in the budget, ladders and restorable snapshot.
         if res.action == "new" and res.alert is not None:
             self._record(res.alert, c)
+        elif res.deferred_update and res.alert is not None:
+            # The upgrade is durable. Update the live object (also used by late summaries)
+            # and mark the covered step only now, so a failed write can be retried.
+            row = self.story_alerts[res.alert.id]
+            self.keys.discard(row.dedupe_key)
+            row.ladder_level = res.alert.ladder_level
+            row.move_pct = res.alert.move_pct
+            row.price = res.alert.price
+            row.updated_at = res.alert.updated_at
+            row.gate_trace = res.alert.gate_trace
+            self.keys.add(row.dedupe_key)
+            if c.origin == "ladder" and c.ladder_level is not None and c.direction is not None:
+                self._fire_ladder(self._lad(c.ticker), c.ladder_level, c.direction.value, row.id)
+            res.alert = row
         if c.story_id is not None and c.tier is Tier.INTERRUPT and c.kind in NEWS_CONDITIONS:
             # remembered whatever the outcome, so a condition true before the digest is never
             # treated as new information after it [O-66]
@@ -576,6 +591,7 @@ class AlertGates:
         row = self.alerts.get(st.deferred_id) or self.story_alerts.get(st.deferred_id)
         if row is None:
             return None
+        row = row.model_copy(deep=True)
         if c.move_day is not None and abs(c.move_day) > abs(row.move_pct or 0.0):
             row.move_pct = c.move_day
             row.price = c.price
@@ -584,15 +600,12 @@ class AlertGates:
             and c.ladder_level is not None
             and c.ladder_level > row.ladder_level
         ):
-            self.keys.discard(row.dedupe_key)
             row.ladder_level = c.ladder_level
-            self.keys.add(row.dedupe_key)
-        if c.origin == "ladder" and c.ladder_level is not None and c.direction is not None:
-            # this step is covered by the row: do not propose it again every poll
-            self._fire_ladder(self._lad(c.ticker), c.ladder_level, c.direction.value, row.id)
         row.updated_at = now
         row.gate_trace.append(f"deferred update step {c.ladder_level} move {c.move_day}")
-        return GateResult("update", row, [*trace, "window:story already has a deferred row"])
+        return GateResult(
+            "update", row, [*trace, "window:story already has a deferred row"], deferred_update=True
+        )
 
     def _top_step(self, c: AlertCandidate) -> int:
         """Highest ladder step among the alert's moves (all members for market_wide), so a

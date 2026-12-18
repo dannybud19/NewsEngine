@@ -7,7 +7,7 @@ Everything handed in or out is deep-copied, like a real database round trip.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -183,26 +183,27 @@ class InMemoryStore:
         return [_copy(s) for s in found[: max(limit, 0)]]
 
     # ------------------------------------------------------------ alerts and digests
-    async def add_alert(self, a: Alert) -> bool:
+    async def add_alert(self, a: Alert, *, persist: Callable[[Alert], None] | None = None) -> bool:
         """A new alert. Refused when its dedupe key is taken, by a row held here or by one
         that is no longer held (evicted, or older than the hot window at start-up). The gates
         derive the id from the key, so a retired key is refused whatever the id."""
-        key = a.dedupe_key
-        if key in self._alert_keys or a.id in self._alerts or key in self._retired_keys:
+        if a.dedupe_key in self._retired_keys:
             return False
-        self._alerts[a.id] = _copy(a)
-        self._alert_keys[key] = a.id
-        return True
+        return await self.restore_alert(a, persist=persist)
 
-    async def restore_alert(self, a: Alert) -> bool:
+    async def restore_alert(
+        self, a: Alert, *, persist: Callable[[Alert], None] | None = None
+    ) -> bool:
         """Put back a row that already exists (read from Mongo, the event log, a snapshot or
-        the outbox). Unlike ``add_alert`` it may take over its own retired key; it is never
-        used for an alert that is about to be published."""
+        the outbox). Unlike ``add_alert`` it may take over its own retired key. Run the
+        durable write after validation but before changing any hot state."""
         key = a.dedupe_key
         if key in self._alert_keys or a.id in self._alerts:
             return False
         if self._retired_keys.get(key, a.id) != a.id:
             return False
+        if persist is not None:
+            persist(a)
         self._retired_keys.pop(key, None)
         self._alerts[a.id] = _copy(a)
         self._alert_keys[key] = a.id
@@ -215,15 +216,16 @@ class InMemoryStore:
         if key not in self._alert_keys:
             self._retired_keys.setdefault(key, alert_id)
 
-    async def update_alert(self, a: Alert) -> None:
+    async def update_alert(
+        self, a: Alert, *, persist: Callable[[Alert], None] | None = None
+    ) -> None:
         old = self._alerts.get(a.id)
         if old is None:
             raise KeyError(f"unknown alert {a.id!r}")
         new_key = a.dedupe_key
-        owner = self._alert_keys.get(new_key)
+        owner = self._alert_keys.get(new_key, self._retired_keys.get(new_key))
         if owner is not None and owner != a.id:
             raise ValueError(f"dedupe key {new_key!r} already belongs to alert {owner!r}")
-        del self._alert_keys[old.dedupe_key]
         stored = _copy(a)
         # delivery stamps are monotonic: an update from a stale copy never clears one
         # (digest stamps survive the gates' next update, PR #19 review)
@@ -231,6 +233,12 @@ class InMemoryStore:
         for k, t in old.delivered.items():
             merged[k] = min(t, merged[k])
         stored.delivered = merged
+        if persist is not None:
+            persist(stored)
+        del self._alert_keys[old.dedupe_key]
+        if old.dedupe_key != new_key:
+            self.retire_alert_key(old.dedupe_key, a.id)
+        self._retired_keys.pop(new_key, None)
         self._alerts[a.id] = stored
         self._alert_keys[new_key] = a.id
 

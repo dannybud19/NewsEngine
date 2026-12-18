@@ -18,7 +18,8 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -67,7 +68,7 @@ class LocalDB:
         self.path = str(path)
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self.journal_mode = str(self._conn.execute("PRAGMA journal_mode=WAL").fetchone()[0])
         self._conn.execute("PRAGMA synchronous=NORMAL")
@@ -75,6 +76,13 @@ class LocalDB:
             self._conn.execute(stmt)
 
     # ------------------------------------------------------------ sync API
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Commit related synchronous writes together. Never await inside the block."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            yield
+
     def execute_sync(self, sql: str, params: Params = ()) -> int:
         """Run one statement; returns the number of changed rows."""
         with self._lock:

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import shutil
+import sqlite3
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -250,3 +251,89 @@ async def test_refusal_never_becomes_a_restorable_alert(
     async with _restart(tmp_path, fake, clock, "later") as (_, store):
         assert await store.flush()
         assert await store.remote.alerts() == original
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_failed_outbox_insert_can_retry(tmp_path: Path, restart: bool) -> None:
+    fake = FakeMongo()
+    clock = FakeClock(uk(*DAY, 10, 0))
+
+    async def retry(engine, store):
+        assert (await engine.submit(_critical(clock.now()), clock.now())).action == "new"
+        assert len(await bus_events(engine, "alert")) == 1
+        assert await store.flush()
+        assert len(await store.remote.alerts()) == 1
+
+    async with _restart(tmp_path, fake, clock, "same") as (engine, store):
+        db = store.localdb
+        db.execute_sync(
+            "CREATE TEMP TRIGGER fail_alert BEFORE INSERT ON outbox WHEN NEW.op='add_alert' "
+            "BEGIN SELECT RAISE(ABORT, 'outbox failed'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="outbox failed"):
+            await engine.submit(_critical(clock.now()), clock.now())
+        db.execute_sync("DROP TRIGGER fail_alert")
+        assert await bus_events(engine, "alert") == []
+        assert db.kv_get("alertkey:critical_news|s1|interrupt") is None
+        assert await store.hot.alerts() == []
+        assert store.outbox_depth() == 0
+        if not restart:
+            await retry(engine, store)
+    if restart:
+        async with _restart(tmp_path, fake, clock, "same") as (engine, store):
+            await retry(engine, store)
+
+
+@pytest.mark.parametrize("pending", [False, True])
+async def test_deferred_upgrade_survives_degraded_restart(tmp_path: Path, pending: bool) -> None:
+    fake = FakeMongo()
+    clock = FakeClock(uk(*DAY, 19, 0))
+
+    def step(level):
+        return cand(
+            "MSFT",
+            at=clock.now(),
+            move=level + 0.2,
+            level=level,
+            kind=AlertKind.NEWS_AND_MOVE,
+            story_id="s1",
+        )
+
+    async with _restart(tmp_path, fake, clock, "one") as (engine, store):
+        first = await engine.submit(step(4), clock.now())
+        assert first.action == "new" and first.alert.deferred
+        assert await store.flush()
+        fake.server.down = pending
+        clock.advance(60)
+        db = store.localdb
+        db.execute_sync(
+            "CREATE TEMP TRIGGER fail_upgrade BEFORE INSERT ON outbox WHEN NEW.op='update_alert' "
+            "BEGIN SELECT RAISE(ABORT, 'upgrade failed'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="upgrade failed"):
+            await engine.submit(step(7), clock.now())
+        db.execute_sync("DROP TRIGGER fail_upgrade")
+        assert (await store.hot.alerts())[0].ladder_level == 4
+        assert engine.gates.alerts[first.alert.id].ladder_level == 4
+        assert len(db.fetch_sync("SELECT k FROM kv WHERE k LIKE 'alertkey:%'")) == 1
+        upgrade = await engine.submit(step(7), clock.now())
+        assert upgrade.action == "update" and upgrade.alert.ladder_level == 7
+        assert upgrade.alert.id == first.alert.id
+        assert await store.flush() is not pending
+        if pending:
+            # Simulate an outbox left by a version that only persisted the original key.
+            db.execute_sync("DELETE FROM kv WHERE k = ?", ("alertkey:" + upgrade.alert.dedupe_key,))
+
+    fake.server.down = True
+    async with _restart(tmp_path, fake, clock, "two") as (engine, store):
+        assert store.mode is StoreMode.DEGRADED
+        assert (await engine.submit(step(7), clock.now())).action == "drop"
+        assert await bus_events(engine, "alert_deferred", "alert") == []
+        fake.server.down = False
+        assert await store.flush()
+        rows = await store.remote.alerts()
+        assert [(a.id, a.ladder_level) for a in rows] == [(first.alert.id, 7)]
+    fake.server.down = True
+    async with _restart(tmp_path, fake, clock, "three") as (engine, store):
+        assert (await engine.submit(step(7), clock.now())).action == "drop"
+        assert await bus_events(engine, "alert_deferred", "alert") == []

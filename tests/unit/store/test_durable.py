@@ -729,6 +729,23 @@ async def test_alert_keys_are_kept_in_sqlite_and_pruned(tmp_path: Path) -> None:
     db.close()
 
 
+async def test_periodic_eviction_prunes_old_sqlite_keys(tmp_path: Path) -> None:
+    clock = FakeClock(NOW)
+    db = LocalDB(tmp_path / "l.sqlite3")
+    store, _ = durable(FakeMongo(), db, clock)
+    await store.init()
+    assert await store.add_alert(alert(1))
+    clock.advance(31 * 86400)
+    fresh = alert(2, created_at=clock.now(), updated_at=clock.now())
+    assert await store.add_alert(fresh)
+    assert await store.flush()
+    store._maybe_evict()
+    assert db.fetch_sync("SELECT k FROM kv WHERE k LIKE 'alertkey:%'") == [
+        ("alertkey:" + fresh.dedupe_key,)
+    ]
+    db.close()
+
+
 async def test_future_rejects_seen_offline_merge_with_mongo_on_recovery(tmp_path: Path) -> None:
     """Review round 1, finding 3 (store side): a degraded start wrote its own reject row;
     the warm-up adds Mongo's entries to it and queues the merged row."""
