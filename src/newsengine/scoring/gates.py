@@ -365,7 +365,11 @@ class AlertGates:
             lad = self._lad(tk)
             fired = lad.alert_ids.get((self.first_rung, direction.value, lad.arm))
             prior = self.alerts.get(fired) if fired else None
-            if prior is not None and prior.ladder_level in self.group_rungs:
+            if (
+                prior is not None
+                and prior.tier is Tier.INTERRUPT
+                and prior.ladder_level in self.group_rungs
+            ):
                 continue
             if now - at <= self.mw_window:
                 out.append(tk)
@@ -499,8 +503,8 @@ class AlertGates:
             if res is not None:
                 return res
             trace.append("hold:released")
-        # News owns its step unless the ticker is already named in a group
-        # or an explicitly enabled quiet-hours breakthrough applies.
+        # Only a live standalone push can claim the step. Check caps before
+        # committing a digest row so the peer group can still cover it.
         current_group = self.groups.get(direction.value) if direction is not None else None
         news_in_group = (
             c.kind is AlertKind.NEWS_AND_MOVE
@@ -508,7 +512,8 @@ class AlertGates:
             and c.tier is Tier.INTERRUPT
             and c.ladder_level in self.group_rungs
             and (
-                (self.quiet.is_quiet(now) and self._breaks_through(c))
+                not self.can_push_individually(c, now)
+                or self.quiet.is_quiet(now)
                 or (
                     current_group is not None
                     and ticker in current_group.members
@@ -573,8 +578,32 @@ class AlertGates:
             trace.append("window:digest row outside work hours, deferred")
 
         # ---- per-ticker cooldown [O-13, O-24]
-        if tier is Tier.INTERRUPT and c.kind is not AlertKind.MARKET_WIDE:
-            last = self.last_interrupt.get(ticker)
+        if tier is Tier.INTERRUPT:
+            tier, exempt_used = self._interrupt_limits(c, now, trace)
+
+        alert = self._build(c, tier, deferred, exempt_used, now, trace)
+
+        # ---- dedupe [O-38]
+        if alert.dedupe_key in self.keys:
+            return GateResult("drop", None, [*trace, "dedupe:key exists"])
+
+        return GateResult("new", alert, alert.gate_trace)
+
+    def can_push_individually(self, c: AlertCandidate, now: datetime) -> bool:
+        if c.tier is not Tier.INTERRUPT or c.is_backfill:
+            return False
+        if self.quiet.is_quiet(now) and not self._breaks_through(c):
+            return False
+        tier, _ = self._interrupt_limits(c, now, [])
+        return tier is Tier.INTERRUPT
+
+    def _interrupt_limits(
+        self, c: AlertCandidate, now: datetime, trace: list[str]
+    ) -> tuple[Tier, bool]:
+        tier = Tier.INTERRUPT
+        exempt_used = False
+        if c.kind is not AlertKind.MARKET_WIDE:
+            last = self.last_interrupt.get(c.ticker.upper())
             escalation = (
                 c.origin == "ladder"
                 and c.ladder_level is not None
@@ -604,14 +633,7 @@ class AlertGates:
                 else:
                     tier = Tier.DIGEST_PRIORITY
                     trace.append(f"budget:spent ({hour}/h, {len(self.interrupts)}/day)")
-
-        alert = self._build(c, tier, deferred, exempt_used, now, trace)
-
-        # ---- dedupe [O-38]
-        if alert.dedupe_key in self.keys:
-            return GateResult("drop", None, [*trace, "dedupe:key exists"])
-
-        return GateResult("new", alert, alert.gate_trace)
+        return tier, exempt_used
 
     def _hold(
         self, ticker: str, c: AlertCandidate, direction: Direction, trace: list[str]

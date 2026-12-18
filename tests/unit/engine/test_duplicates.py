@@ -660,6 +660,37 @@ async def test_pending_company_step_precedes_price_group(order, trigger, peer) -
     await engine.stop()
 
 
+@pytest.mark.parametrize("order", list(permutations(("NVDA", "MSFT", "AAPL"))))
+@pytest.mark.parametrize("sign", [1, -1])
+async def test_capped_news_keeps_reversal_group(order, sign) -> None:
+    clock = FakeClock(et(*DAY, 10, 0))
+    cfg = engine_settings()
+    by_symbol = {t.symbol: t for t in cfg.tickers}
+    cfg.tickers = [by_symbol[ticker] for ticker in order]
+    engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    await engine.start(run_children=False)
+    await _poll_group(engine, clock, dict.fromkeys(order, 100 + sign * 4.5), 4)
+    await _poll_group(engine, clock, dict.fromkeys(order, 100.0), 5)
+    prices = dict.fromkeys(order, 100 - sign * 4.5)
+    await _poll_group(engine, clock, {**prices, "AAPL": 100.0}, 1)
+    prices["AAPL"] = 100 - sign * 5.5
+    await _poll_group(engine, clock, prices, 1)
+    await engine.on_news([make_article("Apple CEO Tim Cook resigns", "AAPL", clock.now())])
+    await _poll_group(engine, clock, prices, 6)
+    first, reversal = await bus_events(engine, "alert")
+    assert first.payload["direction"] != reversal.payload["direction"]
+    for push in (first, reversal):
+        assert push.payload["kind"] == "market_wide"
+        assert sorted(push.payload["members"]) == sorted(order)
+    rows = [
+        a
+        for a in await engine.store.alerts()
+        if a.kind is AlertKind.MARKET_WIDE or a.ladder_level == 4
+    ]
+    assert len(rows) == 2 and all(a.kind is AlertKind.MARKET_WIDE for a in rows)
+    await engine.stop()
+
+
 async def test_news_group_respects_opted_in_quiet_hours_exception() -> None:
     clock = FakeClock(et(*DAY, 14, 0))
     cfg = engine_settings(alerts={"quiet_hours_breakthrough": ["other"]})

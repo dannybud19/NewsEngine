@@ -740,8 +740,8 @@ class Engine:
             if any(
                 c.kind is AlertKind.NEWS_AND_MOVE
                 and c.origin == "ladder"
-                and c.tier is Tier.INTERRUPT
                 and c.ladder_level in self.gates.group_rungs
+                and self.gates.can_push_individually(c, now)
                 for c in candidates
             )
         }
