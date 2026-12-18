@@ -196,6 +196,23 @@ class InMemoryStore:
         self._alert_keys[key] = a.id
         return True
 
+    async def restore_alert(self, a: Alert) -> bool:
+        """Combine restart copies by ID. Keep the newest content and earliest delivery
+        per channel, including marks missing from a subsequent reason patch [O-67]."""
+        current = self._alerts.get(a.id)
+        if current is None:
+            return await self.add_alert(a)
+        if a.updated_at > current.updated_at:
+            await self.update_alert(a)
+        else:
+            self._merge_delivery(current, a)
+        return False
+
+    @staticmethod
+    def _merge_delivery(target: Alert, other: Alert) -> None:
+        for channel, stamp in other.delivered.items():
+            target.delivered[channel] = min(stamp, target.delivered.get(channel, stamp))
+
     async def update_alert(self, a: Alert) -> None:
         old = self._alerts.get(a.id)
         if old is None:
@@ -206,12 +223,7 @@ class InMemoryStore:
             raise ValueError(f"dedupe key {new_key!r} already belongs to alert {owner!r}")
         del self._alert_keys[old.dedupe_key]
         stored = _copy(a)
-        # delivery stamps are monotonic: an update from a stale copy never clears one
-        # (digest stamps survive the gates' next update, PR #19 review)
-        merged = {**old.delivered, **stored.delivered}
-        for k, t in old.delivered.items():
-            merged[k] = min(t, merged[k])
-        stored.delivered = merged
+        self._merge_delivery(stored, old)
         self._alerts[a.id] = stored
         self._alert_keys[new_key] = a.id
 

@@ -101,6 +101,7 @@ from newsengine.scoring.score import judge
 from newsengine.scoring.split_guard import SplitGuard
 from newsengine.store.base import Store
 from newsengine.store.durable import DurableStore
+from newsengine.store.memory import InMemoryStore
 from newsengine.store.snapshot import SNAPSHOT_FILE, Snapshot
 from newsengine.summarise.base import Summariser
 from newsengine.summarise.service import SummaryService, build_summary_service
@@ -414,35 +415,51 @@ class Engine:
             self._restore(data)
         if isinstance(self.store, DurableStore) and run_children:
             await self.store.init_local()
-            self.supervisor.add("heartbeat", self.heartbeat.run)
-            self.supervisor.add("outbox", lambda: self._run_outbox(data))
-            await self.supervisor.start()
-            return
-        await self.store.init()
-        await self._resume(data)
+        else:
+            await self.store.init()
+        if data is not None:
+            await self._restore_prices(data)
+        await self._rehydrate_alerts(self.read_store)
+
         if run_children:
             self.supervisor.add("heartbeat", self.heartbeat.run)
-            self._add_children()
+        if isinstance(self.store, DurableStore) and run_children:
+            self.supervisor.add("outbox", lambda: self._run_outbox(data))
+        else:
+            await self._resume(data)
+            if run_children:
+                self._add_children()
+        if run_children:
             await self.supervisor.start()
 
     async def _run_outbox(self, data: dict[str, Any] | None) -> None:
         """The drainer owns Mongo startup. A drainer restart skips reconciliation."""
         assert isinstance(self.store, DurableStore)
         if not self.running:
-            await self.store.connect()
+            await self.store.wait_until_warm()
             await self._resume(data)
             self._add_children()
         await self.store.run()
 
+    @property
+    def read_store(self) -> Store:
+        """Keep API reads local through close seeding and gate rebuild [D-02]."""
+        if isinstance(self.store, DurableStore) and not self.running:
+            return self.store.hot
+        return self.store
+
     async def _resume(self, data: dict[str, Any] | None) -> None:
         now = self.clock.now()
         if data is not None:
-            await self._restore_rows(data)
-        await self._rehydrate_alerts()
+            await self._restore_ingest(data)
         await self._seed_closes(now)
-        if self.last_price_poll is None:
-            st = await self.store.get_ingest_state(PRICE_WATERMARK_KEY)
-            self.last_price_poll = st.watermark if st is not None else None
+        st = await self.store.get_ingest_state(PRICE_WATERMARK_KEY)
+        if (
+            st is not None
+            and st.watermark is not None
+            and (self.last_price_poll is None or self.last_price_poll < st.watermark)
+        ):
+            self.last_price_poll = st.watermark
         await self.clusterer.load_active(now)
         await self.gates.rebuild(self.store, now)
         for a in list(self.gates.alerts.values()) + list(self.gates.story_alerts.values()):
@@ -531,22 +548,25 @@ class Engine:
             self.last_price_poll = datetime.fromisoformat(str(data["last_price_poll"]))
         log.info("engine.snapshot_loaded", saved_at=data.get("saved_at"))
 
-    async def _restore_rows(self, data: dict[str, Any]) -> None:
-        """Use the snapshot only for rows missing after outbox replay and warm-up."""
+    async def _restore_prices(self, data: dict[str, Any]) -> None:
+        """Expose local prices before warm-up, without queuing snapshot writes."""
+        store = self.read_store
         for raw in data.get("latest") or []:
             price = LatestPrice.model_validate(raw)
-            current = await self.store.latest(price.symbol)
+            current = await store.latest(price.symbol)
             if current is None or current.as_of < price.as_of:
-                await self.store.set_latest(price)
+                await store.set_latest(price)
+
+    async def _restore_ingest(self, data: dict[str, Any]) -> None:
+        """Fill only missing keys locally once remote watermarks are known."""
+        store = self.read_store
         for raw in data.get("ingest") or []:
             st = IngestState.model_validate(raw)
-            if await self.store.get_ingest_state(st.key) is None:
-                await self.store.set_ingest_state(st)
+            if await store.get_ingest_state(st.key) is None:
+                await store.set_ingest_state(st)
 
-    async def _rehydrate_alerts(self) -> None:
-        """Put back alerts the store lost but the durable event log (or the snapshot) knows,
-        so a restart on the in-memory store cannot re-alert (P9b's Mongo makes this a no-op)
-        [O-38, O-41]."""
+    async def _rehydrate_alerts(self, store: Store) -> None:
+        """Expose log and snapshot alerts locally before Mongo reconciliation [O-38, O-41]."""
         found: dict[str, Alert] = {}
         first_seq: dict[str, int] = {}
         last = self.event_log.last_seq()
@@ -560,13 +580,12 @@ class Engine:
                 continue
             first_seq.setdefault(a.id, ev.seq)
             found[a.id] = a
-        for a in [*self.gates.alerts.values(), *self.gates.story_alerts.values()]:
-            found.setdefault(a.id, a.model_copy(deep=True))
+        restore = store.restore_alert if isinstance(store, InMemoryStore) else store.add_alert
         added = 0
-        for aid, a in found.items():
-            if a.seq is None and aid in first_seq:
-                a.seq = first_seq[aid]
-            if await self.store.add_alert(a):
+        for a in [*found.values(), *self.gates.alerts.values(), *self.gates.story_alerts.values()]:
+            if a.seq is None and a.id in first_seq:
+                a = a.model_copy(update={"seq": first_seq[a.id]})
+            if await restore(a):
                 added += 1
         if added:
             log.info("engine.alerts_rehydrated", added=added)
@@ -1147,7 +1166,7 @@ class Engine:
         providers = [s.model_dump(mode="json") for s in self.price_chain.status()]
         providers += [s.model_dump(mode="json") for s in self.news_chain.status()]
         for p in self.providers.primaries:
-            st = await self.store.get_ingest_state(f"news:{p.name}")
+            st = await self.read_store.get_ingest_state(f"news:{p.name}")
             providers.append(
                 {
                     "name": p.name,

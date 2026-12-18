@@ -20,8 +20,8 @@ Rules:
   one bad row can never block the queue; ``status()`` counts them.
 - Reads that reach back past the hot window go to Mongo with a timeout and are merged with
   the hot rows (hot wins); while degraded they are answered from the hot store alone.
-- On start, ``init()`` loads the window from Mongo into the hot store, then re-applies the
-  outbox rows left by the previous run (they are newer than what Mongo has).
+- On start, replay pending writes locally, then merge the Mongo window before polling.
+  A pending reason patch may lack a delivery mark already persisted in Mongo.
 """
 
 from __future__ import annotations
@@ -263,7 +263,7 @@ class DurableStore:
         await self.connect()
 
     async def init_local(self) -> None:
-        """Serve pending writes immediately. Warm-up only fills gaps in this window."""
+        """Serve pending writes immediately, before remote reconciliation."""
         await self.hot.init()
         await self._replay_pending_into_hot()
 
@@ -273,6 +273,16 @@ class DurableStore:
             await self._connect()
         except Exception as exc:
             self._degrade(exc)
+
+    async def wait_until_warm(self) -> None:
+        """Keep the API online while the supervised drainer retries startup [D-02]."""
+        delay = 1.0
+        while not self._remote_ready:
+            await self.connect()
+            if not self._remote_ready:
+                await self.clock.sleep(delay)
+                delay = min(delay * 2, self.backoff_max_s)
+        self._recover()
 
     async def _connect(self) -> None:
         """Index check + warm-up; ``_remote_ready`` only once BOTH succeeded, so a failed or
@@ -288,11 +298,12 @@ class DurableStore:
         self._remote_ready = True
 
     async def _warm(self, now: datetime) -> None:
-        """Copy the hot window from Mongo into the hot store (hot rows win; no outbox)."""
+        """Fill local gaps from Mongo and reconcile alert delivery without writing back."""
         cutoff = now - self.hot_window - EVICT_SLACK
         r = self.remote
         for p in await r.all_latest():
-            if await self.hot.latest(p.symbol) is None:
+            current = await self.hot.latest(p.symbol)
+            if current is None or current.as_of < p.as_of:
                 await self.hot.set_latest(p)
         list_states = getattr(r, "all_ingest_states", None)
         if list_states is not None:
@@ -304,7 +315,7 @@ class DurableStore:
             await self.hot.add_digest(d)
         alerts = await r.alerts(since=cutoff, limit=WARM_LIMIT)
         for a in alerts:
-            await self.hot.add_alert(a)
+            await self.hot.restore_alert(a)
         stories = await r.stories(cutoff, limit=WARM_LIMIT)
         for s in stories:
             if await self.hot.get_story(s.id) is None:
