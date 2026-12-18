@@ -59,6 +59,8 @@ If any task would require changing one of these, stop that task and report it in
 
 Use managed Devins. Builders and reviewers are always different sessions. Only you (the coordinator) merge.
 
+You may launch as many Devin bots and sub-agents as you judge useful (extra builders, testers, researchers, second reviewers), as long as the rules here hold. Whatever you launch, testing must actually work: every change runs `make check` and `make secrets` green, every fix has a test that fails without it, and `main` is re-tested after every merge. If tests are flaky, slow or broken, fixing that comes before anything else.
+
 Step A. Launch two builder sessions in parallel, each with the Builder brief below:
 - Builder H1: PR #26, items H1-1 to H1-6.
 - Builder H2: PR #25, items H2-1 to H2-10. Mark PR #25 ready for review when done.
