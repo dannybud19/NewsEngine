@@ -632,8 +632,11 @@ async def test_evicted_alert_keys_still_dedupe(tmp_path: Path) -> None:
     again = alert(1, id="later", created_at=clock.now(), updated_at=clock.now())
     assert again.dedupe_key == alert(1).dedupe_key
     assert await store.add_alert(again) is False  # refused before any push
-    # the evicted row itself can come back (read from Mongo for an update)
-    assert await store.hot.add_alert(alert(1)) is True
+    # the gates give a re-made alert the same id as the evicted row: still refused
+    assert await store.add_alert(alert(1, created_at=clock.now())) is False
+    assert store.outbox_depth() == 0
+    # only a restore brings the evicted row back (read from Mongo for an update)
+    assert await store.hot.restore_alert(alert(1)) is True
     db.close()
 
 
@@ -670,8 +673,10 @@ async def test_old_alert_keys_of_live_stories_survive_a_restart(tmp_path: Path) 
     # another tier of the same story is a different key and still goes out
     digest = alert(1, id="digest", tier=Tier.DIGEST, created_at=clock.now(), updated_at=clock.now())
     assert await again.add_alert(digest) is True
+    # the same id as the stored row (what the gates produce) is refused as well
+    assert await again.add_alert(alert(1, created_at=clock.now())) is False
     # the evicted row itself can still come back (read from Mongo for an update)
-    assert await again.hot.add_alert(alert(1)) is True
+    assert await again.hot.restore_alert(alert(1)) is True
     db2.close()
 
 
@@ -694,4 +699,62 @@ async def test_alert_keys_rebuilt_when_mongo_comes_back_after_a_degraded_start(
     await store.drain()  # warm-up retried, keys rebuilt
     dup = alert(1, id="later", created_at=clock.now(), updated_at=clock.now())
     assert await store.add_alert(dup) is False
+    db.close()
+
+
+async def test_alert_keys_are_kept_in_sqlite_and_pruned(tmp_path: Path) -> None:
+    """The local key copy outlives the hot store and Mongo, and is pruned after a month."""
+    fake = FakeMongo()
+    clock = FakeClock(NOW)
+    db = LocalDB(tmp_path / "l.sqlite3")
+    store, _ = durable(fake, db, clock)
+    await store.init()
+    assert await store.add_alert(alert(1)) is True
+    fake.server.down = True
+    again, _ = durable(fake, db, clock)  # restart, Mongo down, row still in the outbox
+    await again.init()
+    assert [a.id for a in await again.hot.alerts()] == ["al1"]  # restored from the outbox
+    assert await again.add_alert(alert(1, id="dup")) is False
+    db.execute_sync("DELETE FROM outbox")  # as if it had drained before the restart
+    third, _ = durable(fake, db, clock)
+    await third.init()
+    assert await third.hot.alerts() == []
+    assert await third.add_alert(alert(1)) is False  # same id, as the gates make it
+    assert await third.add_alert(alert(1, id="dup")) is False
+    assert third.outbox_depth() == 0
+    clock.advance(31 * 86400)
+    late, _ = durable(fake, db, clock)
+    await late.init()
+    assert db.fetch_sync("SELECT k FROM kv WHERE k LIKE 'alertkey:%'") == []
+    db.close()
+
+
+async def test_future_rejects_seen_offline_merge_with_mongo_on_recovery(tmp_path: Path) -> None:
+    """Review round 1, finding 3 (store side): a degraded start wrote its own reject row;
+    the warm-up adds Mongo's entries to it and queues the merged row."""
+    from newsengine.store.ingest import FUTURE_REJECTS_KEY, dump_rejects, parse_rejects
+
+    fake = FakeMongo()
+    clock = FakeClock(NOW)
+    seed = remote_on(fake)
+    await seed.set_ingest_state(
+        IngestState(key=FUTURE_REJECTS_KEY, cursor=dump_rejects({"old": NOW, "both": NOW}))
+    )
+    db = LocalDB(tmp_path / "l.sqlite3")
+    store, _ = durable(fake, db, clock)
+    fake.server.down = True
+    await store.init()
+    assert await store.get_ingest_state(FUTURE_REJECTS_KEY) is None
+    later = NOW + timedelta(hours=1)
+    await store.set_ingest_state(
+        IngestState(key=FUTURE_REJECTS_KEY, cursor=dump_rejects({"new": later, "both": later}))
+    )
+    fake.server.down = False
+    await store.drain()
+    want = {"old": NOW, "new": later, "both": later}
+    got = await store.get_ingest_state(FUTURE_REJECTS_KEY)
+    assert got is not None and parse_rejects(got.cursor) == want
+    await store.drain()
+    kept = await seed.get_ingest_state(FUTURE_REJECTS_KEY)
+    assert kept is not None and parse_rejects(kept.cursor) == want
     db.close()

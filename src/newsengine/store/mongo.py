@@ -639,6 +639,10 @@ class MongoStore:
             return False
         return True
 
+    async def restore_alert(self, a: Alert) -> bool:
+        """Same insert: the unique indexes already keep an existing row as it is."""
+        return await self.add_alert(a)
+
     @staticmethod
     def update_alert_ops(a: Alert) -> dict[str, Any]:
         """``$set`` every field but ``delivered``; ``$min`` each delivered mark, so a mark is

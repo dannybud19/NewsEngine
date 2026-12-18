@@ -11,10 +11,15 @@ import pytest
 
 from newsengine.bus.log import MemoryEventLog
 from newsengine.clock import FakeClock
-from newsengine.models import AlertKind, Tier
+from newsengine.localdb import LocalDB
+from newsengine.models import AlertKind, Corroboration, Tier
+from newsengine.store.durable import DurableStore, StoreMode
 from newsengine.store.memory import InMemoryStore
+from newsengine.store.mongo import MongoStore
 from tests.fakes import fixture_day
+from tests.fakes.fake_mongo import FakeMongo
 from tests.fakes.market import FakeMarket, bus_events, et, make_engine, uk
+from tests.fakes.scenarios import cand
 
 DAY = (2026, 12, 16)
 
@@ -107,3 +112,83 @@ async def test_earnings_after_hours_into_premarket() -> None:
     assert [e.type for e in later if e.type in ("alert", "alert_deferred")] == []
     state = run.engine.book.state("MSFT", fixture_day.END)
     assert state.move_day == pytest.approx(6.0, abs=0.01) and state.extended
+
+
+def _durable(fake: FakeMongo, db: LocalDB, clock: FakeClock) -> DurableStore:
+    return DurableStore(
+        MongoStore("mongodb://fake", "newsengine", client_factory=fake),
+        InMemoryStore(),
+        db,
+        clock,
+        hot_window_h=24,
+        tickers=["NVDA"],
+    )
+
+
+def _critical(at: object) -> object:
+    return cand(
+        "NVDA",
+        at=at,  # type: ignore[arg-type]
+        move=0.4,
+        level=None,
+        kind=AlertKind.CRITICAL_NEWS,
+        origin="news",
+        story_id="s1",
+        priority=1,
+        corroboration=Corroboration.CONFIRMED,
+        event_type="guidance_cut",
+    )
+
+
+@pytest.mark.parametrize("mongo", ["online", "down"])
+async def test_evicted_story_alert_is_not_published_again_after_restart(
+    tmp_path: Path, mongo: str
+) -> None:
+    """Review round 1, findings 1 and 2. A story interrupts, its alert row leaves the hot
+    window, the engine restarts 27 h later with no snapshot and a new event log. The real
+    gate then builds the same alert again (same key, same id). The store must refuse it and
+    nothing may reach the bus: with Mongo online (after the warm-up) and with Mongo down
+    (before any warm-up, from the keys kept in SQLite)."""
+    fake = FakeMongo()
+    clock = FakeClock(uk(*DAY, 10, 0))
+    db = LocalDB(tmp_path / "outbox.sqlite3")
+    store = _durable(fake, db, clock)
+    eng = make_engine(clock, FakeMarket(clock), store=store, state_dir=tmp_path / "one")
+    await eng.start()
+    first = await eng.submit(_critical(clock.now()), clock.now())
+    assert first.action == "new" and first.alert is not None
+    assert first.alert.dedupe_key == "critical_news|s1|interrupt"
+    assert [e.payload["id"] for e in await bus_events(eng, "alert")] == [first.alert.id]
+    await store.drain()
+    assert store.outbox_depth() == 0
+    await eng.supervisor.stop()
+    clock.advance(27 * 3600)
+    store._maybe_evict()
+    assert await store.hot.alerts() == []  # the row is past the hot window
+    eng.localdb.close()
+    db.close()  # the process is gone
+
+    fake.server.down = mongo == "down"
+    clock2 = FakeClock(uk(*DAY, 10, 0) + timedelta(hours=27))  # Thursday 13:00 UK
+    db2 = LocalDB(tmp_path / "outbox.sqlite3")
+    store2 = _durable(fake, db2, clock2)
+    eng2 = make_engine(clock2, FakeMarket(clock2), store=store2, state_dir=tmp_path / "two")
+    await eng2.start()
+    assert store2.mode is (StoreMode.DEGRADED if mongo == "down" else StoreMode.MONGO)
+    assert first.alert.id not in eng2.gates.alerts  # the gates alone would let it through
+    again = await eng2.submit(_critical(clock2.now()), clock2.now())
+    assert again.action == "drop" and again.alert is None
+    assert await bus_events(eng2, "alert", "alert_deferred", "alert_updated") == []
+    queued = db2.fetch_sync("SELECT op FROM outbox WHERE collection = 'alerts'")
+    assert queued == []
+    await clock2.run_until(clock2.now() + timedelta(minutes=5))
+    assert await bus_events(eng2, "alert", "alert_deferred") == []
+    if mongo == "down":  # and it stays refused once Mongo is back and the warm-up has run
+        fake.server.down = False
+        await store2.drain()
+        assert store2.mode is StoreMode.MONGO
+        later = await eng2.submit(_critical(clock2.now()), clock2.now())
+        assert later.action == "drop"
+        assert await bus_events(eng2, "alert", "alert_deferred", "alert_updated") == []
+    await eng2.stop()
+    db2.close()

@@ -184,13 +184,25 @@ class InMemoryStore:
 
     # ------------------------------------------------------------ alerts and digests
     async def add_alert(self, a: Alert) -> bool:
+        """A new alert. Refused when its dedupe key is taken, by a row held here or by one
+        that is no longer held (evicted, or older than the hot window at start-up). The gates
+        derive the id from the key, so a retired key is refused whatever the id."""
+        key = a.dedupe_key
+        if key in self._alert_keys or a.id in self._alerts or key in self._retired_keys:
+            return False
+        self._alerts[a.id] = _copy(a)
+        self._alert_keys[key] = a.id
+        return True
+
+    async def restore_alert(self, a: Alert) -> bool:
+        """Put back a row that already exists (read from Mongo, the event log, a snapshot or
+        the outbox). Unlike ``add_alert`` it may take over its own retired key; it is never
+        used for an alert that is about to be published."""
         key = a.dedupe_key
         if key in self._alert_keys or a.id in self._alerts:
             return False
-        retired = self._retired_keys.get(key)
-        if retired is not None and retired != a.id:
+        if self._retired_keys.get(key, a.id) != a.id:
             return False
-        # an evicted row coming back (read back from Mongo) takes its key over again
         self._retired_keys.pop(key, None)
         self._alerts[a.id] = _copy(a)
         self._alert_keys[key] = a.id

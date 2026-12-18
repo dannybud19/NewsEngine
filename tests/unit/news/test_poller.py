@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
+from pathlib import Path
 
 import httpx
 import pytest
@@ -417,3 +418,74 @@ async def test_future_rejects_are_forgotten_after_the_ttl(
     st = await store.get_ingest_state(FUTURE_REJECTS_KEY)
     assert st is not None and st.cursor is not None
     assert len(json.loads(st.cursor)) == 1  # only the new reject is left
+
+
+async def test_future_reject_expired_during_a_long_shutdown_is_not_refreshed(
+    clock: FakeClock, store: InMemoryStore
+) -> None:
+    """Review round 1, finding 8: expiry runs before the lookup. The first ingest after 31
+    days away sees the same URL again; the old entry is gone, so it is judged afresh."""
+    url = "https://www.reuters.com/markets/nvidia-tz-bug"
+    await _bare_poller(store, clock).ingest([_item(url, "Nvidia item, timezone bug", 300, clock)])
+    clock.advance(31 * 86400)
+    late = _bare_poller(store, clock)  # the first ingest after the long shutdown
+    item = _item(url, "Nvidia item, timezone bug", 0, clock).model_copy(
+        update={"published_at": clock.now() - timedelta(minutes=1)}
+    )
+    assert [a.title for a in await late.ingest([item])] == ["Nvidia item, timezone bug"]
+    st = await store.get_ingest_state(FUTURE_REJECTS_KEY)
+    assert st is not None and json.loads(st.cursor or "{}") == {}
+
+
+async def test_future_rejects_reloaded_after_a_degraded_start(tmp_path: Path) -> None:
+    """Review round 1, finding 3. Mongo holds a +5 h reject. The engine restarts while Mongo
+    is down, the poller ingests (nothing, then an unrelated future item) and Mongo comes
+    back. Five hours later the first URL must still be suppressed, the one seen offline
+    too, and Mongo ends up with both."""
+    from newsengine.localdb import LocalDB
+    from newsengine.store.durable import DurableStore, StoreMode
+    from newsengine.store.mongo import MongoStore
+    from tests.fakes.fake_mongo import FakeMongo
+
+    fake = FakeMongo()
+    clock = FakeClock(NOW)
+    url = "https://www.reuters.com/markets/nvidia-tz-bug"
+    offline_url = "https://www.reuters.com/markets/nvidia-seen-offline"
+
+    def make(db: LocalDB) -> DurableStore:
+        remote = MongoStore("mongodb://fake", "newsengine", client_factory=fake)
+        return DurableStore(remote, InMemoryStore(), db, clock, tickers=["NVDA"])
+
+    db = LocalDB(tmp_path / "one.sqlite3")
+    first = make(db)
+    await first.init()
+    assert await _bare_poller(first, clock).ingest([_item(url, "Nvidia tz bug", 300, clock)]) == []
+    await first.drain()
+    assert first.outbox_depth() == 0
+    db.close()
+
+    fake.server.down = True
+    db2 = LocalDB(tmp_path / "two.sqlite3")  # no local state survived either
+    store = make(db2)
+    await store.init()
+    assert store.mode is StoreMode.DEGRADED
+    p = _bare_poller(store, clock)
+    assert await p.ingest([]) == []
+    assert await p.ingest([_item(offline_url, "Nvidia seen offline", 300, clock)]) == []
+    fake.server.down = False
+    await store.drain()
+    assert store.mode is StoreMode.MONGO
+    clock.advance(5 * 3600)
+    again = await p.ingest(
+        [
+            _item(url, "Nvidia tz bug", 300, clock),
+            _item(offline_url, "Nvidia seen offline", 300, clock),
+            _item(url + "-2", "Nvidia signs a different deal", 299, clock),
+        ]
+    )
+    assert [a.title for a in again] == ["Nvidia signs a different deal"]
+    await store.drain()
+    remote = MongoStore("mongodb://fake", "newsengine", client_factory=fake)
+    kept = await remote.get_ingest_state(FUTURE_REJECTS_KEY)
+    assert kept is not None and len(json.loads(kept.cursor or "{}")) == 2
+    db2.close()

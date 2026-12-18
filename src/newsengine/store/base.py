@@ -135,6 +135,8 @@ class Store(Protocol):
 
     # alerts and digests
     async def add_alert(self, a: Alert) -> bool: ...  # False if dedupe key (or id) exists
+    # put back a row that already exists (start-up, read-back); never for a fresh alert
+    async def restore_alert(self, a: Alert) -> bool: ...
     async def update_alert(self, a: Alert) -> None: ...  # merges ``delivered``, never clears
     async def alerts(
         self,

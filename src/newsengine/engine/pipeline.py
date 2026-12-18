@@ -533,7 +533,7 @@ class Engine:
         for aid, a in found.items():
             if a.seq is None and aid in first_seq:
                 a.seq = first_seq[aid]
-            if await self.store.add_alert(a):
+            if await self.store.restore_alert(a):
                 added += 1
         if added:
             log.info("engine.alerts_rehydrated", added=added)

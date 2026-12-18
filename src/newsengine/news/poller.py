@@ -29,7 +29,6 @@ Returns the new relevant articles, oldest first.
 
 from __future__ import annotations
 
-import json
 import random
 from collections.abc import Mapping, Sequence
 from datetime import datetime, time, timedelta
@@ -47,6 +46,12 @@ from newsengine.reliability.errors import AllProvidersFailed, Offline, classify_
 from newsengine.reliability.limiter import ProviderLimiter
 from newsengine.scheduling import Cadence
 from newsengine.store.base import Store
+from newsengine.store.ingest import (
+    FUTURE_REJECTS_KEY,
+    dump_rejects,
+    merge_rejects,
+    parse_rejects,
+)
 
 log = get_logger(__name__)
 
@@ -60,7 +65,6 @@ DEFAULT_OVERLAPS: Mapping[str, timedelta] = {"massive_news": timedelta(minutes=7
 
 # URLs rejected for a future timestamp [O-60(a)]: remembered this long after they were last
 # seen, and never more than this many (oldest dropped first)
-FUTURE_REJECTS_KEY = "poller:future_rejects"
 FUTURE_REJECT_TTL = timedelta(days=30)
 FUTURE_REJECT_MAX = 5000
 
@@ -100,7 +104,7 @@ class NewsPoller:
         self.primaries = list(primaries)
         self.media_chain = media_chain
         self.store = store
-        self._future_rejects: dict[str, datetime] | None = None
+        self._future_rejects: dict[str, datetime] = {}
         self.relevance = relevance
         self.clock = clock
         self.cadences = dict(DEFAULT_CADENCES if cadences is None else cadences)
@@ -243,8 +247,7 @@ class NewsPoller:
         """Normalise, gate and exact-dedupe ``items``; return the new relevant articles."""
         new: list[Article] = []
         now = self.clock.now()
-        rejects = await self._load_future_rejects()
-        before = dict(rejects)
+        rejects, stored = await self._load_future_rejects(now)
         for item in sorted(items, key=lambda i: (i.published_at, i.provider, i.url)):
             url_key = url_key_for(canonical_url(item.url)) if item.url.strip() else None
             if url_key is not None and url_key in rejects:
@@ -274,34 +277,44 @@ class NewsPoller:
                 continue
             if await self.store.upsert_article(article) and not roundup:
                 new.append(article)
-        await self._save_future_rejects(rejects, before, now)
+        await self._save_future_rejects(rejects, stored, now)
         return new
 
-    async def _load_future_rejects(self) -> dict[str, datetime]:
-        """url key -> when we last saw it rejected; read from the store once per process."""
-        if self._future_rejects is None:
-            st = await self.store.get_ingest_state(FUTURE_REJECTS_KEY)
-            loaded: dict[str, datetime] = {}
-            try:
-                raw = json.loads(st.cursor) if st is not None and st.cursor else {}
-                loaded = {str(k): datetime.fromisoformat(v) for k, v in raw.items()}
-            except (ValueError, TypeError, AttributeError):
-                log.warning("news.future_rejects_unreadable")
-            self._future_rejects = loaded
-        return self._future_rejects
+    async def _load_future_rejects(
+        self, now: datetime
+    ) -> tuple[dict[str, datetime], dict[str, datetime]]:
+        """(url key -> when we last saw it rejected, what the store holds).
 
-    async def _save_future_rejects(
-        self, rejects: dict[str, datetime], before: Mapping[str, datetime], now: datetime
-    ) -> None:
+        The store is read on every ingest and merged with what this process has seen: a
+        poller that started while Mongo was down begins with an empty memory, and the stored
+        one only shows up after the store's warm-up. Expired entries are dropped before any
+        lookup, so a URL is suppressed for the TTL after its last sighting and no longer."""
+        stored: dict[str, datetime] = {}
+        st = await self.store.get_ingest_state(FUTURE_REJECTS_KEY)
+        try:
+            stored = parse_rejects(st.cursor if st is not None else None)
+        except ValueError:
+            log.warning("news.future_rejects_unreadable")
+        rejects = merge_rejects(stored, self._future_rejects)
         for key in [k for k, seen in rejects.items() if now - seen > FUTURE_REJECT_TTL]:
             del rejects[key]
+        self._future_rejects = rejects
+        return rejects, stored
+
+    async def _save_future_rejects(
+        self, rejects: dict[str, datetime], stored: Mapping[str, datetime], now: datetime
+    ) -> None:
         for key in sorted(rejects, key=lambda k: (rejects[k], k))[:-FUTURE_REJECT_MAX]:
             del rejects[key]
-        if rejects == before:
+        if rejects == stored:
             return
-        cursor = json.dumps({k: rejects[k].isoformat() for k in sorted(rejects)})
         await self.store.set_ingest_state(
-            IngestState(key=FUTURE_REJECTS_KEY, last_success=now, watermark=now, cursor=cursor)
+            IngestState(
+                key=FUTURE_REJECTS_KEY,
+                last_success=now,
+                watermark=now,
+                cursor=dump_rejects(rejects),
+            )
         )
 
 
