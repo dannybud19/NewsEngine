@@ -520,6 +520,20 @@ async def test_named_rival_at_end_of_subject(headline: str) -> None:
     assert not up.is_new and up.story.event_type is EventType.MA_ACQUIRER
 
 
+@pytest.mark.parametrize(
+    "method", ["As Yet Undisclosed Financing", "In House Funding", "At Market Financing"]
+)
+async def test_financing_method_does_not_join_via(method: str) -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(
+        InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=FULL_ALIASES
+    )
+    await feed(cl, clock, make_article("Alphabet to buy Via", "GOOGL", T0))
+    title = f"Alphabet To Acquire TikTok Rival Via {method}"
+    (up,) = await feed(cl, clock, make_article(title, "GOOGL", T0 + M))
+    assert up.is_new and up.story.event_type is EventType.MA_ACQUIRER
+
+
 async def test_rival_name_starting_with_a_preposition() -> None:
     clock = FakeClock(T0)
     cl = Clusterer(
