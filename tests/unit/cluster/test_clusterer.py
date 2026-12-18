@@ -832,6 +832,10 @@ async def test_earnings_labels_attach_to_their_figure(phrase, metric, other, rev
     "phrase, other",
     [
         ("revenue rose 20% from $30 billion to $36 billion", "revenue $42 billion"),
+        ("forecast EPS raised from $0.72-$0.75 to $0.85-$0.90", "EPS $1.10"),
+        ("forecast EPS raised from $0.72-$0.75 to $0.85-$0.90", "EPS $0.72"),
+        ("from $30 billion in sales to $0.85 EPS, the key numbers", "EPS $0.72"),
+        ("from $30 billion in sales to $0.85 EPS, the key numbers", "revenue $42 billion"),
         ("$0.81 per share up from $0.72", "EPS $0.62"),
         ("$35 billion revenue up from $30 billion", "revenue $30 billion"),
         ("up from $0.72 in diluted EPS to $0.85", "EPS $0.72"),
@@ -849,6 +853,28 @@ async def test_metric_names_the_reported_amount(phrase, other, reverse) -> None:
     for i, title in enumerate(titles):
         await feed(cl, clock, make_article(title, at=T0 + i * M))
     assert len(cl.stories()) == 2
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        (
+            "raises guidance: revenue rises from $30 billion to $35 billion",
+            "raises guidance: EPS $0.85",
+        ),
+        ("Q3 earnings: estimated EPS ranges from $0.72 to $0.85", "Q3 earnings: $0.72 EPS"),
+        ("Q3 earnings: estimated EPS ranges from $0.72 to $0.85", "Q3 earnings: $0.85 EPS"),
+        ("Q3 earnings: EPS raised from $0.72-$0.75 to $0.85-$0.90", "Q3 earnings: $0.85 EPS"),
+        ("Q3 earnings: EPS raised from $0.72-$0.75 to $0.85-$0.90", "Q3 earnings: $0.90 EPS"),
+    ],
+)
+async def test_matching_interval_and_guidance_reports(first, second, reverse) -> None:
+    cl, clock = make()
+    phrases = (second, first) if reverse else (first, second)
+    for i, phrase in enumerate(phrases):
+        await feed(cl, clock, make_article(f"Nvidia {phrase}", at=T0 + i * M))
+    assert len(cl.stories()) == 1
 
 
 @pytest.mark.parametrize("reverse", [False, True])

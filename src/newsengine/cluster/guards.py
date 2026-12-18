@@ -151,9 +151,13 @@ def parse_money_metrics(text: str) -> list[tuple[float, str]]:
         previous_end = amounts[i - 1].end() if i else 0
         before = text[previous_end : amounts[i].start()]
         i += 1
+        # A hyphen binds the interval before any comparison between intervals.
+        while i < len(amounts) and text[amounts[i - 1].end() : amounts[i].start()].strip() == "-":
+            i += 1
+        boundary = i
         interior = None
         if i < len(amounts):
-            interior = _transition(before, text[amounts[start].end() : amounts[i].start()])
+            interior = _transition(before, text[amounts[i - 1].end() : amounts[i].start()])
             if interior is not None:
                 i += 1
         while i < len(amounts) and _RANGE_LINK.fullmatch(
@@ -169,12 +173,21 @@ def parse_money_metrics(text: str) -> list[tuple[float, str]]:
             has_next=i < len(amounts),
             transition=interior is not None,
         )
-        if interior:
-            metric = interior if not metric or metric == interior else ""
-        for index, amount in enumerate(amounts[start:i]):
+        # Two explicit labels describe independent metrics. A stated range
+        # also keeps both endpoints. Only a change of the same metric has
+        # historical values, which must never participate in comparisons.
+        initial = interior or metric
+        metric = metric or initial
+        if (
+            interior is not None
+            and initial == metric
+            and not re.search(r"\branges? from\s*$", before, re.I)
+        ):
+            initial = "historical"
+        for index, amount in enumerate(amounts[start:i], start):
             value = float(amount["num"].replace(",", ""))
             unit = (amount["unit"] or "").lower()
-            label = "" if index == 0 and interior is not None else metric
+            label = initial if index < boundary else metric
             out.append((round(value * _UNITS.get(unit, 1.0), 2), label))
     return out
 
@@ -200,6 +213,8 @@ def _compare_money(
     result = None
     for x, kx in zip(xs, ma, strict=True):
         for y, ky in zip(ys, mb, strict=True):
+            if "historical" in (kx, ky):
+                continue
             if kx and ky:
                 if kx != ky:
                     continue
