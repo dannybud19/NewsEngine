@@ -26,6 +26,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
 
+from newsengine.classify.deals import deal
 from newsengine.models import Article
 from newsengine.taxonomy import (
     PRIMARY_CONFIDENCE,
@@ -308,20 +309,6 @@ _HEDGE = _rx(
     r"\brumou?r(?:s|ed)?\b",
     r"\bexplor(?:es|ing)\b",
 )
-# Who is buying whom, for the watched company of one ticker [review #17]:
-# active "X to acquire Y" / "X makes takeover offer for Y": X acquires, Y is the target;
-# passive "Y agrees to be acquired by X" / "Y receives bid from X": Y is the target.
-_ACQUIRE_VERB = re.compile(
-    r"\b(?:acquire|acquires|acquiring|buy|buys|buying|purchase|purchases|takeover of|"
-    r"(?:takeover |buyout )?(?:bids?|offers?|approach) for|merge with|acquisition of|buyout of)\b"
-    r"(?!\s+back)",
-    re.IGNORECASE,
-)
-_PASSIVE_BY = re.compile(
-    r"\b(?:to be|being|was|is|be|agree[sd]? to be) (?:acquired|bought|taken private|taken over)"
-    r"(?: by)?\b|\breceives? .{0,30}\b(?:bid|offer|takeover|buyout|approach)\b(?: from)?",
-    re.IGNORECASE,
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,40 +325,17 @@ def _matches(text: str) -> list[EventType]:
     return sorted(found, key=lambda t: (-SPEC[t].severity, _ORDER[t]))
 
 
-def _named(s: str, aliases: Sequence[str]) -> bool:
-    return any(re.search(rf"\b{re.escape(a.lower())}\b", s.lower()) for a in aliases if a)
-
-
-def deal_role(text: str, aliases: Sequence[str]) -> EventType | None:
-    """TAKEOVER_TARGET or MA_ACQUIRER for the company named by ``aliases``, None when the
-    text does not say (or no aliases are given)."""
-    if not aliases:
-        return None
-    for rx, before_role, after_role in (
-        (_PASSIVE_BY, _E.TAKEOVER_TARGET, _E.MA_ACQUIRER),
-        (_ACQUIRE_VERB, _E.MA_ACQUIRER, _E.TAKEOVER_TARGET),
-    ):
-        m = rx.search(text)
-        if m is None:
-            continue
-        before, after = text[: m.start()], text[m.end() :]
-        if _named(before, aliases):
-            return before_role
-        if _named(after, aliases):
-            return after_role
-    return None
-
-
 def _sorted(found: Sequence[EventType]) -> list[EventType]:
     return sorted(dict.fromkeys(found), key=lambda t: (-SPEC[t].severity, _ORDER[t]))
 
 
 def _refine(found: list[EventType], text: str, aliases: Sequence[str]) -> list[EventType]:
-    deal = {_E.MA_ACQUIRER, _E.TAKEOVER_TARGET}
-    if deal & set(found):
-        role = deal_role(text, aliases)
+    types = {_E.MA_ACQUIRER, _E.TAKEOVER_TARGET}
+    if aliases and types.intersection(found):
+        role, _ = deal(text, aliases)
+        found = [t for t in found if t not in types]
         if role is not None:
-            found = _sorted([role if t in deal else t for t in found])
+            found = _sorted([*found, role])
     if _E.EXEC_EXIT in found and _PLANNED_RETIREMENT.search(text):
         found = _sorted([_E.EXEC_CHANGE_PLANNED if t is _E.EXEC_EXIT else t for t in found])
     return found

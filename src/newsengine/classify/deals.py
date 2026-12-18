@@ -1,0 +1,105 @@
+"""Resolve one acquisition predicate and its two noun phrases [O-64(c)]."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+from newsengine.news.normalise import normalise_title
+from newsengine.taxonomy import EventType
+
+# Match the whole verb group so the left edge bounds the subject. The right
+# edge begins the object. Multiple predicates have no unambiguous pairing.
+_PREDICATE = re.compile(
+    r"\b(?:(?:reportedly |is )?(?:in talks |agree[sd]? |plans? |expected |set |seeks? )?"
+    r"(?:to |will )?)"
+    r"(?:(?P<passive>(?:be |being |was |is )?(?:acquired|bought|taken over|taken private) by"
+    r"|receives? (?:a )?(?:takeover |buyout )?(?:bid|offer|approach) from)"
+    r"|(?:acquires?|buys?|purchases?)(?! back)"
+    r"|(?:makes? )?(?:takeover |buyout )?(?:bids?|offers?|approach) for"
+    r"|merges? with|acquisition of|takeover of|buyout of)\b",
+    re.I,
+)
+# A descriptive noun introduces the name in apposition. It is never itself
+# the name, nor is any part of the description preceding it.
+_DESCRIPTOR = re.compile(r"\b(?:rival|competitor|challenger|startup|maker)\b,?\s*", re.I)
+_SUFFIX = re.compile(r",?\s+(?:inc|corp|corporation|ltd|plc|llc)\.?$", re.I)
+_NAME = re.compile(r"(?=[\w&.:-]*[A-Z])[\w&.:-]+")
+_TERMS = re.compile(r"\s+(?:in|for|at|with|under)\s+")
+
+
+@dataclass(frozen=True)
+class Party:
+    name: str
+    short: str | None = None
+
+    def matches(self, other: Party) -> bool:
+        return self.name == other.name or self.name == other.short or self.short == other.name
+
+
+def _party(phrase: str, own: set[str], *, subject: bool) -> Party | None:
+    phrase = phrase.strip(" ,.")
+    if not subject:
+        # A prepositional adjunct follows the object. Its contents (price,
+        # consideration, valuation, etc.) are irrelevant to its identity.
+        phrase = _TERMS.split(phrase, maxsplit=1)[0]
+    descriptor = _DESCRIPTOR.search(phrase)
+    if descriptor:
+        # No scanning across clauses or jumping from a named party into
+        # an unrelated description in the tail.
+        if "," in phrase[: descriptor.start()] or _DESCRIPTOR.search(phrase, descriptor.end()):
+            return None
+        description = phrase[: descriptor.start()].split()
+        phrase = phrase[descriptor.end() :]
+        # Only a product name before "maker" can itself be a phrase.
+        # Otherwise a complex prefix may contain a second actor.
+        if len(description) > 1 and not descriptor[0].lower().startswith("maker"):
+            return None
+    name = phrase.strip(" ,.")
+    if not subject:
+        name = name.partition(",")[0]
+    name = _SUFFIX.sub("", name)
+    if not name:
+        return None
+    if name.lower() in own:
+        return Party(name.lower())
+    words = name.split()
+    if not all(_NAME.fullmatch(word) for word in words):
+        return None
+    if descriptor and len(words) > 1:
+        # Title-cased prose after an unnamed descriptor is indistinguishable
+        # from a proper name. Require a bounded subject or a stylised brand.
+        if len(words) != 2:
+            return None
+        if not name.isupper():
+            if not (subject and descriptor[0].islower()):
+                return None
+            # Allow an abbreviated report of a named apposition, retaining
+            # the complete name when comparing two expanded subjects.
+            return Party(name.lower(), words[0].lower())
+    return Party(name.lower())
+
+
+def deal(text: str, aliases: Iterable[str]) -> tuple[EventType | None, Party | None]:
+    """Return a role only for an exact company name in a party slot.
+
+    An identified buyer need not have a named target. In that case there
+    is no counterparty evidence for either a merge or a conflict.
+    """
+    headline, _ = normalise_title(text, preserve_case=True)
+    predicates = list(_PREDICATE.finditer(headline))
+    if len(predicates) != 1:
+        return None, None
+    verb = predicates[0]
+    own = {alias.lower() for alias in aliases}
+    left = _party(headline[: verb.start()], own, subject=True)
+    right = _party(headline[verb.end() :], own, subject=False)
+    buyer, target = (right, left) if verb["passive"] else (left, right)
+    buying = buyer is not None and buyer.name in own
+    selling = target is not None and target.name in own
+    if buying == selling:
+        return None, None
+    if buying:
+        return EventType.MA_ACQUIRER, target
+    return EventType.TAKEOVER_TARGET, buyer

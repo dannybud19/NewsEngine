@@ -42,18 +42,18 @@ from typing import Any
 
 import numpy as np
 
+from newsengine.classify.deals import Party, deal
 from newsengine.classify.rules import RUMOUR_FLAG, classify
 from newsengine.clock import Clock
 from newsengine.cluster.embedder import Embedder, HashingEmbedder, embed_text
 from newsengine.cluster.guards import (
     Features,
-    counterparty,
     hard_conflict,
     is_roundup,
     money_match,
 )
 from newsengine.cluster.shingles import copy_similarity
-from newsengine.config import ClusteringSettings, EmbedderThresholds
+from newsengine.config import DEFAULT_TICKERS, ClusteringSettings, EmbedderThresholds
 from newsengine.logging import get_logger
 from newsengine.models import (
     Article,
@@ -160,7 +160,14 @@ class Clusterer:
         self.cfg = cfg
         self.clock = clock
         self.aliases = {k.upper(): list(v) for k, v in (aliases or {}).items()}
-        self._deal_names = {t: _deal_names(t, names) for t, names in self.aliases.items()}
+        companies = (
+            aliases
+            if aliases is not None
+            else {t.symbol: [t.company, *t.aliases] for t in DEFAULT_TICKERS}
+        )
+        self._deal_names = {
+            t.upper(): _deal_names(t.upper(), names) for t, names in companies.items()
+        }
         self._canon = {name: t.lower() for t, names in self._deal_names.items() for name in names}
         self._stories: dict[str, _Live] = {}
         self._by_ticker: dict[str, list[str]] = {}
@@ -168,7 +175,7 @@ class Clusterer:
         self._features: dict[str, Features] = {}
         self._ptype: dict[tuple[str, str], EventType] = {}  # (article id, ticker) -> type
         # (article id, ticker) -> deal counterparty seen from that ticker [O-64(c)]
-        self._cparty: dict[tuple[str, str], str | None] = {}
+        self._cparty: dict[tuple[str, str], Party | None] = {}
         self._vectors: dict[str, np.ndarray] = {}
         self._vec_cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self._roundups: dict[date, list[str]] = {}
@@ -246,6 +253,7 @@ class Clusterer:
             if a.id in self._articles:
                 continue
             a = a.model_copy(deep=True)
+            self._classify(a)
             self._articles[a.id] = a
             self._features[a.id] = Features.of_article(a)
             self._join(lv, a, touched, layer="enrich")
@@ -337,7 +345,7 @@ class Clusterer:
             base, event_type=self._type(aid, ticker), counterparty=self._counterparty(aid, ticker)
         )
 
-    def _counterparty(self, aid: str, ticker: str) -> str | None:
+    def _counterparty(self, aid: str, ticker: str) -> Party | None:
         """The deal counterparty as seen from ``ticker``: never the watched company itself,
         so "Microsoft to acquire Activision" and "Activision agrees to be acquired by
         Microsoft" both give "activision" for MSFT [O-64(c)]."""
@@ -345,10 +353,12 @@ class Clusterer:
         if key not in self._cparty:
             a = self._articles.get(aid)
             own = self._deal_names.get(ticker, {ticker})
-            other = counterparty(a.title, own) if a is not None else None
+            other = deal(a.title, own)[1] if a is not None else None
             # another watched company under any of its names is one counterparty:
             # "Microsoft" and "MSFT", "Google" and "Alphabet"
-            self._cparty[key] = self._canon.get(other, other) if other else None
+            if other and other.name in self._canon:
+                other = Party(self._canon[other.name])
+            self._cparty[key] = other
         return self._cparty[key]
 
     def _classify(self, a: Article) -> None:
@@ -356,7 +366,7 @@ class Clusterer:
         MA_ACQUIRER for MSFT and TAKEOVER_TARGET for NVDA [review #17]. The article-level
         ``event_type`` is the one for its first ticker."""
         tickers = list(dict.fromkeys(t.upper() for t in a.tickers))
-        per = {t: classify(a, aliases=[t, *self.aliases.get(t, [])]) for t in tickers}
+        per = {t: classify(a, aliases=sorted(self._deal_names.get(t, {t}))) for t in tickers}
         for t, ct in per.items():
             self._ptype[(a.id, t)] = ct.event_type
         if a.event_type is not None and a.source_kind is not SourceKind.FILING:
@@ -479,9 +489,14 @@ class Clusterer:
             s = lv.story
             if s.event_type is not et or self._story_conflict(fa, s) is not None:
                 continue
-            if et is EventType.MA_ACQUIRER:
+            if et in {EventType.MA_ACQUIRER, EventType.TAKEOVER_TARGET}:
                 seed = self._feat(s.seed_article_id, ticker)
-                if not (fa.counterparty and seed and seed.counterparty == fa.counterparty):
+                if not (
+                    fa.counterparty
+                    and seed
+                    and seed.counterparty
+                    and seed.counterparty.matches(fa.counterparty)
+                ):
                     continue
             return lv
         return None
@@ -496,7 +511,7 @@ class Clusterer:
             fm = self._feat(mid, s.ticker)
             if fa is None or fm is None:
                 continue
-            if fa.counterparty and fa.counterparty == fm.counterparty:
+            if fa.counterparty and fm.counterparty and fa.counterparty.matches(fm.counterparty):
                 return True
             if any(money_match(x, y, self.cfg.money_tolerance) for x in fa.money for y in fm.money):
                 return True
@@ -703,9 +718,14 @@ class Clusterer:
             lv.salient |= self._salient(m, s.ticker)
         if not members:
             return
-        head = min(members, key=self._headline_rank)
+        # A semantic match, copy, or enrichment result can mention a deal
+        # without reporting it for this ticker. Only role evidence confirms it.
+        evidence = members
+        if s.event_type in {EventType.MA_ACQUIRER, EventType.TAKEOVER_TARGET}:
+            evidence = [m for m in members if self._ptype.get((m.id, s.ticker)) is s.event_type]
+        head = min(evidence or members, key=self._headline_rank)
         s.headline_article_id, s.headline, s.one_line = head.id, head.title, head.one_line
-        count = count_outlets(members, min(m.seen_at for m in members))
+        count = count_outlets(evidence, min(m.seen_at for m in members))
         s.outlets = sorted(count.outlets)
         s.weighted_outlets_30m = count.weighted
         s.tier1_outlets_30m = count.tier1_in_window

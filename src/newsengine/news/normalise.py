@@ -261,7 +261,7 @@ def clean_title(title: str) -> str:
     return _WS.sub(" ", unicodedata.normalize("NFKC", title)).strip()
 
 
-def normalise_title(title: str) -> tuple[str, TitleFlags]:
+def normalise_title(title: str, *, preserve_case: bool = False) -> tuple[str, TitleFlags]:
     """``(title_norm, flags)``; title_norm is the key and similarity form (research 04 s3.2)."""
     t = clean_title(title)
     is_update = is_correction = is_exclusive = False
@@ -282,7 +282,9 @@ def normalise_title(title: str) -> tuple[str, TitleFlags]:
         t = stripped
     t = _TICKER_TAG.sub(" ", t)
     t = _CASHTAG.sub(" ", t)
-    t = _WS.sub(" ", t).strip().lower()
+    t = _WS.sub(" ", t).strip()
+    if not preserve_case:
+        t = t.lower()
     return t, TitleFlags(is_update, is_correction, is_exclusive)
 
 

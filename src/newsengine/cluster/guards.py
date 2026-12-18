@@ -23,6 +23,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Final
 
+from newsengine.classify.deals import Party, deal
 from newsengine.models import Article, Direction
 from newsengine.news.outlets import ROUNDUP_FLAG
 from newsengine.taxonomy import GENERIC_TYPES, ROUNDUP_MIN_TICKERS, EventType
@@ -244,113 +245,22 @@ _SKIP: Final[frozenset[str]] = frozenset(
 )
 
 
-_LEAD_TAGS: Final[frozenset[str]] = frozenset(
-    {"exclusive", "update", "breaking", "corrected", "report", "sources", "wrapup", "alert"}
-)
-_PARTY_CONNECTOR = re.compile(
-    r"in|for|to|from|as|at|on|after|before|by|amid|with|and|or|of|over|under|"
-    r"following|through|during|near|without|while|despite|into|outside|ahead|about"
-)
-_PARTY_PREDICATE = re.compile(
-    r"says|agrees|agreed|set|plans|seeks|is|will|was|has|had|could|may|would|might|"
-    r"expected|reportedly|likely|said|being|now|ready|poised|acquired|bought|gets|eyes|weighs",
-    re.IGNORECASE,
-)
-_DEAL_TERMS = re.compile(
-    r"(?:for|in|at|with|under)\s+"
-    r"(?:(?:a|an|the|about|roughly|nearly|up to|over|around|more than|less than|"
-    r"approximately|undisclosed|unspecified|estimated|reported|mix of|combination of|"
-    r"all[- ](?:cash|stock)|cash[- ]and[- ]stock)\s+)*"
-    r"(?:(?:us|ca|au)?[$£€¥]?\s*\d|(?:usd|eur|gbp|jpy|cad|aud)\s*\d|"
-    r"(?:cash|stock|shares|fee|sum|amount|terms|price|deal|bid|transaction|"
-    r"agreement|offer|valuation|talks)\b)",
-    re.IGNORECASE,
-)
-
-
-def _cap_key(raw: str) -> str | None:
-    """Lower-case key of one capitalised word ("Peloton's," -> "peloton"), else None."""
-    word = raw.strip(',.;:!?"()[]')
-    if not word or not _CAP_TOKEN.fullmatch(word):
-        return None
-    return re.sub(r"'s$", "", word.lower()) or None
-
-
-def _via_is_name(name: list[str]) -> bool:
-    """Distinguish Via (Transportation) from a phrase such as Via Outside Financing."""
-    length = 2 if len(name) > 1 and _cap_key(name[1]) == "transportation" else 1
-    tail = name[length:]
-    if not tail or name[length - 1].endswith((",", ":", ";", ".")):
-        return True
-    # A preposition alone is ambiguous ("in house funding", "as yet
-    # undisclosed financing"). Require a price or a deal phrase.
-    if _DEAL_TERMS.match(" ".join(tail)):
-        return True
-    # A passive subject ends immediately before "acquired by" or "bought by".
-    return tail[-1].lower() in {"be", "is", "was", "being", "been"} and (
-        tail[0].lower() == "to" or _PARTY_PREDICATE.fullmatch(tail[0]) is not None
-    )
-
-
-def _party_name(words: list[str], index: int, key: str) -> str | None:
-    """In 'TikTok rival Triller', the first name describes the target.
-    An unnamed rival provides no positive evidence of a match.
-    """
-    if index + 1 < len(words) and words[index + 1].lower() in {"rival", "competitor", "challenger"}:
-        name = words[index + 2 :]
-        target = _cap_key(name[0]) if name else None
-        if target is None or target in _SKIP or _PARTY_PREDICATE.fullmatch(target):
-            return None
-        # Recognise company names that also start with a preposition.
-        if target == "about" and len(name) > 1 and _cap_key(name[1]) == "you":
-            return target
-        if _PARTY_CONNECTOR.fullmatch(target) or (target == "via" and not _via_is_name(name)):
-            return None
-        return target
-    return key
-
-
-def _subject(text: str, own: frozenset[str]) -> str | None:
-    """The first company-like word of ``text`` that is not one of ``own``: the subject of a
-    passive deal headline ("Activision agrees to be acquired by ..." -> "activision")."""
-    words = text.split()
-    for i, raw in enumerate(words):
-        if raw.endswith(":"):
-            continue  # "EXCLUSIVE:"
-        key = _cap_key(re.sub(r"^\d+-", "", raw))  # "UPDATE 2-Activision"
-        if key is None or key in _SKIP or key in _LEAD_TAGS or key in own:
-            continue
-        return _party_name(words, i, key)
-    return None
-
-
 def counterparty(text: str, own: Iterable[str] = ()) -> str | None:
-    """The other company in a deal headline ("to buy Peloton" -> "peloton"), from the original
-    casing: the first capitalised word after a deal verb. None when there is none.
-
-    ``own`` names the watched company (ticker, company name, aliases). When the word after
-    the deal verb is the watched company itself (passive voice: "Activision agrees to be
-    acquired by Microsoft", read for MSFT), the counterparty is the headline's subject
-    instead, so the active and the passive headline of one deal name the same counterparty
-    [O-64(c)]."""
-    mine = frozenset(w for name in own for w in name.lower().split())
+    """For a watched company use only the other party of a resolved deal.
+    Unscoped text features retain the original lexical object hint.
+    """
+    names = tuple(own)
+    if names:
+        party = deal(text, names)[1]
+        return party.name.split()[0] if party else None
     for m in _DEAL_LEAD.finditer(text):
-        rest = text[m.end() :]
-        words = rest.split()
-        for i, raw in enumerate(words[:4]):
+        for raw in text[m.end() :].split()[:4]:
             word = raw.strip(',.;:!?"()[]')
-            if not word or word.lower() in _SKIP:
+            if not word or word.lower() in _SKIP or word.startswith("$") or word[0].isdigit():
                 continue
-            if word.startswith("$") or word[0].isdigit():
-                continue
-            key = _cap_key(word)
-            if key is None:
-                break
-            if mine:  # resolve the target only for a ticker-specific deal
-                key = _party_name(words, i, key)
-            if key in mine:
-                return _subject(text[: m.start()], mine)
-            return key
+            if _CAP_TOKEN.fullmatch(word):
+                return word.lower().removesuffix("'s")
+            break
     return None
 
 
@@ -436,7 +346,7 @@ class Features:
     periods: frozenset[str]
     money: tuple[float, ...]
     direction: Direction | None
-    counterparty: str | None
+    counterparty: Party | None
     roundup: bool = False
     roles: frozenset[str] = frozenset()
     guidance: str | None = None
@@ -447,13 +357,14 @@ class Features:
         cls, text: str, event_type: EventType | None = None, *, roundup: bool = False
     ) -> Features:
         money = parse_money_metrics(text)
+        other = counterparty(text)
         return cls(
             event_type=event_type,
             periods=fiscal_periods(text),
             money=tuple(v for v, _ in money),
             money_metrics=tuple(k for _, k in money),
             direction=direction(text),
-            counterparty=counterparty(text),
+            counterparty=Party(other) if other else None,
             roundup=roundup,
             roles=exec_roles(text),
             guidance=guidance_direction(text),
@@ -498,6 +409,6 @@ def hard_conflict(
         and (fa.event_type in EXEC_TYPES or fb.event_type in EXEC_TYPES)
     ):
         return "role"
-    if fa.counterparty and fb.counterparty and fa.counterparty != fb.counterparty:
+    if fa.counterparty and fb.counterparty and not fa.counterparty.matches(fb.counterparty):
         return "counterparty"
     return None

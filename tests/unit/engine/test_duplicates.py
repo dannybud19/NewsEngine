@@ -27,6 +27,7 @@ from newsengine.store.durable import DurableStore, StoreMode
 from newsengine.store.ingest import FUTURE_REJECTS_KEY, parse_rejects
 from newsengine.store.memory import InMemoryStore
 from newsengine.store.mongo import MongoStore
+from newsengine.taxonomy import EventType
 from tests.fakes import fixture_day
 from tests.fakes.fake_mongo import FakeMongo
 from tests.fakes.market import FakeMarket, bus_events, engine_settings, et, make_engine, uk
@@ -437,6 +438,58 @@ async def test_pending_reject_replay_preserves_both_histories(tmp_path: Path, le
     fake.server.down = True
     async with _restart(tmp_path, fake, clock, "four") as (engine, store):
         assert await engine.news_poller.ingest([online, offline]) == []
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "other",
+    [
+        "Nvidia rival AMD agrees to be acquired by Microsoft",
+        "Microsoft to buy Nvidia competitor, AMD",
+        "Microsoft to acquire a rival of Nvidia",
+        "Rival of Nvidia agrees to be acquired by Microsoft",
+        "Microsoft to acquire AMD, a rival of Nvidia",
+        "AMD, backed by Nvidia, agrees to be acquired by Microsoft",
+        "Microsoft to acquire Nvidia-backed CoreWeave",
+        "Microsoft to buy AI startup backed by Nvidia",
+        "Microsoft to buy AMD after Nvidia retreats",
+        "Microsoft to buy Nvidia chip supplier",
+        "Microsoft to buy NVDA's rival",
+        "Microsoft to buy Jensen Huang",
+        "Microsoft to acquire AMD from Nvidia",
+        "Microsoft to acquire AMD from rival Nvidia",
+        "Microsoft to acquire AMD, beating rival Nvidia",
+        "AMD to be acquired by Nvidia rival Microsoft",
+    ],
+)
+async def test_only_target_can_confirm_takeover(other: str, reverse: bool) -> None:
+    clock = FakeClock(et(*DAY, 10, 0))
+    engine = make_engine(clock, FakeMarket(clock))
+    await engine.start(run_children=False)
+    await _poll_group(engine, clock, {"NVDA": 100, "MSFT": 100}, 2)
+    pair = ["Microsoft to acquire Nvidia", other]
+    if reverse:
+        pair.reverse()
+    for title, outlet in zip(pair, ("reuters", "bloomberg"), strict=True):
+        await engine.on_news([make_article(title, ("MSFT", "NVDA"), clock.now(), outlet=outlet)])
+        clock.advance(60)
+    assert not await bus_events(engine, "alert")
+    assert len(engine.clusterer.stories("MSFT")) == 2
+    nvda = engine.clusterer.stories("NVDA")
+    [target] = [s for s in nvda if s.event_type is EventType.TAKEOVER_TARGET]
+    assert target.corroboration is Corroboration.SINGLE_SOURCE
+    assert all(s.event_type is not EventType.MA_ACQUIRER for s in nvda)
+    # A second actual report still interrupts at a flat price.
+    await engine.on_news(
+        [
+            make_article(
+                "NVDA agrees to be acquired by MSFT", ("MSFT", "NVDA"), clock.now(), outlet="wsj"
+            )
+        ]
+    )
+    [push] = await bus_events(engine, "alert")
+    assert push.payload["kind"] == "critical_news" and push.payload["tickers"] == ["NVDA"]
+    await engine.stop()
 
 
 async def _poll_group(engine, clock, prices, minutes):

@@ -389,6 +389,139 @@ async def test_classifies_and_upgrades_generic_story_type() -> None:
 ALIASES = {"MSFT": ["Microsoft"], "NVDA": ["Nvidia"], "AAPL": ["Apple"]}
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "ticker,first,second,same",
+    [
+        (
+            "MSFT",
+            "Microsoft To Buy TikTok Rival Backed By SoftBank",
+            "Microsoft To Buy Slack Rival Backed By Sequoia",
+            False,
+        ),
+        (
+            "MSFT",
+            "Microsoft to acquire AI startup Perplexity",
+            "AI startup Anthropic agrees to be acquired by Microsoft",
+            False,
+        ),
+        (
+            "MSFT",
+            "Microsoft to acquire AI startup Perplexity",
+            "Perplexity agrees to be acquired by Microsoft",
+            True,
+        ),
+        (
+            "MSFT",
+            "Microsoft to buy TikTok",
+            "TikTok rival, Triller, to be acquired by Microsoft",
+            False,
+        ),
+        (
+            "MSFT",
+            "Microsoft to buy Triller",
+            "TikTok rival, Triller, to be acquired by Microsoft",
+            True,
+        ),
+        (
+            "MSFT",
+            "Microsoft to acquire Sony rival, Nintendo",
+            "Nintendo to be bought by Microsoft",
+            True,
+        ),
+        (
+            "MSFT",
+            "Microsoft to buy Call of Duty maker Activision",
+            "Video game maker Activision to be bought by MSFT",
+            True,
+        ),
+        ("NVDA", "Nvidia buys Run:ai", "Run:ai to be acquired by NVDA", True),
+        ("MSFT", "Microsoft buys Slack", "Microsoft to buy a rival of Slack", False),
+        (
+            "MSFT",
+            "Microsoft to buy TikTok rival, backed by SoftBank",
+            "Microsoft buys SoftBank",
+            False,
+        ),
+        ("MSFT", "Microsoft buys AMD", "Nvidia rival AMD agrees to be bought by Microsoft", True),
+        (
+            "MSFT",
+            "Microsoft to buy Uber rival Via for as much as $2 billion",
+            "Via to be acquired by Microsoft",
+            True,
+        ),
+        (
+            "GOOGL",
+            "Alphabet to buy Via",
+            "Alphabet to acquire Uber rival Via in a definitive agreement",
+            True,
+        ),
+        (
+            "GOOGL",
+            "Alphabet to buy Via",
+            "Alphabet to acquire Uber rival Via for as much as $2 billion",
+            True,
+        ),
+        (
+            "GOOGL",
+            "Google buys Uber competitor, Via, for roughly $3 billion",
+            "Alphabet to buy Via",
+            True,
+        ),
+        ("GOOGL", "Google buys Uber rival via debt financing", "Alphabet to buy Via", False),
+        (
+            "AMZN",
+            "Amazon buys ASOS competitor, ABOUT YOU",
+            "ABOUT YOU to be bought by Amazon",
+            True,
+        ),
+        ("AMZN", "Amazon to buy Next for $15 a share", "Next to be acquired by AMZN", True),
+        ("AMZN", "Amazon to acquire One Medical", "One Equity to be acquired by Amazon", False),
+        (
+            "AMZN",
+            "AI startup One Medical to be acquired by Amazon",
+            "AI startup One Equity to be acquired by Amazon",
+            False,
+        ),
+        ("AAPL", "Apple to buy tech startup Orbit", "Orbit to be acquired by AAPL", True),
+        ("MSFT", "Microsoft buys music startup", "Microsoft buys payments startup", False),
+    ],
+)
+async def test_deal_party_spans(ticker, first, second, same, reverse) -> None:
+    clock = FakeClock(T0)
+    aliases = {t.symbol: [t.company, *t.aliases] for t in DEFAULT_TICKERS}
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=aliases)
+    titles = (second, first) if reverse else (first, second)
+    for i, title in enumerate(titles):
+        (update,) = await feed(cl, clock, make_article(title, ticker, T0 + i * M))
+        assert update.story.event_type is EventType.MA_ACQUIRER
+    assert len(cl.stories(ticker)) == (1 if same else 2)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_similarity_is_not_takeover_evidence(reverse: bool) -> None:
+    titles = ["Microsoft to buy Nvidia", "Microsoft to buy Nvidia rival AMD"]
+    if reverse:
+        titles.reverse()
+    emb = FixtureEmbedder.from_texts({title.lower(): [1.0, 0.0] for title in titles})
+    cl, clock = make(emb)
+    for i, title in enumerate(titles):
+        await feed(cl, clock, make_article(title, "NVDA", T0 + i * M, outlet=("reuters", "wsj")[i]))
+    [story] = cl.stories("NVDA")
+    assert story.event_type is EventType.TAKEOVER_TARGET
+    assert story.corroboration is Corroboration.SINGLE_SOURCE
+    assert story.headline == "Microsoft to buy Nvidia"
+    await cl.attach(
+        story.id,
+        [
+            make_article(
+                "Microsoft to acquire AMD backed by Nvidia", "NVDA", T0 + 2 * M, outlet="bloomberg"
+            )
+        ],
+    )
+    assert cl.stories("NVDA")[0].corroboration is Corroboration.SINGLE_SOURCE
+
+
 async def test_deal_type_is_per_ticker() -> None:
     clock = FakeClock(T0)
     cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
