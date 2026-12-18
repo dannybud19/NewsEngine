@@ -256,11 +256,6 @@ _PARTY_PREDICATE = re.compile(
     r"expected|reportedly|likely|said|being|now|ready|poised|acquired|bought|gets|eyes|weighs",
     re.IGNORECASE,
 )
-_DEAL_TERMS = re.compile(
-    r"(?:for|at|in)\s+(?:(?:a|an|about|around|roughly|nearly|up to|estimated|all-stock|cash)\s+)*"
-    r"(?:[$£€\d]|deal\b|transaction\b|bid\b)",
-    re.IGNORECASE,
-)
 
 
 def _cap_key(raw: str) -> str | None:
@@ -273,16 +268,18 @@ def _cap_key(raw: str) -> str | None:
 
 def _via_is_name(name: list[str]) -> bool:
     """Distinguish Via (Transportation) from a phrase such as Via Outside Financing."""
-    full_name = len(name) > 1 and _cap_key(name[1]) == "transportation"
-    tail = name[2:] if full_name else name[1:]
-    if not tail:
+    length = 2 if len(name) > 1 and _cap_key(name[1]) == "transportation" else 1
+    tail = name[length:]
+    if not tail or name[length - 1].endswith((",", ":", ";", ".")):
         return True
-    clause = " ".join(tail).lower()
-    if _DEAL_TERMS.match(clause):
+    # These words introduce a new clause even when terms are undisclosed.
+    # Adjectives such as "Outside" can instead modify a financing method.
+    if tail[0].lower() in {"for", "in", "from", "at", "to", "as", "with", "after", "by"}:
         return True
     # A passive subject ends immediately before "acquired by" or "bought by".
-    return tail[-1].lower() in {"be", "is", "was", "being", "been"} and (
-        _PARTY_PREDICATE.fullmatch(tail[0]) is not None or clause.startswith(("in talks ", "to be"))
+    return (
+        tail[-1].lower() in {"be", "is", "was", "being", "been"}
+        and _PARTY_PREDICATE.fullmatch(tail[0]) is not None
     )
 
 
