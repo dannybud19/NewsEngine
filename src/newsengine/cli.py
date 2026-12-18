@@ -243,7 +243,8 @@ async def serve(args: argparse.Namespace) -> int:
     from newsengine.engine.pipeline import Engine
     from newsengine.engine.storage import StorageConfigError, store_backend
     from newsengine.market.calendar import StaticCalendar, make_calendar
-    from newsengine.recording.replay import ReplayTransport, load_lines
+    from newsengine.recording.replay import ReplayTransport
+    from newsengine.replay.runner import recording_lines
 
     settings = load_settings(args.config)
     check_bind(args.host or settings.api.host, unsafe=args.unsafe_bind)  # before anything else
@@ -258,7 +259,7 @@ async def serve(args: argparse.Namespace) -> int:
     transport = None
     clock: Clock
     if args.demo:
-        lines = load_lines(Path(args.demo_dir))
+        lines = recording_lines(Path(args.demo_dir))
         state_dir = args.state_dir or tempfile.mkdtemp(prefix="newsengine-demo-")
         settings = demo_settings(settings, state_dir)
         clock = ScaledClock(demo_start(lines), speed=args.speed)

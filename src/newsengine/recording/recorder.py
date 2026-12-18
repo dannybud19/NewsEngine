@@ -179,6 +179,10 @@ class Recorder:
             "body": body,
             "error": error,
         }
+        return self.append(ts, line)
+
+    def append(self, ts: datetime, line: dict[str, Any]) -> Path:
+        """Apply the same final secret scrub to HTTP and summary recordings."""
         text = self._redact(json.dumps(line, ensure_ascii=False, sort_keys=True))
         path = self.path_for(ts)
         path.parent.mkdir(parents=True, exist_ok=True)

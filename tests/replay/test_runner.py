@@ -209,3 +209,52 @@ async def test_first_alert_in_short_replay() -> None:
     assert [
         (a.kind.value, list(a.tickers)) for a in result.alerts if a.tier.value == "interrupt"
     ] == [("early_move", ["NVDA"])]
+
+
+async def test_live_recordings_supply_the_replay_summariser(tmp_path: Path) -> None:
+    from newsengine.clock import FakeClock
+
+    clock = FakeClock(fixture_day.START)
+    market = fixture_day.market(clock)
+    cfg = fixture_day.settings(app={"recordings_dir": str(tmp_path), "record": True})
+    eng = fixture_day.build_engine(clock, market.transport, cfg=cfg, record=True)
+    await eng.start()
+    await clock.run_until(fixture_day.START + timedelta(minutes=30))
+    await eng.stop()
+    day = tmp_path / fixture_day.START.date().isoformat()
+    recorded = runner.load_recorded_summaries(day)
+    assert recorded and all(r.is_model_output for r in recorded.values())
+    replay = await replay_dir(day, cfg)
+    assert replay.summary_hits > 0
+    reasons = {r.reason for r in recorded.values()}
+    assert any(a.reason in reasons for a in replay.alerts)
+
+
+async def test_late_summary_redacted_and_recording_failure_nonfatal(tmp_path: Path) -> None:
+    import asyncio
+
+    from newsengine.clock import FakeClock
+    from newsengine.summarise import FakeSummariser
+    from tests.unit.summarise.helpers import T0, article, request
+
+    secret = "sample-contact@example.com"
+    clock = FakeClock(T0)
+    market = fixture_day.market(clock)
+    cfg = fixture_day.settings(app={"recordings_dir": str(tmp_path)}, sec_user_agent=secret)
+    fake = FakeSummariser(delay_s=12, clock=clock)
+    eng = fixture_day.build_engine(clock, market.transport, cfg=cfg, record=True, summariser=fake)
+    req = request(article(1, f"Company names {secret} as CEO"))
+    task = asyncio.create_task(eng.summary_service.summarise(req))
+    await clock.run_until(T0 + timedelta(seconds=15))
+    assert (await task).status == ReasonStatus.UNSUMMARISED
+    day = tmp_path / T0.date().isoformat()
+    result = runner.load_recorded_summaries(day)[req.story_id, req.story_version]
+    assert result.is_model_output and "<redacted>" in result.reason
+    path = day / "summaries.jsonl"
+    assert secret not in path.read_text()
+    path.unlink()
+    path.mkdir()
+    fake.delay_s = 0
+    other = req.model_copy(update={"story_id": "other"})
+    assert (await eng.summary_service.summarise(other)).is_model_output
+    await eng.stop()

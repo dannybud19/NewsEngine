@@ -304,6 +304,9 @@ async def test_engine_prunes_only_expired_raw_recordings(tmp_path: Path, age: in
         (folder / "edgar.jsonl").touch()
     (expired / "alpaca.jsonl.gz").touch()
     (expired / "summaries.jsonl").touch()
+    old = root / (T0.date() - TIER_AGES[4] - timedelta(days=1)).isoformat()
+    old.mkdir()
+    (old / "summaries.jsonl").touch()
     (expired / "notes.txt").touch()
     (root / "2020-01-01").symlink_to(keep, target_is_directory=True)
     cfg = engine_settings(
@@ -316,4 +319,5 @@ async def test_engine_prunes_only_expired_raw_recordings(tmp_path: Path, age: in
     assert sorted(p.name for p in expired.iterdir()) == ["notes.txt", "summaries.jsonl"]
     assert (root / "fixture-day" / "edgar.jsonl").exists()
     assert (keep / "edgar.jsonl").exists()
+    assert not old.exists()
     await eng.stop()

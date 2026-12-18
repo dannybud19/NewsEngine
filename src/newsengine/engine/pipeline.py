@@ -61,7 +61,7 @@ from newsengine.engine.factory import (
     build_providers,
     make_quotas,
 )
-from newsengine.engine.retention import RetentionJob
+from newsengine.engine.retention import TIER_AGES, RetentionJob
 from newsengine.engine.storage import build_store
 from newsengine.engine.supervisor import Supervisor
 from newsengine.engine.wake import Heartbeat, WakeEvent
@@ -342,10 +342,11 @@ class Engine:
         db = localdb or LocalDB(state / "local.sqlite3" if state is not None else ":memory:")
         log_ = event_log or (SqliteEventLog(db) if state is not None else MemoryEventLog())
         store = store if store is not None else build_store(settings, clock, db)
+        record = settings.app.record if record is None else record
         provs = providers or build_providers(
             settings, clock, cal, transport=transport, record=record
         )
-        service = build_summary_service(settings, clock, db, summariser=summariser)
+        service = build_summary_service(settings, clock, db, summariser=summariser, record=record)
         return cls(
             settings=settings,
             clock=clock,
@@ -356,7 +357,7 @@ class Engine:
             providers=provs,
             summary_service=service,
             embedder=embedder or make_embedder(settings.clustering),
-            record=settings.app.record if record is None else record,
+            record=record,
             snapshot=Snapshot(state / SNAPSHOT_FILE, clock) if state is not None else None,
             heartbeat_tick=heartbeat_tick,
         )
@@ -1090,24 +1091,32 @@ class Engine:
             await self.save_snapshot()
 
     def _prune_recordings(self, today: date) -> None:
-        """Remove only provider files in expired UTC day directories [D-12, D-14]."""
+        """Prune UTC recordings. Summaries follow the six-month T4 rule [O-74]."""
         root = Path(self.settings.app.recordings_dir)
         if not root.is_dir():
             return
         cutoff = today - timedelta(days=self.settings.retention.recordings_days)
+        summary_cutoff = today - TIER_AGES[4]
         for folder in root.iterdir():
             try:
                 day = date.fromisoformat(folder.name)
             except ValueError:
                 continue
-            if day.isoformat() != folder.name or day >= cutoff or folder.is_symlink():
+            if (
+                day.isoformat() != folder.name
+                or day >= max(cutoff, summary_cutoff)
+                or folder.is_symlink()
+            ):
                 continue
             if not folder.is_dir():
                 continue
             removed = False
             for path in folder.iterdir():
                 name = path.name.removesuffix(".gz")
-                if not name.endswith(".jsonl") or name.removesuffix(".jsonl") not in PROVIDER_HOSTS:
+                raw = name.endswith(".jsonl") and name.removesuffix(".jsonl") in PROVIDER_HOSTS
+                if not (
+                    (raw and day < cutoff) or (name == "summaries.jsonl" and day < summary_cutoff)
+                ):
                     continue
                 if path.is_file() and not path.is_symlink():
                     path.unlink()
