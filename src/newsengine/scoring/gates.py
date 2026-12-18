@@ -574,6 +574,41 @@ class AlertGates:
 
         return GateResult("new", alert, alert.gate_trace)
 
+    def quote_order(self, batch: dict[str, list[AlertCandidate]], now: datetime) -> list[str]:
+        """Resolve competing claims to a grouped step without sorting unrelated alerts."""
+        order = list(batch)
+        # The decider emits the ladder candidate first, then independent news.
+        ladders = {
+            tk: rows[0]
+            for tk, rows in batch.items()
+            if rows
+            and rows[0].ladder_level in self.group_rungs
+            # Even a capped ladder can have an independent P1 interrupt.
+            # Keep its original place in the hourly budget [O-13].
+            and not any(self.can_push_individually(row, now) for row in rows[1:])
+        }
+
+        def priority(ticker: str) -> int:
+            move = batch[ticker][0]
+            if move.kind is AlertKind.PRICE_ONLY:
+                return 1
+            if self.will_defer(move, now) or self.can_push_individually(move, now):
+                return 0
+            return 2
+
+        for leader, price in ladders.items():
+            if price.kind is not AlertKind.PRICE_ONLY or price.direction is None:
+                continue
+            peers = self._peers_with(leader, price.direction, now, price.reference_type)
+            if len(peers) + 1 < self.mw_min:
+                continue
+            members = {leader, *peers}.intersection(ladders)
+            competing = [i for i, ticker in enumerate(order) if ticker in members]
+            ranked = sorted((order[i] for i in competing), key=priority)
+            for i, ticker in zip(competing, ranked, strict=True):
+                order[i] = ticker
+        return order
+
     def will_defer(self, c: AlertCandidate, now: datetime) -> bool:
         return c.is_backfill or (self.quiet.is_quiet(now) and not self._breaks_through(c))
 

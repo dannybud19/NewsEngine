@@ -731,23 +731,8 @@ class Engine:
         self.observe_all(now)
         for sym in self.symbols:
             await self.gates.observe_persist(sym, self._states[sym], now, self.store)
-        # Price-only candidates can claim peers before their own gates run.
-        # Give confirmed company moves first use of their step [O-71(f)].
         batch = {sym: await self._decisions(sym, now) for sym in self.symbols}
-
-        def priority(sym: str) -> int:
-            for c in batch[sym][1]:
-                if (
-                    c.kind is AlertKind.NEWS_AND_MOVE
-                    and c.origin == "ladder"
-                    and c.ladder_level in self.gates.group_rungs
-                ):
-                    if self.gates.will_defer(c, now) or self.gates.can_push_individually(c, now):
-                        return 0
-                    return 2
-            return 1
-
-        order = sorted(batch, key=priority)
+        order = self.gates.quote_order({sym: rows for sym, (_, rows) in batch.items()}, now)
         for sym in order:
             await self._apply_decisions(sym, now, *batch[sym])
 

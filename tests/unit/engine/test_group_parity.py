@@ -176,6 +176,38 @@ async def test_group_before_company_confirmation(sign, order):
     await engine.stop()
 
 
+@pytest.mark.parametrize("order", list(permutations(TICKERS)))
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("peers", ["opposite", "same", "group"])
+async def test_last_hourly_slot_respects_watchlist_order(order, sign, peers):
+    clock = FakeClock(et(*DAY, 10, 0))
+    cfg = engine_settings()
+    by_symbol = {t.symbol: t for t in cfg.tickers}
+    cfg.tickers = [by_symbol[t] for t in order]
+    engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    await engine.start(run_children=False)
+    flat = dict.fromkeys(order, 100.0)
+    await poll_group(engine, clock, flat, 1)
+    await poll_group(engine, clock, {**flat, "AAPL": 100 - sign * 4.5}, 4)
+    await poll_group(engine, clock, flat, 4)
+    prices = {**flat, "MSFT": 100 + sign * (-4.5 if peers == "opposite" else 4.5)}
+    if peers == "group":
+        prices["NVDA"] = 100 + sign * 3.2
+    await poll_group(engine, clock, prices, 1)
+    headline = "Apple Q3 earnings beat estimates"
+    await engine.on_news([make_article(headline, "AAPL", clock.now())])
+    await poll_group(engine, clock, {**prices, "AAPL": 100 + sign * 4.5}, 4)
+    first, last = await bus_events(engine, "alert")
+    assert first.payload["tickers"] == ["AAPL"] and first.payload["priority"] == 2
+    if order.index("AAPL") < order.index("MSFT"):
+        assert last.payload["tickers"] == ["AAPL"]
+        assert last.payload["priority"] == 1 and headline in last.payload["reason"]
+    else:
+        assert last.payload["tickers"][0] == "MSFT"
+        assert last.payload["kind"] == ("market_wide" if peers == "group" else "price_only")
+    await engine.stop()
+
+
 def without_duplicate(result):
     """All movers count toward group formation. Display an individual step only once."""
     rows = result["pushes"] + result["digest"]
