@@ -1,6 +1,7 @@
 """O-64(c,d) pairs only within a list already selected for display."""
 
 from collections.abc import Callable, Iterator
+from datetime import timedelta
 
 from newsengine.cluster.deals import company_ids, deal_numbers, deal_side
 from newsengine.cluster.guards import fiscal_periods
@@ -80,6 +81,17 @@ def pair_items(
         headline = first.headline
         if first.event_type is EventType.EARNINGS:
             if not complementary(headline, second.headline, cfg.clustering.money_tolerance):
+                continue
+            # A historical preview can span releases, even the same quarter in
+            # different years. Use publication times from the in-memory articles.
+            if not article_for_url or not first.url or not second.url:
+                continue
+            first_report = article_for_url(first.url)
+            second_report = article_for_url(second.url)
+            if first_report is None or second_report is None:
+                continue
+            gap = abs(first_report.published_at - second_report.published_at)
+            if gap > timedelta(hours=cfg.clustering.max_window_h):
                 continue
             headline = f"{headline} / {second.headline}"
         result[i] = PairedDigestItem.model_validate(

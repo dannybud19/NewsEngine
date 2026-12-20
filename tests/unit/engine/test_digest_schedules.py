@@ -299,6 +299,22 @@ async def test_revenue_step_precedes_later_eps_move(tmp_path, sign, restart):
             await finish(engine)
 
 
+@pytest.mark.parametrize("later", [UNDATED_REVENUE, REVENUE])
+async def test_historical_preview_keeps_different_releases_separate(tmp_path, later):
+    start = datetime(2026, 8, 19, 8, 40, tzinfo=UTC)
+    clock = FakeClock(start)
+    async with durable(tmp_path / "db", FakeMongo(), clock, settings(trigger=4)) as engine:
+        await poll_group(engine, clock, {"NVDA": 100}, 1)
+        await ingest(engine, clock, Q2[0], "reuters")
+        await engine.build_digest("wake")
+        clock.advance(91 * 86400)
+        await poll_group(engine, clock, {"NVDA": 100}, 1)
+        await ingest(engine, clock, later, "bloomberg")
+        preview = await engine.digest_builder.preview(start, clock.now())
+        assert sorted(item.headline for item in preview.items) == sorted([Q2[0], later])
+        assert await pushes(engine) == []
+
+
 @pytest.mark.parametrize("titles", list(permutations((EPS, UNDATED_REVENUE, Q2[0]))))
 async def test_unlabelled_quarter_cannot_choose_between_two_eps_reports(tmp_path, titles):
     clock = FakeClock(utc(8, 55))
