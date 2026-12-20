@@ -409,19 +409,22 @@ class DurableStore:
             with self._recovery_write():
                 await asyncio.to_thread(self.localdb.kv_set, row.key, row.model_dump_json())
             return
+        # A deferred alert can be updated on every poll. Its key only
+        # needs one copy, even if the observed price keeps changing.
+        key = ALERT_KEY_PREFIX + row.dedupe_key
         with self._recovery_write():
-            await self.localdb.execute(
-                "INSERT OR IGNORE INTO kv (k, v) VALUES (?, ?)",
-                (
-                    ALERT_KEY_PREFIX + row.dedupe_key,
-                    json.dumps([row.id, row.created_at.isoformat()]),
-                ),
-            )
+            if self.localdb.kv_get(key) is None:
+                await self.localdb.execute(
+                    "INSERT OR IGNORE INTO kv (k, v) VALUES (?, ?)",
+                    (key, json.dumps([row.id, row.created_at.isoformat()])),
+                )
         if row.kind is AlertKind.MARKET_WIDE:
             key = GROUP_PREFIX + row.id
             with self._recovery_write():
-                if local or self.localdb.kv_get(key) is None:
-                    await asyncio.to_thread(self.localdb.kv_set, key, row.model_dump_json())
+                saved = self.localdb.kv_get(key)
+                value = row.model_dump_json()
+                if saved is None or (local and saved != value):
+                    await asyncio.to_thread(self.localdb.kv_set, key, value)
 
     async def _forget(self, key: str) -> None:
         with self._recovery_write():

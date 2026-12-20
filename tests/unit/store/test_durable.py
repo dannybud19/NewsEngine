@@ -729,6 +729,34 @@ async def test_alert_keys_are_kept_in_sqlite_and_pruned(tmp_path: Path) -> None:
     db.close()
 
 
+async def test_replaying_an_unchanged_group_skips_recovery_writes(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    db = LocalDB(tmp_path / "l.sqlite3")
+    store, _ = durable(FakeMongo(), db, FakeClock(NOW))
+    await store.init()
+    group = alert(
+        1,
+        kind=AlertKind.MARKET_WIDE,
+        members=["NVDA", "AAPL", "MSFT"],
+        direction="up",
+        window_start=NOW,
+    )
+    assert await store.add_alert(group)
+    assert await store.flush()
+    await store.update_alert(group)
+    with patch.object(db, "execute_sync", wraps=db.execute_sync) as execute:
+        assert await store.flush()
+    assert not any("INTO kv" in call.args[0] for call in execute.call_args_list)
+    group.members.append("GOOGL")
+    await store.update_alert(group)
+    assert await store.flush()
+    [saved] = await store._prune_groups()
+    assert saved.members == group.members
+    await store.close()
+    db.close()
+
+
 async def test_periodic_eviction_prunes_old_sqlite_keys(tmp_path: Path) -> None:
     clock = FakeClock(NOW)
     db = LocalDB(tmp_path / "l.sqlite3")
