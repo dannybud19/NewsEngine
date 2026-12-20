@@ -227,6 +227,12 @@ class NewsPoller:
         return out
 
     async def tick(self, now: datetime | None = None) -> list[Article]:
+        articles, rejects = await self.poll(now)
+        await self.save_rejects(rejects)
+        return articles
+
+    async def poll(self, now: datetime | None = None) -> tuple[list[Article], IngestState | None]:
+        """Live callers publish the articles before saving the optional reject cursor."""
         now = now or self.clock.now()
         tickers = self.relevance.symbols
         items: list[NewsItem] = []
@@ -236,11 +242,16 @@ class NewsPoller:
                 self._schedule(p.name, now)
         if any(self._is_due(p.name, now) for p in self.media_chain.providers):
             items.extend(await self._poll_media(tickers, now))
-        return await self.ingest(items)
+        return await self._ingest(items)
 
     # ------------------------------------------------------------ ingest
     async def ingest(self, items: Sequence[NewsItem]) -> list[Article]:
         """Normalise, gate and exact-dedupe ``items``; return the new relevant articles."""
+        articles, rejects = await self._ingest(items)
+        await self.save_rejects(rejects)
+        return articles
+
+    async def _ingest(self, items: Sequence[NewsItem]) -> tuple[list[Article], IngestState | None]:
         new: list[Article] = []
         now = self.clock.now()
         rejects, stored = await self._load_future_rejects(now)
@@ -278,8 +289,12 @@ class NewsPoller:
                 continue
             if await self.store.upsert_article(article) and not roundup:
                 new.append(article)
-        await self._save_future_rejects(rejects, stored, now)
-        return new
+        prune_rejects(rejects, now)
+        if rejects == stored:
+            return new, None
+        return new, IngestState(
+            key=FUTURE_REJECTS_KEY, last_success=now, watermark=now, cursor=dump_rejects(rejects)
+        )
 
     async def _load_future_rejects(
         self, now: datetime
@@ -301,20 +316,18 @@ class NewsPoller:
         self._future_rejects = rejects
         return rejects, stored
 
-    async def _save_future_rejects(
-        self, rejects: dict[str, datetime], stored: Mapping[str, datetime], now: datetime
-    ) -> None:
-        prune_rejects(rejects, now)
-        if rejects == stored:
+    async def save_rejects(self, state: IngestState | None) -> None:
+        if state is None:
             return
-        await self.store.set_ingest_state(
-            IngestState(
-                key=FUTURE_REJECTS_KEY,
-                last_success=now,
-                watermark=now,
-                cursor=dump_rejects(rejects),
-            )
-        )
+        started = self.clock.mono()
+        try:
+            await self.store.set_ingest_state(state)
+        except Exception as exc:
+            # _future_rejects remains ahead of storage. Retry on the next poll.
+            log.warning("news.reject_save_failed", error=type(exc).__name__)
+        elapsed = self.clock.mono() - started
+        if elapsed >= 1:
+            log.warning("news.reject_save_slow", seconds=elapsed)
 
 
 def _merge(existing: Article, dup: Article) -> Article:

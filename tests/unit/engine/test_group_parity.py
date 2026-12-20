@@ -949,14 +949,29 @@ def missing_close_cases():
     for seed in RESTART_SEEDS:
         if random.Random(seed).choice(STARTS) == (16, 0):
             yield seed, None
-    for seed in range(960000, 961200):
+    for seed in (*range(960000, 961200), *range(4925000, 4925600)):
         yield seed, (4.5, 7)[seed % 2]
+
+
+@pytest.mark.parametrize("seed", [960073, 960090, 960177, 960206, 960584, 960312])
+async def test_already_pushed_peer_survives_only_in_storage(seed):
+    result = await random_headlines(
+        seed, restart=True, missing_close=True, breakthrough=(4.5, 7)[seed % 2]
+    )
+    apple, *later = result["pushes"]
+    [group] = [row for row in later if row["kind"] == "market_wide"]
+    assert apple["tickers"] == ["AAPL"] and apple["ladder_level"] == 4
+    assert apple["direction"] == group["direction"]
+    assert apple["ref_price"] == group["ref_price"] == 100
+    assert apple["delivered_at"] < group["delivered_at"]
+    assert "AAPL" in group["stored_members"]
+    assert "AAPL" not in group["tickers"]
 
 
 async def differential(record, compare):
     baseline = json.loads(compare.read_text()) if compare else {}
     results = {}
-    for seed in (*range(3000), *RESTART_SEEDS):
+    for seed in (*range(3000), *RESTART_SEEDS, *range(4922000, 4924400)):
         key = f"random-{seed}"
         results[key] = await random_headlines(seed, restart=seed >= 240000)
         if compare:

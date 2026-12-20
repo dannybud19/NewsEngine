@@ -28,7 +28,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Final, TypeVar
@@ -87,6 +88,7 @@ WARM_LIMIT: Final[int] = 100_000
 ALERT_KEY_PREFIX: Final = "alertkey:"
 GROUP_PREFIX: Final = "alertgroup:"
 ALERT_KEY_KEEP: Final = timedelta(days=30)
+INSERT_OUTBOX: Final = "INSERT INTO outbox (collection, op, doc, created) VALUES (?, ?, ?, ?)"
 
 
 def is_systemic(exc: BaseException) -> bool:
@@ -279,7 +281,7 @@ class DurableStore:
         starting degraded with a status event; the drainer retries the connect with backoff
         until the warm-up succeeds (O-25). Engine.start never fails because of Mongo."""
         await self.hot.init()
-        self._prune_alert_keys(load=True)
+        await self._prune_alert_keys(load=True)
         cached = self.localdb.kv_get(FUTURE_REJECTS_KEY)
         if cached:
             try:
@@ -295,7 +297,7 @@ class DurableStore:
         await self._replay_pending_into_hot()
         # Mongo and pending updates win. With just a drained SQLite outbox left,
         # the minute in the key alone cannot reconstruct the group's covered steps.
-        for group in self._prune_groups():
+        for group in await self._prune_groups():
             await self.hot.restore_alert(group)
 
     async def _connect(self) -> None:
@@ -322,20 +324,20 @@ class DurableStore:
         if list_states is not None:
             for st in await list_states():
                 if st.key == FUTURE_REJECTS_KEY:
-                    await self._cache_rejects(st)
+                    await self._remember(await self._cache_rejects(st))
                 elif await self.hot.get_ingest_state(st.key) is None:
                     await self.hot.set_ingest_state(st)
         else:
             rejects = await r.get_ingest_state(FUTURE_REJECTS_KEY)
             if rejects is not None:
-                await self._cache_rejects(rejects)
+                await self._remember(await self._cache_rejects(rejects))
         d = await r.latest_digest()
         if d is not None and await self.hot.latest_digest() is None:
             await self.hot.add_digest(d)
         alerts = await r.alerts(since=cutoff, limit=WARM_LIMIT)
         for a in alerts:
             await self.hot.restore_alert(a)
-            self._remember_alert_key(a)
+            await self._remember(a)
         stories = await r.stories(cutoff, limit=WARM_LIMIT)
         for s in stories:
             if await self.hot.get_story(s.id) is None:
@@ -351,7 +353,7 @@ class DurableStore:
         self._warmed = list_states is not None
         log.info("store.warmed", alerts=len(alerts), stories=len(stories), tickers=len(tickers))
 
-    async def _cache_rejects(self, incoming: IngestState, *, enqueue: bool = False) -> IngestState:
+    async def _cache_rejects(self, incoming: IngestState) -> IngestState:
         """Each row may have been written without seeing the others. Union sightings before
         replacing the local copy, even for old pending writes replayed after warm-up."""
         current = await self.hot.get_ingest_state(FUTURE_REJECTS_KEY)
@@ -371,10 +373,6 @@ class DurableStore:
         ):
             latest = current
         row = latest.model_copy(update={"cursor": dump_rejects(merged)})
-        with self.localdb.transaction():
-            self.localdb.kv_set(FUTURE_REJECTS_KEY, row.model_dump_json())
-            if enqueue:
-                self._enqueue("ingest_state", "set_ingest_state", row.model_dump(mode="python"))
         await self.hot.set_ingest_state(row)
         return row
 
@@ -389,24 +387,47 @@ class DurableStore:
         rows = await older([s.id for s in stories], cutoff)
         for a in rows:
             self.hot.retire_alert_key(a.dedupe_key, a.id)
-            self._remember_alert_key(a)
+            await self._remember(a)
         if rows:
             log.info("store.alert_keys_rebuilt", keys=len(rows))
 
-    def _remember_alert_key(self, a: Alert, *, local: bool = False) -> None:
-        """Keep the dedupe key in SQLite. Written before the alert is queued or published, so
-        a restart refuses the same alert even when the row has left the hot window, the
-        snapshot and the event log, and Mongo is not reachable yet."""
-        self.localdb.execute_sync(
-            "INSERT OR IGNORE INTO kv (k, v) VALUES (?, ?)",
-            (ALERT_KEY_PREFIX + a.dedupe_key, json.dumps([a.id, a.created_at.isoformat()])),
-        )
-        if a.kind is AlertKind.MARKET_WIDE:
-            key = GROUP_PREFIX + a.id
-            if local or self.localdb.kv_get(key) is None:
-                self.localdb.kv_set(key, a.model_dump_json())
+    @contextmanager
+    def _recovery_write(self) -> Iterator[None]:
+        """Neither maintaining nor expiring an offline copy may abort recovery."""
+        started = self.clock.mono()
+        try:
+            yield
+        except Exception as exc:
+            log.warning("store.recovery_copy_failed", error=type(exc).__name__)
+        elapsed = self.clock.mono() - started
+        if elapsed >= 1:
+            log.warning("store.recovery_copy_slow", seconds=elapsed)
 
-    def _prune_groups(self) -> list[Alert]:
+    async def _remember(self, row: Alert | IngestState, *, local: bool = False) -> None:
+        """Keep offline recovery copies during replay and drain, never on enqueue."""
+        if isinstance(row, IngestState):
+            with self._recovery_write():
+                await asyncio.to_thread(self.localdb.kv_set, row.key, row.model_dump_json())
+            return
+        with self._recovery_write():
+            await self.localdb.execute(
+                "INSERT OR IGNORE INTO kv (k, v) VALUES (?, ?)",
+                (
+                    ALERT_KEY_PREFIX + row.dedupe_key,
+                    json.dumps([row.id, row.created_at.isoformat()]),
+                ),
+            )
+        if row.kind is AlertKind.MARKET_WIDE:
+            key = GROUP_PREFIX + row.id
+            with self._recovery_write():
+                if local or self.localdb.kv_get(key) is None:
+                    await asyncio.to_thread(self.localdb.kv_set, key, row.model_dump_json())
+
+    async def _forget(self, key: str) -> None:
+        with self._recovery_write():
+            await self.localdb.execute("DELETE FROM kv WHERE k = ?", (key,))
+
+    async def _prune_groups(self) -> list[Alert]:
         groups: list[Alert] = []
         floor = self.clock.now() - self.hot_window - EVICT_SLACK
         rows = self.localdb.fetch_sync("SELECT k, v FROM kv WHERE k LIKE ?", (GROUP_PREFIX + "%",))
@@ -415,15 +436,15 @@ class DurableStore:
                 group = Alert.model_validate_json(value)
             except ValueError:
                 log.warning("store.group_cache_unreadable")
-                self.localdb.execute_sync("DELETE FROM kv WHERE k = ?", (key,))
+                await self._forget(key)
                 continue
             if group.created_at < floor:
-                self.localdb.execute_sync("DELETE FROM kv WHERE k = ?", (key,))
+                await self._forget(key)
             elif group.kind is AlertKind.MARKET_WIDE:
                 groups.append(group)
         return groups
 
-    def _prune_alert_keys(self, *, load: bool = False) -> None:
+    async def _prune_alert_keys(self, *, load: bool = False) -> None:
         """Prune at startup and on periodic eviction. Only startup needs to load keys."""
         floor = self.clock.now() - ALERT_KEY_KEEP
         rows = self.localdb.fetch_sync(
@@ -437,7 +458,7 @@ class DurableStore:
             except (ValueError, TypeError):
                 stale = True
             if stale:
-                self.localdb.execute_sync("DELETE FROM kv WHERE k = ?", (k,))
+                await self._forget(k)
                 continue
             if load:
                 self.hot.retire_alert_key(str(k)[len(ALERT_KEY_PREFIX) :], str(alert_id))
@@ -449,7 +470,9 @@ class DurableStore:
         rows = self.localdb.fetch_sync("SELECT id, op, doc FROM outbox ORDER BY id")
         for _, op, doc in rows:
             try:
-                await self._apply(self.hot, op, json.loads(doc), hot=True)
+                copy = await self._apply(self.hot, op, json.loads(doc), hot=True)
+                if copy is not None:
+                    await self._remember(copy, local=True)
             except Exception as exc:  # the hot copy is best effort; Mongo gets the row anyway
                 log.warning("store.hot_replay_failed", op=op, error=type(exc).__name__)
         if rows:
@@ -478,13 +501,15 @@ class DurableStore:
     # ================================================================ outbox
     def _enqueue(self, collection: str, op: str, payload: Any) -> None:
         self.localdb.execute_sync(
-            "INSERT INTO outbox (collection, op, doc, created) VALUES (?, ?, ?, ?)",
+            INSERT_OUTBOX,
             (collection, op, json.dumps(_enc(payload)), self.clock.now().isoformat()),
         )
         if self._wake is not None:
             self._wake.set()
 
-    async def _apply(self, target: Any, op: str, raw: Any, *, hot: bool = False) -> None:
+    async def _apply(
+        self, target: Any, op: str, raw: Any, *, hot: bool = False
+    ) -> Alert | IngestState | None:
         """Run one outbox row against ``target`` (Mongo, or the hot store on start-up)."""
         data = _dec(raw)
         if op in _MODEL_OPS:
@@ -494,19 +519,16 @@ class DurableStore:
                 row = await self._cache_rejects(model)
                 if not hot:
                     await target.set_ingest_state(row)
-                return
-            if hot and isinstance(model, Alert):
-                # Older outboxes may predate local keys or only have the pre-upgrade key.
-                self._remember_alert_key(model, local=True)
-            if op == "update_alert":
-                try:
-                    await target.update_alert(model)
-                except KeyError:  # the add row was dead-lettered or predates the window
+                return row
+            if isinstance(model, Alert):
+                if op == "update_alert":
+                    try:
+                        await target.update_alert(model)
+                    except KeyError:  # the add row was dead-lettered or predates the window
+                        await target.restore_alert(model)
+                else:
                     await target.restore_alert(model)
-                return
-            if op == "add_alert":  # the row exists already (published by the run that queued it)
-                await target.restore_alert(model)
-                return
+                return model
             await getattr(target, op)(model)
         elif op == "add_ticks":
             await target.add_ticks([PriceTick.model_validate(t) for t in data])
@@ -529,6 +551,7 @@ class DurableStore:
                 await fn(data)
         else:
             raise ValueError(f"unknown outbox op {op!r}")
+        return None
 
     def _dead_letter(self, row: tuple[Any, ...], exc: BaseException) -> None:
         row_id, collection, op, doc, created = row
@@ -548,9 +571,15 @@ class DurableStore:
         several dead rows in a row) pauses with ``mode`` degraded and keeps the rows; only an
         error about one document sends that row to ``outbox_dead``."""
         async with self._drain_lock:
-            return await self._drain()
+            copies: list[Alert | IngestState] = []
+            moved = await self._drain(copies)
+            # The normal acknowledgements and outage transition are complete.
+            # Keep the copies ordered without blocking the publishing task.
+            for row in copies:
+                await self._remember(row, local=True)
+            return moved
 
-    async def _drain(self) -> int:
+    async def _drain(self, copies: list[Alert | IngestState]) -> int:
         moved = 0
         dead_run = 0
         try:
@@ -567,7 +596,9 @@ class DurableStore:
                     break
                 for row in rows:
                     try:
-                        await self._call(self._apply(self.remote, row[2], json.loads(row[3])))
+                        copy = await self._call(
+                            self._apply(self.remote, row[2], json.loads(row[3]))
+                        )
                     except Exception as exc:
                         if is_systemic(exc) or dead_run + 1 >= DEAD_RUN_PAUSE:
                             raise _Pause(exc) from exc
@@ -576,6 +607,8 @@ class DurableStore:
                         continue
                     dead_run = 0
                     self.localdb.execute_sync("DELETE FROM outbox WHERE id = ?", (row[0],))
+                    if copy is not None:
+                        copies.append(copy)
                     moved += 1
                     self.drained += 1
         except _Pause as pause:
@@ -619,25 +652,25 @@ class DurableStore:
                     await self.clock.sleep(self._backoff)
                     self._backoff = min(self._backoff * 2, self.backoff_max_s)
                     continue
-            self._maybe_evict()
+            await self._maybe_evict()
             try:
                 await self.clock.wait_for(self._wake.wait(), self.idle_s)
             except TimeoutError:
                 if self.outbox_depth() == 0:
                     await self._probe()
 
-    def _maybe_evict(self) -> None:
+    async def _maybe_evict(self) -> None:
         now = self.clock.now()
         if self._last_evict is not None and now - self._last_evict < EVICT_EVERY:
             return
         if not self._remote_ready or self.outbox_depth() > 0:
             return  # only rows Mongo already has may leave the hot store
         self._last_evict = now
-        self._prune_alert_keys()
-        self._prune_groups()
         removed = self.hot.evict_before(now - self.hot_window - EVICT_SLACK)
         if removed:
             log.info("store.hot_evicted", rows=removed)
+        await self._prune_alert_keys()
+        await self._prune_groups()
 
     # ================================================================ read helpers
     def _in_window(self, since: datetime | None) -> bool:
@@ -776,10 +809,8 @@ class DurableStore:
 
     # ================================================================ alerts and digests
     def _queue_alert(self, op: str, a: Alert) -> None:
-        # An upgrade can change the key without changing the id. Keep both steps covered.
-        with self.localdb.transaction():
-            self._remember_alert_key(a, local=True)
-            self._enqueue("alerts", op, a.model_dump(mode="python"))
+        # The outbox already contains the complete row, including its key.
+        self._enqueue("alerts", op, a.model_dump(mode="python"))
 
     async def add_alert(self, a: Alert) -> bool:
         """Dedupe on the hot store, so it never waits on Mongo [O-25]; Mongo's unique index
@@ -861,7 +892,16 @@ class DurableStore:
 
     async def set_ingest_state(self, s: IngestState) -> None:
         if s.key == FUTURE_REJECTS_KEY:
-            await self._cache_rejects(s, enqueue=True)
+            # The live loop has already published this batch. Merge after
+            # the asynchronous write in case Mongo recovered in the meantime.
+            payload = json.dumps(_enc(s.model_dump(mode="python")))
+            await self.localdb.execute(
+                INSERT_OUTBOX,
+                ("ingest_state", "set_ingest_state", payload, self.clock.now().isoformat()),
+            )
+            if self._wake is not None:
+                self._wake.set()
+            await self._cache_rejects(s)
             return
         await self.hot.set_ingest_state(s)
         self._enqueue("ingest_state", "set_ingest_state", s.model_dump(mode="python"))

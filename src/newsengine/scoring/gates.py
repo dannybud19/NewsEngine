@@ -293,9 +293,14 @@ class AlertGates:
     async def observe_persist(
         self, ticker: str, state: PriceState, now: datetime, store: Store
     ) -> bool:
-        """``observe`` plus a write of the arm counters when the ticker re-armed."""
+        """Persist price resets. A bell switch is reconstructed from the
+        alert reference or snapshot, so needs no extra arm write."""
+        switching = (
+            state.reference_type is ReferenceType.SESSION_CLOSE
+            and self._lad(ticker).ref_type != ReferenceType.SESSION_CLOSE.value
+        )
         rearmed = self.observe(ticker, state, now)
-        if rearmed:
+        if rearmed and not switching:
             await store.set_ingest_state(self.arm_record(now))
         return rearmed
 
@@ -618,7 +623,15 @@ class AlertGates:
         if row is None:
             return None
         row = row.model_copy(deep=True)
-        if c.move_day is not None and abs(c.move_day) > abs(row.move_pct or 0.0):
+        # Compare observations on the same basis. Once the bell print
+        # is unavailable a larger move against that print cannot win.
+        fallback = (
+            row.reference_type is ReferenceType.SESSION_CLOSE
+            and c.reference_type is ReferenceType.PREV_REGULAR_CLOSE
+            and row.session_day == c.session_day
+            and row.ref_price != c.ref_price
+        )
+        if c.move_day and (fallback or abs(c.move_day) > abs(row.move_pct or 0.0)):
             # Capture the observation before commit fires the new rung. A
             # deferred row's original key and timestamp can predate a re-arm.
             ladder = self._lad(c.ticker)
@@ -858,7 +871,17 @@ class AlertGates:
             else:  # rebuild: a group only covers the first step
                 for tk in members:
                     lad = self._lad(tk)
-                    self._set_reference(tk, lad, alert.reference_type)
+                    # Replaying a group is not a live bell crossing. A
+                    # post-bell individual row can already have fallen
+                    # back to the previous close on an earlier restart.
+                    if alert.reference_type is ReferenceType.SESSION_CLOSE and any(
+                        self.alerts[aid].created_at
+                        > self.calendar.previous_regular_close(alert.created_at)
+                        for aid in lad.alert_ids.values()
+                    ):
+                        lad.ref_type = alert.reference_type.value
+                    else:
+                        self._set_reference(tk, lad, alert.reference_type)
                     self._fire_ladder(lad, self.first_rung, d, alert.id)
         elif alert.ladder_level is not None and d is not None:
             lad = self._lad(alert.tickers[0])

@@ -179,7 +179,7 @@ async def test_evicted_story_alert_is_not_published_again_after_restart(
     assert store.outbox_depth() == 0
     await eng.supervisor.stop()
     clock.advance(27 * 3600)
-    store._maybe_evict()
+    await store._maybe_evict()
     assert await store.hot.alerts() == []  # the row is past the hot window
     eng.localdb.close()
     db.close()  # the process is gone

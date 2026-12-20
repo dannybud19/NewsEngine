@@ -55,7 +55,12 @@ def present_group(group: Alert, delivered: Iterable[Alert], cfg: Settings) -> Al
         if (
             row.ladder_level is None
             or row.session_day != group.session_day
-            or row.reference_type != group.reference_type
+            # A restart can lose the bell print even when both closes
+            # are identical. Compare the peer's own two prices, since the
+            # group's reference price belongs to its leader.
+            or (
+                row.reference_type != group.reference_type and row.ref_price != row.prev_close_price
+            )
             or direction_of(row.move_pct) != group.direction
         ):
             continue

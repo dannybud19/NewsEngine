@@ -83,7 +83,6 @@ from newsengine.models import (
     IngestState,
     LatestPrice,
     ReasonStatus,
-    ReferenceType,
     Session,
     Story,
     StoryStatus,
@@ -143,28 +142,17 @@ class CatchUp:
     gap_s: float = 0.0
 
 
-@dataclass(frozen=True)
-class _Fingerprint:
-    content: tuple[Any, ...]
-    distinct_session_close: bool
-
-
-def _fingerprint(a: Alert) -> _Fingerprint:
-    """A change of closing price can reverse the displayed move on the same
-    rung. Ordinary drift against the same reference stays silent [O-76]."""
-    return _Fingerprint(
-        content=(
-            a.tier,
-            a.story_id,
-            tuple(a.members),
-            a.dedupe_key,  # includes the ladder rung, direction, arm and session day
-            a.reason,
-            a.reason_status,
-            a.corroboration,
-        ),
-        distinct_session_close=(
-            a.reference_type is ReferenceType.SESSION_CLOSE and a.ref_price != a.prev_close_price
-        ),
+def _fingerprint(a: Alert) -> tuple[Any, ...]:
+    """The fields whose change is worth an ``alert_updated`` event. A drifting move alone is
+    not (story candidates come back as an update on every poll, P6b note)."""
+    return (
+        a.tier,
+        a.story_id,
+        tuple(a.members),
+        a.ladder_level,
+        a.reason,
+        a.reason_status,
+        a.corroboration,
     )
 
 
@@ -312,7 +300,7 @@ class Engine:
         self._catchup_first_try: datetime | None = None
         # set once live polling stopped waiting: the frozen gap is retried in the background
         self._catchup_gap: tuple[datetime, datetime] | None = None
-        self._fingerprints: dict[str, _Fingerprint] = {}
+        self._fingerprints: dict[str, tuple[Any, ...]] = {}
         self._fsp_at: dict[str, datetime] = {}  # story id -> first_seen its price belongs to
         self._stale: dict[str, bool] = {}
         self._summary_tried: dict[str, datetime] = {}  # alert id -> last sweeper attempt
@@ -546,7 +534,10 @@ class Engine:
             first_seq.setdefault(a.id, ev.seq)
             found[a.id] = a
         for a in [*self.gates.alerts.values(), *self.gates.story_alerts.values()]:
-            found.setdefault(a.id, a.model_copy(deep=True))
+            # A same-rung observation can advance to the next session
+            # without publishing a new event. Keep the newer snapshot.
+            if a.id not in found or a.updated_at > found[a.id].updated_at:
+                found[a.id] = a.model_copy(deep=True)
         added = 0
         for aid, a in found.items():
             if a.seq is None and aid in first_seq:
@@ -770,15 +761,17 @@ class Engine:
         while True:
             now = self.clock.now()
             if not self.netgate.offline:
+                rejects = None
                 async with self._lock:
                     await self.process_catch_up()
                     if not self.catch_up_blocking:  # gap news is backfill, never live
                         now = self.clock.now()
                         async with self.netgate.cycle():
-                            articles = await self.news_poller.tick(now)
+                            articles, rejects = await self.news_poller.poll(now)
                         await self.on_news(articles, now)
                 if self.enrichment is not None:
                     self.enrichment.schedule_rechecks(now)
+                await self.news_poller.save_rejects(rejects)
             now = self.clock.now()
             if self.netgate.offline:
                 nxt = now + timedelta(seconds=NAP_CHUNK_S)  # the price loop probes
@@ -982,14 +975,10 @@ class Engine:
 
     async def _updated(self, alert: Alert) -> None:
         fp = _fingerprint(alert)
-        previous = self._fingerprints.get(alert.id)
-        if previous == fp:
+        if self._fingerprints.get(alert.id) == fp:
             return
-        # A reference-only update was stored by AlertGates.submit. Only
-        # the stream and its recovery log still need the new observation.
-        if previous is None or previous.content != fp.content:
-            await self._write(alert)
         self._fingerprints[alert.id] = fp
+        await self._write(alert)
         if alert.tier in PUBLISHED_TIERS and not alert.is_backfill:
             await self._publish(alert, "alert_updated")
 

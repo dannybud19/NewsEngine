@@ -8,12 +8,15 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import get_ident
 from unittest.mock import patch
 
 import pytest
 
+from newsengine.bus.log import SqliteEventLog
 from newsengine.clock import FakeClock
 from newsengine.localdb import LocalDB
+from newsengine.models import NewsItem
 from newsengine.store.durable import DurableStore
 from newsengine.store.memory import InMemoryStore
 from newsengine.store.mongo import MongoStore
@@ -35,7 +38,7 @@ def settings(order=ORDER, trigger=3, breakthrough=None):
 
 
 @asynccontextmanager
-async def durable(path, fake, clock, cfg):
+async def durable(path, fake, clock, cfg, *, sql_log=False):
     # Each process starts without a snapshot or a daily bar.
     db = LocalDB(path)
     store = DurableStore(
@@ -46,7 +49,8 @@ async def durable(path, fake, clock, cfg):
         hot_window_h=24,
         tickers=cfg.symbols,
     )
-    engine = make_engine(clock, FakeMarket(clock), store=store, cfg=cfg)
+    log = SqliteEventLog(db) if sql_log else None
+    engine = make_engine(clock, FakeMarket(clock), store=store, cfg=cfg, event_log=log)
     await engine.start(run_children=False)
     try:
         yield engine
@@ -226,8 +230,51 @@ async def test_missing_close_preserves_google_takeover(tmp_path, sign):
         assert push.ts == et(*DAY, 16, 13)
 
 
-@pytest.mark.parametrize("close,price", [(110, 105), (90, 94.5)])
-async def test_reference_reversal_survives_event_log_recovery(close, price):
+@pytest.mark.parametrize("delay", [False, True])
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("close,price", [(110, 105), (110, 104.5), (90, 95), (101, 105.5)])
+async def test_missing_close_never_blocks_next_interrupt(tmp_path, close, price, restart, delay):
+    clock = FakeClock(et(*DAY, 16, 0))
+    fake = FakeMongo()
+    cfg = settings(("AAPL", "MSFT"), trigger=4, breakthrough=7)
+    path = tmp_path / "db"
+    async with durable(path, fake, clock, cfg, sql_log=True) as engine:
+        await poll_group(engine, clock, {"AAPL": close, "MSFT": 100}, 1)
+        await send_news(engine, clock, "AAPL", CEO)
+        await poll_group(engine, clock, {"AAPL": price, "MSFT": 100}, 8)
+        [first] = await bus_events(engine, "alert_deferred")
+        assert first.payload["ref_price"] == close
+    async with durable(path, fake, clock, cfg, sql_log=True) as engine:
+        await send_news(engine, clock, "MSFT", "Microsoft plans new product line")
+        db = engine.store.localdb
+        execute = db.execute_sync
+
+        def inject(sql, params=()):
+            if "INTO bus_events" in sql and params[1] == "alert_updated":
+                if delay:
+                    clock.advance(5)
+                else:
+                    raise sqlite3.IntegrityError("event log unavailable")
+            return execute(sql, params)
+
+        with patch.object(db, "execute_sync", inject):
+            await poll_group(engine, clock, {"AAPL": price, "MSFT": 107.5}, 4)
+        assert not await bus_events(engine, "alert_updated")
+        [apple] = [a for a in await engine.store.alerts() if a.id == first.payload["id"]]
+        assert apple.ref_price == 100 and apple.move_pct == pytest.approx(price - 100)
+        if not restart:
+            await poll_group(engine, clock, {"AAPL": price, "MSFT": 100}, 5)
+    async with durable(path, fake, clock, cfg, sql_log=True) as engine:
+        await poll_group(engine, clock, {"AAPL": price, "MSFT": 100}, 5)
+        [push] = await bus_events(engine, "alert")
+        assert push.payload["tickers"] == ["MSFT"] and push.payload["ladder_level"] == 7
+        assert push.ts == et(*DAY, 16, 12)
+        [item] = (await engine.build_digest("wake")).items
+        assert item.move_pct == pytest.approx(price - 100)
+
+
+@pytest.mark.parametrize("close,price", [(110, 105), (90, 94.5), (110, 104.5), (90, 95)])
+async def test_reference_reversal_survives_snapshot_recovery(tmp_path, close, price):
     clock = FakeClock(et(*DAY, 16, 0))
     cfg = settings(("AAPL",), trigger=4)
     engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
@@ -240,26 +287,349 @@ async def test_reference_reversal_survives_event_log_recovery(close, price):
     await engine.stop()
 
     log = engine.event_log
-    fallback = make_engine(clock, FakeMarket(clock), cfg=cfg, store=engine.store, event_log=log)
+    fallback = make_engine(
+        clock, FakeMarket(clock), cfg=cfg, store=engine.store, event_log=log, state_dir=tmp_path
+    )
     await fallback.start(run_children=False)
     with patch.object(fallback, "_write", wraps=fallback._write) as write:
         await poll_group(fallback, clock, {"AAPL": price}, 8)
         # The gates already persisted this observation.
         write.assert_not_awaited()
     assert not await bus_events(fallback, "alert")
-    [update] = await bus_events(fallback, "alert_updated")
-    assert update.payload["id"] == first.payload["id"]
-    assert update.payload["direction"] != first.payload["direction"]
-    assert update.payload["ref_price"] == 100 and update.payload["move_pct"] == price - 100
+    assert not await bus_events(fallback, "alert_updated")
+    [updated] = await fallback.store.alerts()
+    assert updated.id == first.payload["id"]
+    assert updated.ref_price == 100 and updated.move_pct == price - 100
+    assert updated.move_pct * first.payload["move_pct"] < 0
     await fallback.stop()
 
-    restored = make_engine(clock, FakeMarket(clock), cfg=cfg, event_log=log)
+    # The event log alone has the original crossing. A snapshot has
+    # the later observation without needing another publication.
+    replay = make_engine(clock, FakeMarket(clock), cfg=cfg, event_log=log)
+    await replay.start(run_children=False)
+    [logged] = await replay.store.alerts()
+    assert logged.id == first.payload["id"] and logged.ref_price == close
+    assert logged.move_pct == first.payload["move_pct"]
+    assert logged.direction.value == first.payload["direction"]
+    assert (4, first.payload["direction"], 0) in replay.gates.ladders["AAPL"].fired
+    await replay.stop()
+    restored = make_engine(clock, FakeMarket(clock), cfg=cfg, event_log=log, state_dir=tmp_path)
     await restored.start(run_children=False)
+    assert not await bus_events(restored, "alert", "alert_updated")
     [row] = await restored.store.alerts()
     assert row.id == first.payload["id"] and row.ref_price == 100
     assert row.move_pct == price - 100 and row.direction.value == first.payload["direction"]
     assert (4, first.payload["direction"], 0) in restored.gates.ladders["AAPL"].fired
     await restored.stop()
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("delay", [False, True])
+@pytest.mark.parametrize("prefix", ["alertgroup:", "alertkey:market_wide", "alertkey:price_only"])
+async def test_cache_cannot_interrupt_apple(tmp_path, sign, restart, delay, prefix):
+    publisher = get_ident()
+    clock = FakeClock(et(*DAY, 10, 0))
+    fake = FakeMongo()
+    prices = dict.fromkeys(ORDER, 100 + sign * 3.5)
+    prices["AAPL"] = 100 + sign * 4.5
+    flat = dict.fromkeys(ORDER, 100)
+    path = tmp_path / "db"
+    async with durable(path, fake, clock, settings(), sql_log=True) as engine:
+        await poll_group(engine, clock, flat, 1)
+        db = engine.store.localdb
+        execute = db.execute_sync
+        attempts = []
+
+        def inject(sql, params=()):
+            if (
+                "INTO kv" in sql
+                and params[0].startswith(prefix)
+                and not attempts
+                and db.fetch_sync("SELECT seq FROM bus_events WHERE type='alert'")
+            ):
+                attempts.append(get_ident())
+                if delay:
+                    clock.advance(5)
+                else:
+                    raise sqlite3.IntegrityError("cache unavailable")
+            return execute(sql, params)
+
+        with patch.object(db, "execute_sync", inject):
+            await poll_group(engine, clock, prices, 3)
+            assert await engine.store.flush()
+        assert attempts and publisher not in attempts
+        if not restart:
+            await poll_group(engine, clock, flat, 5)
+    async with durable(path, fake, clock, settings(), sql_log=True) as engine:
+        await poll_group(engine, clock, flat, 5)
+        group, apple = await bus_events(engine, "alert")
+        assert group.payload["kind"] == "market_wide"
+        assert group.payload["tickers"] == ["MSFT", "AAPL", "NVDA"]
+        assert apple.payload["tickers"] == ["AAPL"] and apple.payload["ladder_level"] == 4
+        assert group.ts == apple.ts == et(*DAY, 10, 3)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("delay", [False, True])
+@pytest.mark.parametrize("prefix", ["alertgroup:", "alertkey:"])
+async def test_cache_cleanup_cannot_abort_restart(tmp_path, restart, delay, prefix):
+    publisher = get_ident()
+    clock = FakeClock(et(*DAY, 10, 0))
+    fake = FakeMongo()
+    path = tmp_path / "db"
+    flat = dict.fromkeys(ORDER, 100)
+    async with durable(path, fake, clock, settings(), sql_log=True) as engine:
+        await poll_group(engine, clock, flat, 1)
+        await poll_group(engine, clock, {**dict.fromkeys(ORDER, 103.5), "AAPL": 104.5}, 3)
+        db = engine.store.localdb
+        key = prefix + "corrupt"
+        db.kv_set(key, "invalid")
+        execute = LocalDB.execute_sync
+        attempts = []
+
+        def inject(connection, sql, params=()):
+            if "DELETE FROM kv" in sql and key in params:
+                attempts.append(get_ident())
+                if delay:
+                    clock.advance(5)
+                else:
+                    raise sqlite3.IntegrityError("cache cleanup failed")
+            return execute(connection, sql, params)
+
+        if not restart:
+            with patch.object(LocalDB, "execute_sync", inject):
+                assert await engine.store.flush()
+                await engine.store._maybe_evict()
+                await poll_group(engine, clock, flat, 4)
+    with patch.object(LocalDB, "execute_sync", inject):
+        async with durable(path, fake, clock, settings(), sql_log=True) as engine:
+            assert attempts and publisher not in attempts
+            await poll_group(engine, clock, flat, 4)
+            group, apple = await bus_events(engine, "alert")
+            assert group.payload["kind"] == "market_wide"
+            assert apple.payload["tickers"] == ["AAPL"]
+            assert group.ts == apple.ts == et(*DAY, 10, 3)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+async def test_two_missing_close_restarts_preserve_wake_group(tmp_path, sign):
+    clock = FakeClock(et(*DAY, 16, 0))
+    fake = FakeMongo()
+    cfg = settings(("AAPL", "MSFT", "NVDA"), trigger=4)
+    prices = dict.fromkeys(cfg.symbols, 100 + sign * 4.5)
+    path = tmp_path / "db"
+    async with durable(path, fake, clock, cfg, sql_log=True) as engine:
+        await poll_group(engine, clock, dict.fromkeys(cfg.symbols, 100), 1)
+        await send_news(engine, clock, "AAPL", CEO)
+        await poll_group(engine, clock, prices, 6)
+    async with durable(path, fake, clock, cfg, sql_log=True) as engine:
+        await poll_group(engine, clock, {**prices, "AAPL": 100 - sign * 5.5}, 6)
+    async with durable(path, fake, clock, cfg, sql_log=True) as engine:
+        await poll_group(engine, clock, {**prices, "AAPL": 100 + sign * 5.5}, 6)
+        fired = engine.gates.ladders["AAPL"].fired
+        assert fired == {(4, "up" if sign > 0 else "down", 0)}
+        wake = await engine.build_digest("wake")
+        assert len(wake.items) == 2
+        assert any(item.headline.startswith("Market-wide") for item in wake.items)
+        assert any(item.headline == CEO for item in wake.items)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("trigger", [3, 4])
+@pytest.mark.parametrize("interrupt", [False, True])
+async def test_matching_crossing_before_lost_print(tmp_path, sign, trigger, interrupt):
+    clock = FakeClock(et(*DAY, 16, 0))
+    fake = FakeMongo()
+    breakthrough = trigger + 0.5 if interrupt else None
+    cfg = settings(("AAPL", "MSFT", "NVDA"), trigger, breakthrough)
+    prices = dict.fromkeys(cfg.symbols, 100 + sign * (trigger + 0.5))
+    prices["AAPL"] = 100 + sign * 4.5
+    flat = dict.fromkeys(cfg.symbols, 100)
+    path = tmp_path / "db"
+    async with durable(path, fake, clock, cfg, sql_log=True) as engine:
+        await poll_group(engine, clock, flat, 1)
+        await poll_group(engine, clock, {**flat, "AAPL": prices["AAPL"]}, 6)
+    async with durable(path, fake, clock, cfg, sql_log=True) as engine:
+        await poll_group(engine, clock, prices, 6)
+        [group] = [a for a in await engine.store.alerts() if a.members]
+        assert set(group.members) == set(cfg.symbols)
+        if breakthrough:
+            apple, delivered = await bus_events(engine, "alert")
+            assert apple.payload["tickers"] == ["AAPL"]
+            assert set(delivered.payload["members"]) == {"MSFT", "NVDA"}
+        else:
+            wake = await engine.build_digest("wake")
+            assert len(wake.items) == 2
+            [item] = [i for i in wake.items if i.alert_id == group.id]
+            assert "AAPL" not in item.headline and "AAPL" not in item.one_line
+            assert "MSFT" in item.headline and "NVDA" in item.headline
+
+
+@pytest.mark.parametrize("delay", [False, True])
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("table", ["kv", "outbox"])
+async def test_future_reject_saved_after_news_push(tmp_path, table, delay, restart):
+    from newsengine.store.ingest import FUTURE_REJECTS_KEY
+
+    publisher = get_ident()
+    clock = FakeClock(et(*DAY, 10, 0))
+    fake = FakeMongo()
+    cfg = settings(("NVDA",), 4)
+    path = tmp_path / "db"
+    async with durable(path, fake, clock, cfg, sql_log=True) as engine:
+        await poll_group(engine, clock, {"NVDA": 100}, 1)
+        now = clock.now()
+        items = [
+            NewsItem(
+                provider="massive_news",
+                url=f"https://{outlet}.com/story",
+                headline=headline,
+                published_at=now + timedelta(hours=hours),
+                first_seen_at=now,
+                tickers=("NVDA",),
+            )
+            for outlet, headline, hours in (
+                ("reuters", "Microsoft to buy Nvidia", 0),
+                ("bloomberg", "Microsoft agrees to buy Nvidia", 0),
+                ("cnbc", "Nvidia releases earnings", 5),
+            )
+        ]
+        db = engine.store.localdb
+        execute = db.execute_sync
+        attempts = []
+
+        def inject(sql, params=()):
+            if f"INTO {table}" in sql and FUTURE_REJECTS_KEY in str(params) and not attempts:
+                attempts.append(get_ident())
+                if delay:
+                    clock.advance(5)
+                else:
+                    raise sqlite3.IntegrityError("reject unavailable")
+            return execute(sql, params)
+
+        engine._catchup = None
+        poller = engine.news_poller
+        poller.primaries = []
+        with (
+            patch.object(poller, "_poll_media", return_value=items),
+            patch.object(engine, "_nap_until", side_effect=asyncio.CancelledError),
+            patch.object(db, "execute_sync", inject),
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await engine._news_loop()
+            assert await engine.store.flush()
+        assert attempts and publisher not in attempts
+        [push] = await bus_events(engine, "alert")
+        assert push.ts == now and push.payload["kind"] == "critical_news"
+    if restart:
+        async with durable(path, fake, clock, cfg, sql_log=True) as engine:
+            await poll_group(engine, clock, {"NVDA": 100}, 5)
+            assert await bus_events(engine, "alert") == [push]
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("delay", [False, True])
+async def test_reference_switch_needs_no_arm_write(tmp_path, restart, delay):
+    clock = FakeClock(et(*DAY, 15, 55))
+    fake = FakeMongo()
+    cfg = settings(("AAPL", "MSFT"), 4, 7)
+    path = tmp_path / "db"
+    async with durable(path, fake, clock, cfg, sql_log=True) as engine:
+        await poll_group(engine, clock, {"AAPL": 104.5, "MSFT": 100}, 6)
+        db = engine.store.localdb
+        execute = db.execute_sync
+        attempts = []
+
+        def inject(sql, params=()):
+            if "INTO outbox" in sql and "gates:arms" in str(params):
+                attempts.append(clock.now())
+                if delay:
+                    clock.advance(5)
+                else:
+                    raise sqlite3.IntegrityError("reference rearm")
+            return execute(sql, params)
+
+        with patch.object(db, "execute_sync", inject):
+            await poll_group(engine, clock, {"AAPL": 104.5, "MSFT": 107.5}, 6)
+        assert not attempts
+        [push] = await bus_events(engine, "alert")
+        assert push.ts == et(*DAY, 16, 5) and push.payload["tickers"] == ["MSFT"]
+    if restart:
+        async with durable(path, fake, clock, cfg, sql_log=True) as engine:
+            await poll_group(engine, clock, {"AAPL": 104.5, "MSFT": 107.5}, 6)
+            assert await bus_events(engine, "alert") == [push]
+
+
+async def shared_write_run(path, sign, order, restart, flatten, fail_at=None):
+    """Fail a specific statement once at the crossing, then advance to the next poll."""
+    clock = FakeClock(et(*DAY, 10, 0))
+    fake = FakeMongo()
+    flat = dict.fromkeys(ORDER, 100)
+    prices = dict.fromkeys(ORDER, 100 + sign * 3.5)
+    prices["AAPL"] = 100 + sign * 4.5
+    following = flat if flatten else prices
+    writes = []
+    async with durable(path, fake, clock, settings(order), sql_log=True) as engine:
+        await poll_group(engine, clock, flat, 1)
+        await poll_group(engine, clock, prices, 2)
+        db = engine.store.localdb
+        execute = db.execute_sync
+
+        def inject(sql, params=()):
+            if "INTO outbox" in sql:
+                doc = json.loads(params[2])
+                writes.append((sql, params[1], doc["kind"], doc["seq"] is not None))
+            else:
+                assert "INTO bus_events" in sql
+                writes.append((sql, params[1], json.loads(params[3])["kind"]))
+            if len(writes) == fail_at:
+                raise sqlite3.IntegrityError("single crossing fault")
+            return execute(sql, params)
+
+        with patch.object(db, "execute_sync", inject):
+            try:
+                await poll_group(engine, clock, prices, 1)
+            except sqlite3.IntegrityError as exc:
+                assert str(exc) == "single crossing fault"
+                clock.advance(60)
+        assert clock.now() == et(*DAY, 10, 4)
+        if not restart:
+            await poll_group(engine, clock, following, 6)
+        assert await engine.store.flush()
+    async with durable(path, fake, clock, settings(order), sql_log=True) as engine:
+        await poll_group(engine, clock, following, 6)
+        events = await bus_events(engine, "alert")
+    pushes = []
+    for event in events:
+        row = event.payload
+        tickers = sorted(row["tickers"])
+        if row["kind"] == "market_wide" and "AAPL" not in tickers:
+            # Only the already-published direct crossing may be projected out.
+            assert pushes and pushes[0][0:2] == ("price_only", ["AAPL"])
+            assert pushes[0][4:] == (4, row["direction"])
+            tickers = sorted([*tickers, "AAPL"])
+        pushes.append(
+            (
+                row["kind"],
+                tickers,
+                event.ts.isoformat(),
+                row["priority"],
+                row["ladder_level"],
+                row["direction"],
+            )
+        )
+    return writes, pushes
+
+
+async def shared_faults(path, results, sign, order, restart, flatten):
+    case = (sign, order, restart, flatten)
+    writes, normal = await shared_write_run(path / "normal", *case)
+    results[f"shared-{case}"] = [writes, normal]
+    for index, write in enumerate(writes, 1):
+        attempts, events = await shared_write_run(path / str(index), *case, index)
+        assert attempts[:index] == writes[:index]
+        results[f"fault-{case}-{index}-{write}"] = events
 
 
 async def differential(record, compare):
@@ -271,14 +641,19 @@ async def differential(record, compare):
             path = Path(directory)
             writes, normal = await fault_run(path / "normal", sign)
             results[f"normal-{sign}"] = normal
-            # H1-6 also writes local caches. Match outbox operations by
-            # ordinal and content, and fail every additional write in pytest.
+            # Only main's outbox operations belong on the synchronous path.
+            assert all(len(write) == 3 for write in writes)
             outbox = 0
             for index, write in enumerate(writes, 1):
                 if len(write) == 3:
                     outbox += 1
                     _, events = await fault_run(path / str(index), sign, index)
                     results[f"fault-{sign}-{outbox}-{write}"] = events
+        for order in (ORDER, ORDER[::-1]):
+            for restart in (False, True):
+                for flatten in (False, True):
+                    with TemporaryDirectory() as directory:
+                        await shared_faults(Path(directory), results, sign, order, restart, flatten)
     if record:
         record.write_text(json.dumps(results))
         return

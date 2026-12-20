@@ -364,10 +364,10 @@ async def test_hot_window_evicts_only_drained_rows(tmp_path: Path) -> None:
     await store.init()
     await store.add_alert(alert(1))
     clock.advance(4 * 86400)
-    store._maybe_evict()
+    await store._maybe_evict()
     assert len(await store.hot.alerts()) == 1  # not drained yet: kept
     await store.drain()
-    store._maybe_evict()
+    await store._maybe_evict()
     assert await store.hot.alerts() == []  # Mongo has it now
     assert [a.id for a in await store.alerts()] == ["al1"]  # still readable, from Mongo
     db.close()
@@ -627,7 +627,7 @@ async def test_evicted_alert_keys_still_dedupe(tmp_path: Path) -> None:
     await store.add_alert(alert(1))
     await store.drain()
     clock.advance(4 * 86400)
-    store._maybe_evict()
+    await store._maybe_evict()
     assert await store.hot.alerts() == []
     again = alert(1, id="later", created_at=clock.now(), updated_at=clock.now())
     assert again.dedupe_key == alert(1).dedupe_key
@@ -657,7 +657,7 @@ async def test_old_alert_keys_of_live_stories_survive_a_restart(tmp_path: Path) 
     live = story(1).model_copy(update={"last_seen": clock.now() - timedelta(hours=1)})
     await store.upsert_story(live)  # s1 is still getting articles; s2 went quiet
     await store.drain()
-    store._maybe_evict()
+    await store._maybe_evict()
     assert await store.hot.alerts() == []
     await store.close()
     db.close()
@@ -739,7 +739,7 @@ async def test_periodic_eviction_prunes_old_sqlite_keys(tmp_path: Path) -> None:
     fresh = alert(2, created_at=clock.now(), updated_at=clock.now())
     assert await store.add_alert(fresh)
     assert await store.flush()
-    store._maybe_evict()
+    await store._maybe_evict()
     assert db.fetch_sync("SELECT k FROM kv WHERE k LIKE 'alertkey:%'") == [
         ("alertkey:" + fresh.dedupe_key,)
     ]
