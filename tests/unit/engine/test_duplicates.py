@@ -321,7 +321,7 @@ async def test_failed_outbox_insert_can_retry(tmp_path: Path, restart: bool) -> 
             await engine.submit(_critical(clock.now()), clock.now())
         db.execute_sync("DROP TRIGGER fail_alert")
         assert await bus_events(engine, "alert") == []
-        assert db.kv_get("alertkey:critical_news|s1|interrupt") is None
+        assert store.recovery.kv_get("alertkey:critical_news|s1|interrupt") is None
         assert await store.hot.alerts() == []
         assert store.outbox_depth() == 0
         if not restart:
@@ -362,14 +362,16 @@ async def test_deferred_upgrade_survives_degraded_restart(tmp_path: Path, pendin
         db.execute_sync("DROP TRIGGER fail_upgrade")
         assert (await store.hot.alerts())[0].ladder_level == 4
         assert engine.gates.alerts[first.alert.id].ladder_level == 4
-        assert len(db.fetch_sync("SELECT k FROM kv WHERE k LIKE 'alertkey:%'")) == 1
+        assert len(store.recovery.fetch_sync("SELECT k FROM kv WHERE k LIKE 'alertkey:%'")) == 1
         upgrade = await engine.submit(step(7), clock.now())
         assert upgrade.action == "update" and upgrade.alert.ladder_level == 7
         assert upgrade.alert.id == first.alert.id
         assert await store.flush() is not pending
         if pending:
             # Simulate an outbox left by a version that only persisted the original key.
-            db.execute_sync("DELETE FROM kv WHERE k = ?", ("alertkey:" + upgrade.alert.dedupe_key,))
+            store.recovery.execute_sync(
+                "DELETE FROM kv WHERE k = ?", ("alertkey:" + upgrade.alert.dedupe_key,)
+            )
 
     fake.server.down = True
     async with _restart(tmp_path, fake, clock, "two") as (engine, store):
@@ -461,7 +463,7 @@ async def test_pending_reject_replay_preserves_both_histories(tmp_path: Path, le
         assert await engine.news_poller.ingest([offline]) == []
         assert store.outbox_depth() == 1
         if legacy:  # an outbox from before local reject caching
-            store.localdb.execute_sync("DELETE FROM kv WHERE k=?", (FUTURE_REJECTS_KEY,))
+            store.recovery.execute_sync("DELETE FROM kv WHERE k=?", (FUTURE_REJECTS_KEY,))
     fake.server.down = False
     clock.advance(5 * 3600)
     async with _restart(tmp_path, fake, clock, "three") as (engine, store):
@@ -557,12 +559,18 @@ async def test_restart_before_shared_deal_digest(tmp_path, first_wake, same_time
                 )
             ]
         )
-        parts, _ = engine.clusterer.scoring_stories("NVDA")
+        parts = engine.clusterer.stories("NVDA")
         active, passive = sorted(parts, key=lambda part: part.headline)
     async with _restart(tmp_path, fake, clock, "before-digest") as (engine, _):
         digest = await engine.build_digest("wake")
-        assert len(digest.items) == int(not first_wake)
-        assert len(await engine.store.alerts()) == 1
+        assert len(digest.items) == int(not first_wake or same_time)
+        assert len(await engine.store.alerts()) == 1 + int(same_time)
+        if same_time:
+            [item] = digest.items
+            if first_wake:
+                assert item.headline == passive.headline and "urls" not in item.model_dump()
+            else:
+                assert set(item.urls) == {s.sources[0].url for s in parts}
     async with _restart(tmp_path, fake, clock, "after-digest") as (engine, _):
         assert engine.gates.stories[active.id].digested_at == (first if first_wake else clock.now())
         # Main discounts a later publication as a follow-up. Only reports
@@ -573,7 +581,7 @@ async def test_restart_before_shared_deal_digest(tmp_path, first_wake, same_time
             assert passive.id not in engine.gates.stories
 
 
-def _deal_candidate(clock, story_id, deal_id=None, tier=Tier.DIGEST):
+def _deal_candidate(clock, story_id, tier=Tier.DIGEST):
     return cand(
         at=clock.now(),
         tier=tier,
@@ -581,7 +589,6 @@ def _deal_candidate(clock, story_id, deal_id=None, tier=Tier.DIGEST):
         level=None,
         origin="news",
         story_id=story_id,
-        deal_id=deal_id,
     )
 
 
@@ -594,17 +601,17 @@ async def test_scheduled_wake_for_later_report(tmp_path, hour):
         first = await engine.build_digest("wake")
         assert len(first.items) == 1
         clock.advance((hour - 10) * 3600 + 60)
-        result = await engine.gates.submit(_deal_candidate(clock, "b", "a"), clock.now(), store)
-        assert result.shared_digest
+        result = await engine.gates.submit(_deal_candidate(clock, "b"), clock.now(), store)
+        assert result.action == "new" and result.alert.story_id == "b"
     async with _restart(tmp_path, fake, clock, "scheduler") as (engine, _):
         wake = await engine.digest_if_due(clock.now(), woke=True)
         if hour == 18:
-            assert wake is not None and not wake.items
+            assert wake is not None and [i.story_id for i in wake.items] == ["b"]
             assert engine.gates.stories["b"].digested_at == clock.now()
         else:
             assert wake is None
         assert await engine.digest_if_due(clock.now(), woke=True) is None
-        assert await engine.store.latest_digest() == first
+        assert await engine.store.latest_digest() == (wake or first)
 
 
 @pytest.mark.parametrize("restart", [False, True])
@@ -620,9 +627,12 @@ async def test_split_preserves_undelivered_reports(tmp_path, restart, delivered)
 
     async with _restart(tmp_path, fake, clock, "initial") as (engine, store):
         await engine.gates.submit(_deal_candidate(clock, "a"), clock.now(), store)
-        await engine.gates.submit(_deal_candidate(clock, "b", "a"), clock.now(), store)
+        await engine.gates.submit(_deal_candidate(clock, "b"), clock.now(), store)
         if delivered:
-            assert len((await engine.build_digest("wake")).items) == 1
+            assert sorted(i.story_id for i in (await engine.build_digest("wake")).items) == [
+                "a",
+                "b",
+            ]
         if not restart:
             await check(engine, store)
     if restart:
@@ -638,17 +648,16 @@ async def test_split_selects_ordinary_headline(monkeypatch):
     passive = "Nvidia agrees to be acquired by Microsoft"
     for title in (active, passive):
         await engine.on_news([make_article(title, "NVDA", clock.now())])
-    parts, _ = engine.clusterer.scoring_stories("NVDA")
+    parts = engine.clusterer.stories("NVDA")
     first, peer = sorted(parts, key=lambda part: part.headline)
     await engine.build_digest("wake")
-    candidate = _deal_candidate(clock, peer.id, first.id, Tier.DIGEST_PRIORITY)
+    candidate = _deal_candidate(clock, peer.id, Tier.DIGEST_PRIORITY)
     await engine.gates.submit(candidate, clock.now(), engine.store)
-    # Looking for an absent peer in the hot store would cause a remote
-    # lookup on every scheduler tick while the reports are still joined.
+    # Scheduler counts require no story reads.
     get_story = engine.store.get_story
 
     async def joined_story(story_id):
-        assert story_id != peer.id
+        assert story_id not in {peer.id, first.id}
         return await get_story(story_id)
 
     with monkeypatch.context() as patch:
@@ -669,16 +678,18 @@ async def test_mongo_clears_shared_digest(tmp_path, first_wake):
         await engine.gates.submit(_deal_candidate(clock, "a"), clock.now(), store)
         if first_wake:
             await engine.build_digest("wake")
-        await engine.gates.submit(_deal_candidate(clock, "b", "a"), clock.now(), store)
+        await engine.gates.submit(_deal_candidate(clock, "b"), clock.now(), store)
         await engine.gates.submit(
             _deal_candidate(clock, "b", tier=Tier.DIGEST_PRIORITY), clock.now(), store
         )
         await engine.build_digest("wake")
-        assert all(row.deal_digest is None for row in engine.gates.story_alerts.values())
+        assert all(
+            "deal_digest" not in row.model_dump() for row in engine.gates.story_alerts.values()
+        )
     async with _restart(tmp_path, fake, clock, "reloaded") as (_, store):
         rows = await store.alerts()
-        assert len(rows) == 2
-        assert all(row.deal_digest is None for row in rows)
+        assert sorted(r.story_id for r in rows) == ["a", "b", "b"]
+        assert all("deal_digest" not in row.model_dump() for row in rows)
 
 
 async def test_shared_deal_digest_restores_both_gate_histories(tmp_path):
@@ -694,7 +705,7 @@ async def test_shared_deal_digest_restores_both_gate_histories(tmp_path):
             await engine.on_news([make_article(title, "NVDA", clock.now(), outlet=outlet)])
         digest = await engine.build_digest("wake")
         assert len(digest.items) == 1
-        parts, _ = engine.clusterer.scoring_stories("NVDA")
+        parts = engine.clusterer.stories("NVDA")
         assert len(parts) == 2
         assert all(engine.gates.stories[p.id].digested_at == clock.now() for p in parts)
     async with _restart(tmp_path, fake, clock, "without-snapshot", cfg) as (engine, _):
@@ -713,14 +724,16 @@ async def test_deal_evidence_survives_restart(tmp_path, reverse):
         for title, outlet, price in zip(titles, ("reuters", "wsj"), (100, 101), strict=True):
             await _poll_group(engine, clock, {"NVDA": price}, 1)
             await engine.on_news([make_article(title, "NVDA", clock.now(), outlet=outlet)])
-        [story] = await engine.store.stories(et(*DAY, 9, 0))
-        assert len(story.article_ids) == 2 and len(story.outlets) == 1
-        assert story.corroboration is Corroboration.SINGLE_SOURCE
+        stories = await engine.store.stories(et(*DAY, 9, 0))
+        assert len(stories) == 2
+        assert all(len(s.article_ids) == len(s.outlets) == 1 for s in stories)
+        assert all(s.corroboration is Corroboration.SINGLE_SOURCE for s in stories)
+        [story] = [s for s in stories if s.headline == titles[0]]
         assert not await bus_events(engine, "alert")
         [row] = await engine.store.alerts()
         assert row.story_id == story.id
     async with _restart(tmp_path, fake, clock, "state", cfg) as (engine, _):
-        parts, _ = engine.clusterer.scoring_stories("NVDA")
+        parts = engine.clusterer.stories("NVDA")
         assert [(part.headline, part.first_seen_price) for part in parts] == [
             (titles[0], 100),
             (titles[1], 101),
@@ -745,23 +758,17 @@ async def test_deal_with_mixed_voice_anchors_keeps_both_major_reports(price) -> 
     for title, outlet in [(seed, "local"), (headline, "reuters")]:
         await engine.on_news([make_article(title, "NVDA", clock.now(), outlet=outlet)])
         clock.advance(60)
-    [story] = engine.clusterer.stories("NVDA")
+    local, story = engine.clusterer.stories("NVDA")
+    assert local.headline == seed
     assert story.headline == headline and story.corroboration is Corroboration.SINGLE_SOURCE
     assert not await bus_events(engine, "alert")
     third = "Nvidia to be bought by Microsoft" + price
     await engine.on_news([make_article(third, "NVDA", clock.now(), outlet="bloomberg")])
     stories = engine.clusterer.stories("NVDA")
-    if price:
-        # The price on just the third report restores the two ordinary stories.
-        local, confirmed = stories
-        assert local.headline == seed and len(local.article_ids) == 1
-        assert len(confirmed.article_ids) == 2 and confirmed.headline == headline
-        assert not await bus_events(engine, "alert")
-    else:
-        [confirmed] = stories
-        assert len(confirmed.article_ids) == 3
-        # The later passive story is still a follow-up on main.
-        assert not await bus_events(engine, "alert")
+    local, confirmed = stories
+    assert local.headline == seed and len(local.article_ids) == 1
+    assert len(confirmed.article_ids) == 2 and confirmed.headline == headline
+    assert not await bus_events(engine, "alert")
     assert confirmed.corroboration is Corroboration.CONFIRMED
     await engine.stop()
 
@@ -1175,7 +1182,7 @@ async def test_overnight_upgrade_uses_current_session(tmp_path: Path, month, day
             assert updated.session_day == engine.calendar.session_day(clock.now())
             assert (updated.price, updated.arm, updated.ladder_level) == (108, 0, 7)
             for row in [*rows, updated]:
-                assert store.localdb.kv_get("alertkey:" + row.dedupe_key)
+                assert store.recovery.kv_get("alertkey:" + row.dedupe_key)
             assert (await store.remote.alerts_on(updated.session_day))[0].id == original.id
     async with _restart(tmp_path, fake, clock, "overnight") as (engine, store):
         await _poll_group(engine, clock, {"MSFT": 108}, 4)

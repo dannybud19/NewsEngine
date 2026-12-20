@@ -213,10 +213,17 @@ class DurableStore:
         self._last_evict: datetime | None = None
         self._wake: Any = None  # asyncio.Event, created inside the loop
         self._drain_lock = asyncio.Lock()
+        self.recovery = localdb.recovery
+        self._reject_lock = asyncio.Lock()
+        # Health reads must never wait on the recovery writer.
+        self._pending_rejects = 0
 
     # ================================================================ status
     def outbox_depth(self) -> int:
-        return int(self.localdb.fetch_sync("SELECT COUNT(*) FROM outbox")[0][0])
+        return (
+            int(self.localdb.fetch_sync("SELECT COUNT(*) FROM outbox")[0][0])
+            + self._pending_rejects
+        )
 
     def dead_letters(self) -> int:
         return int(self.localdb.fetch_sync("SELECT COUNT(*) FROM outbox_dead")[0][0])
@@ -282,7 +289,7 @@ class DurableStore:
         until the warm-up succeeds (O-25). Engine.start never fails because of Mongo."""
         await self.hot.init()
         await self._prune_alert_keys(load=True)
-        cached = self.localdb.kv_get(FUTURE_REJECTS_KEY)
+        cached = self.recovery.kv_get(FUTURE_REJECTS_KEY)
         if cached:
             try:
                 state = IngestState.model_validate_json(cached)
@@ -403,37 +410,43 @@ class DurableStore:
         if elapsed >= 1:
             log.warning("store.recovery_copy_slow", seconds=elapsed)
 
+    async def _cached(self, key: str) -> str | None:
+        rows = await self.recovery.read_cache("SELECT v FROM kv WHERE k = ?", (key,))
+        return str(rows[0][0]) if rows else None
+
     async def _remember(self, row: Alert | IngestState, *, local: bool = False) -> None:
         """Keep offline recovery copies during replay and drain, never on enqueue."""
         if isinstance(row, IngestState):
             with self._recovery_write():
-                await asyncio.to_thread(self.localdb.kv_set, row.key, row.model_dump_json())
+                await asyncio.to_thread(self.recovery.kv_set, row.key, row.model_dump_json())
             return
         # A deferred alert can be updated on every poll. Its key only
         # needs one copy, even if the observed price keeps changing.
         key = ALERT_KEY_PREFIX + row.dedupe_key
         with self._recovery_write():
-            if self.localdb.kv_get(key) is None:
-                await self.localdb.execute(
+            if await self._cached(key) is None:
+                await self.recovery.execute(
                     "INSERT OR IGNORE INTO kv (k, v) VALUES (?, ?)",
                     (key, json.dumps([row.id, row.created_at.isoformat()])),
                 )
         if row.kind is AlertKind.MARKET_WIDE:
             key = GROUP_PREFIX + row.id
             with self._recovery_write():
-                saved = self.localdb.kv_get(key)
+                saved = await self._cached(key)
                 value = row.model_dump_json()
                 if saved is None or (local and saved != value):
-                    await asyncio.to_thread(self.localdb.kv_set, key, value)
+                    await asyncio.to_thread(self.recovery.kv_set, key, value)
 
     async def _forget(self, key: str) -> None:
         with self._recovery_write():
-            await self.localdb.execute("DELETE FROM kv WHERE k = ?", (key,))
+            await self.recovery.execute("DELETE FROM kv WHERE k = ?", (key,))
 
     async def _prune_groups(self) -> list[Alert]:
         groups: list[Alert] = []
         floor = self.clock.now() - self.hot_window - EVICT_SLACK
-        rows = self.localdb.fetch_sync("SELECT k, v FROM kv WHERE k LIKE ?", (GROUP_PREFIX + "%",))
+        rows = await self.recovery.read_cache(
+            "SELECT k, v FROM kv WHERE k LIKE ?", (GROUP_PREFIX + "%",)
+        )
         for key, value in rows:
             try:
                 group = Alert.model_validate_json(value)
@@ -450,7 +463,7 @@ class DurableStore:
     async def _prune_alert_keys(self, *, load: bool = False) -> None:
         """Prune at startup and on periodic eviction. Only startup needs to load keys."""
         floor = self.clock.now() - ALERT_KEY_KEEP
-        rows = self.localdb.fetch_sync(
+        rows = await self.recovery.read_cache(
             "SELECT k, v FROM kv WHERE k LIKE ?", (ALERT_KEY_PREFIX + "%",)
         )
         kept = 0
@@ -470,7 +483,11 @@ class DurableStore:
             log.info("store.alert_keys_loaded", keys=kept)
 
     async def _replay_pending_into_hot(self) -> None:
-        rows = self.localdb.fetch_sync("SELECT id, op, doc FROM outbox ORDER BY id")
+        query = "SELECT id, op, doc FROM outbox ORDER BY id"
+        rows = self.localdb.fetch_sync(query)
+        rejects = await self.recovery.fetch(query)
+        self._pending_rejects = len(rejects)
+        rows.extend(rejects)
         for _, op, doc in rows:
             try:
                 copy = await self._apply(self.hot, op, json.loads(doc), hot=True)
@@ -592,6 +609,21 @@ class DurableStore:
         for row in copies:
             await self._remember(row, local=True)
 
+    async def _drain_rejects(self, copies: list[Alert | IngestState]) -> int:
+        """Replay the independent reject queue, including offline batches."""
+        if not self._pending_rejects:
+            return 0
+        async with self._reject_lock:
+            rows = await self.recovery.fetch("SELECT id, op, doc FROM outbox ORDER BY id")
+        for row_id, op, doc in rows:
+            copy = await self._call(self._apply(self.remote, op, json.loads(doc)))
+            await self.recovery.execute("DELETE FROM outbox WHERE id = ?", (row_id,))
+            self._pending_rejects -= 1
+            if copy is not None:
+                copies.append(copy)
+            self.drained += 1
+        return len(rows)
+
     async def _drain(self, copies: list[Alert | IngestState]) -> int:
         moved = 0
         dead_run = 0
@@ -624,6 +656,11 @@ class DurableStore:
                         copies.append(copy)
                     moved += 1
                     self.drained += 1
+            # A failed reject copy must leave acknowledged alert rows drained.
+            try:
+                moved += await self._drain_rejects(copies)
+            except Exception as exc:
+                raise _Pause(exc) from exc
         except _Pause as pause:
             self._degrade(pause.cause)
             return moved
@@ -908,10 +945,12 @@ class DurableStore:
             # The live loop has already published this batch. Merge after
             # the asynchronous write in case Mongo recovered in the meantime.
             payload = json.dumps(_enc(s.model_dump(mode="python")))
-            await self.localdb.execute(
-                INSERT_OUTBOX,
-                ("ingest_state", "set_ingest_state", payload, self.clock.now().isoformat()),
-            )
+            async with self._reject_lock:
+                await self.recovery.execute(
+                    INSERT_OUTBOX,
+                    ("ingest_state", "set_ingest_state", payload, self.clock.now().isoformat()),
+                )
+                self._pending_rejects += 1
             if self._wake is not None:
                 self._wake.set()
             await self._cache_rejects(s)

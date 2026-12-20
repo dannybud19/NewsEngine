@@ -10,6 +10,7 @@ import random
 from datetime import timedelta
 from itertools import combinations, permutations
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -17,9 +18,15 @@ from newsengine.clock import FakeClock
 from newsengine.config import TickerConfig
 from newsengine.models import NewsItem
 from newsengine.scoring.enrich import EnrichmentTrigger
+from tests.fakes.fake_mongo import FakeMongo
 from tests.fakes.market import FakeMarket, bus_events, engine_settings, make_engine
 from tests.fakes.prices import et, quote
 from tests.unit.cluster.helpers import make_article
+from tests.unit.engine.test_digest_schedules import ACTIVE, PASSIVE, THIRD, ingest, utc
+from tests.unit.engine.test_digest_schedules import EPS as REPORTED_EPS
+from tests.unit.engine.test_digest_schedules import REVENUE as REPORTED_REVENUE
+from tests.unit.engine.test_group_parity import poll_group
+from tests.unit.engine.test_publication import durable, settings
 from tests.unit.scoring.test_enrich import FakeEnricher, gnews
 
 BUY = "Microsoft to acquire Nvidia"
@@ -618,6 +625,7 @@ async def outcome(
     snippets=None,
     enrichment_count=1,
     poller=False,
+    simultaneous=False,
 ):
     symbols, first, second = pair
     if reverse:
@@ -670,9 +678,9 @@ async def outcome(
             article = make_article(
                 title,
                 tickers,
-                clock.now() - delay,
+                now if simultaneous else clock.now() - delay,
                 outlet=outlet,
-                seen_after=delay,
+                seen_after=clock.now() - now if simultaneous else delay,
                 snippet=snippets[pair[1:].index(title)] if snippets else None,
             )
             if poller:
@@ -681,7 +689,7 @@ async def outcome(
                     url=f"https://{outlet}.com/deal",
                     headline=title,
                     snippet=article.snippet,
-                    published_at=clock.now(),
+                    published_at=now if simultaneous else clock.now(),
                     first_seen_at=clock.now(),
                     tickers=tuple(tickers),
                 )
@@ -698,6 +706,9 @@ async def outcome(
         "pushes": [e.payload for e in await bus_events(engine, "alert")],
         "deliveries": await deliveries(engine),
         "digest": [item.model_dump(mode="json") for item in digest.items],
+        "stored": [
+            item.model_dump(mode="json") for item in (await engine.store.latest_digest()).items
+        ],
     }
     await engine.stop()
     if triple and not enrich:
@@ -707,11 +718,13 @@ async def outcome(
 
 
 @pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("simultaneous", [False, True])
 @pytest.mark.parametrize("pair,snippets", SNIPPETS)
-async def test_distinct_offers(pair, snippets, reverse):
-    result = await outcome(pair, reverse, snippets=snippets)
+async def test_distinct_offers(pair, snippets, reverse, simultaneous):
+    result = await outcome(pair, reverse, snippets=snippets, simultaneous=simultaneous)
     assert len(result["stories"]) == 2 * len(pair[0].split())
     assert not result["pushes"]
+    assert result["digest"] == result["stored"]
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -725,57 +738,82 @@ async def test_distinct_offers(pair, snippets, reverse):
         ("Shares rose 7%.", "Shares fell 9%."),
     ],
 )
-async def test_only_date_years_are_ignored(reverse, price, snippets):
+@pytest.mark.parametrize("simultaneous", [False, True])
+async def test_only_date_years_are_ignored(reverse, price, snippets, simultaneous):
     symbols, active, passive = OFFER_PAIR
-    result = await outcome((symbols, active + price, passive + price), reverse, snippets=snippets)
+    result = await outcome(
+        (symbols, active + price, passive + price),
+        reverse,
+        snippets=snippets,
+        simultaneous=simultaneous,
+    )
     if any("Shares" in snippet for snippet in snippets):
         assert len(result["stories"]) == 2 and not result["pushes"]
+        assert result["digest"] == result["stored"]
         return
-    [story] = result["stories"]
-    assert_identity_only(story, result)
+    assert_identity_only(result)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
     "amount", ["USD 45 billion", "$45 per share", "45 cents per share", "$45bn"]
 )
-async def test_price_in_title_matches_price_in_snippet(reverse, amount):
+@pytest.mark.parametrize("simultaneous", [False, True])
+async def test_price_in_title_matches_price_in_snippet(reverse, amount, simultaneous):
     symbols, active, passive = OFFER_PAIR
     pair = (symbols, active + f" for {amount}", passive)
     snippets = ("Shares rose 5%.", f"The offer is {amount.lower()}.")
-    conflict = await outcome(pair, reverse, snippets=snippets)
+    conflict = await outcome(pair, reverse, snippets=snippets, simultaneous=simultaneous)
     assert len(conflict["stories"]) == 2 and not conflict["pushes"]
-    result = await outcome(pair, reverse, snippets=("Closes in 2027.", snippets[1]))
-    [story] = result["stories"]
-    assert_identity_only(story, result)
+    assert conflict["digest"] == conflict["stored"]
+    result = await outcome(
+        pair, reverse, snippets=("Closes in 2027.", snippets[1]), simultaneous=simultaneous
+    )
+    assert_identity_only(result)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("suffix", [", closes in 2027", "; shares rose 5%"])
-async def test_non_price_title_context(reverse, suffix):
+@pytest.mark.parametrize("simultaneous", [False, True])
+async def test_non_price_title_context(reverse, suffix, simultaneous):
     symbols, active, passive = OFFER_PAIR
-    result = await outcome((symbols, active + suffix, passive), reverse)
+    result = await outcome((symbols, active + suffix, passive), reverse, simultaneous=simultaneous)
     if "%" in suffix:
         assert len(result["stories"]) == 2 and not result["pushes"]
-        result = await outcome((symbols, active + suffix, passive + suffix), reverse)
-    [story] = result["stories"]
-    assert_identity_only(story, result)
+        assert result["digest"] == result["stored"]
+        result = await outcome(
+            (symbols, active + suffix, passive + suffix), reverse, simultaneous=simultaneous
+        )
+    assert_identity_only(result)
 
 
-def assert_identity_only(story, result):
+def assert_identity_only(result):
     assert not result["pushes"]
-    assert story["corroboration"] == "single_source"
-    assert len(story["outlets"]) == story["tier1_outlets_30m"] == 1
-    assert len(story["article_ids"]) == len(story["sources"]) == 2
-    assert len(result["digest"]) == len(result["alerts"]) == 1
+    tickers = {s["ticker"] for s in result["stories"]}
+    assert len(result["stories"]) == 2 * len(tickers)
+    for story in result["stories"]:
+        assert story["event_type"] in result["types"][0]
+        assert story["corroboration"] == "single_source"
+        assert len(story["outlets"]) == story["tier1_outlets_30m"] == 1
+        assert len(story["article_ids"]) == len(story["sources"]) == 1
+    assert len(result["digest"]) == len(tickers)
+    assert listed(result["digest"]) == listed(result["stored"])
+    assert len(result["alerts"]) == len(result["stored"])
+    for row in result["digest"]:
+        ordinary = [r for r in result["stored"] if r["ticker"] == row["ticker"]]
+        if len(ordinary) == 1:
+            assert [row] == ordinary
+        else:
+            assert len(ordinary) == len(row["urls"]) == 2
+            assert all(r["event_type"] == row["event_type"] for r in ordinary)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("pair", SINGLE)
-async def test_single_word_role_matches(pair, reverse):
-    result = await outcome(pair, reverse)
-    [story] = result["stories"]
-    assert_identity_only(story, result)
+@pytest.mark.parametrize("simultaneous", [False, True])
+async def test_single_word_role_matches(pair, reverse, simultaneous):
+    result = await outcome(pair, reverse, simultaneous=simultaneous)
+    assert_identity_only(result)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -799,13 +837,13 @@ async def test_delivery(pair, reverse):
         or pair in ONE_SIDED
     ):
         assert len(stories) == 2 * len(pair[0].split()) and not result["pushes"]
+        assert result["digest"] == result["stored"]
         if all(s["event_type"] == "earnings" for s in stories):
             assert len(result["digest"]) == 2
     elif pair == INTERVAL:
         assert len(stories) == len(result["alerts"]) == len(result["digest"]) == 1
     else:
-        assert len(stories) == len(pair[0].split())
-        assert all(len(s["article_ids"]) == 2 for s in stories)
+        assert_identity_only(result)
 
 
 @pytest.mark.parametrize(
@@ -817,15 +855,15 @@ async def test_delivery(pair, reverse):
     ],
 )
 @pytest.mark.parametrize("reverse", [False, True])
-async def test_unconfigured_party_follows_ordinary_match(pair, reverse):
-    result = await outcome(pair, reverse, configured=False)
+@pytest.mark.parametrize("simultaneous", [False, True])
+async def test_unconfigured_party_follows_ordinary_match(pair, reverse, simultaneous):
+    result = await outcome(pair, reverse, configured=False, simultaneous=simultaneous)
     if "Electronic Arts" in pair[1] or pair in ONE_SIDED:
         assert len(result["stories"]) == 2
+        assert result["digest"] == result["stored"]
     else:
-        [story] = result["stories"]
-        assert len(story["article_ids"]) == 2
-        assert story["event_type"] == "ma_acquirer"
-        assert_identity_only(story, result)
+        assert all(story["event_type"] == "ma_acquirer" for story in result["stories"])
+        assert_identity_only(result)
     assert not result["pushes"]
 
 
@@ -927,7 +965,13 @@ async def test_third_report_preserves_ordinary_confirmation(pair, titles, links,
             [push] = result["pushes"]
             assert push["kind"] == "critical_news"
         else:
-            assert len(result["digest"]) == 2
+            assert len(result["stored"]) == 2
+            assert listed(result["digest"]) == listed(result["stored"])
+            for row in result["digest"]:
+                if "urls" in row:
+                    assert titles[0] in row["headline"] and titles[1] in row["headline"]
+                else:
+                    assert row in result["stored"]
 
 
 @pytest.mark.parametrize(
@@ -986,11 +1030,12 @@ async def test_enriched_takeover_keeps_both_major_outlets(local):
         ) == sorted([[PASSIVE_40], sorted(titles[1:])])
         return
     assert not result["pushes"]
-    [confirmed] = result["stories"]
+    confirmed, passive = result["stories"]
+    assert passive["corroboration"] == "single_source"
     assert confirmed["corroboration"] == "multi_source"
     assert confirmed["tier1_outlets_30m"] == 1
-    assert len(confirmed["article_ids"]) == 3
-    assert {s["headline"] for s in confirmed["sources"]} == set(titles)
+    assert len(confirmed["article_ids"]) == 2 and len(passive["article_ids"]) == 1
+    assert {s["headline"] for story in result["stories"] for s in story["sources"]} == set(titles)
 
 
 DELAYED = [
@@ -1011,83 +1056,59 @@ async def delayed_outcome(titles, gap):
 async def test_delayed_majors_keep_their_confirmation_window(titles, gap):
     result = await delayed_outcome(titles, gap)
     [deal] = [s for s in result["stories"] if titles[0] in s["titles"]]
-    if "$" in titles[1]:
-        assert deal["titles"] == sorted(titles)
-    else:
-        assert deal["titles"] == sorted([titles[0], titles[2]])
-        assert [titles[1]] in [s["titles"] for s in result["stories"]]
+    assert deal["titles"] == sorted([titles[0], titles[2]])
+    assert [titles[1]] in [s["titles"] for s in result["stories"]]
     assert deal["tier1_outlets_30m"] == (2 if gap <= 30 else 1)
     assert [p["kind"] for p in result["pushes"]] == (["critical_news"] if gap <= 30 else [])
 
 
 def compare_three(before, result, titles, links):
-    assert result["types"] == before["types"]
-    if not links:
-        compare_exact(before, result)
-        return
-    joined = 0
-    remaining_pushes = list(result["pushes"])
-    remaining_digest = list(result["digest"])
-    assert sorted(
-        (s["ticker"], title) for s in result["stories"] for title in s["titles"]
-    ) == sorted((s["ticker"], title) for s in before["stories"] for title in s["titles"])
-    for story in result["stories"]:
-        originals = [
-            s
-            for s in before["stories"]
-            if s["ticker"] == story["ticker"] and set(s["titles"]) & set(story["titles"])
-        ]
-        assert sorted(t for s in originals for t in s["titles"]) == story["titles"]
-        assert all(s["event_type"] == story["event_type"] for s in originals)
-        confirmed = sum(s["corroboration"] == "confirmed" for s in originals)
-        original_ids = {s["id"] for s in originals}
-        pushes = [p for p in result["pushes"] if p["story_id"] == story["id"]]
-        old_pushes = [p for p in before["pushes"] if p["story_id"] in original_ids]
-        digest = [d for d in result["digest"] if d["story_id"] == story["id"]]
-        old_digest = [d for d in before["digest"] if d["story_id"] in original_ids]
-        for push in pushes:
-            remaining_pushes.remove(push)
-        for item in digest:
-            remaining_digest.remove(item)
-        assert len(pushes) == len(old_pushes)
-        for push in pushes:
-            assert push["tickers"] == [story["ticker"]]
-            assert push["kind"] == "critical_news"
-            assert story["corroboration"] == "confirmed"
-            assert story["event_type"] == "takeover_target"
-        if len(originals) == 1:
-            assert story["corroboration"] == originals[0]["corroboration"]
-            assert len(pushes) == len(old_pushes)
-            assert len(digest) == len(old_digest)
+    compare_rows(before, result)
+    for item in result["digest"]:
+        if "urls" not in item:
             continue
-        assert len(originals) == 2
+        members = [
+            story["titles"]
+            for story in before["stories"]
+            if story["ticker"] == item["ticker"]
+            and any(source["url"] in item["urls"] for source in story["sources"])
+        ]
+        assert len(members) == 2
         assert any(
-            titles[i] in a["titles"] and titles[j] in b["titles"]
-            for i, j in links
-            for a, b in permutations(originals)
+            titles[i] in a and titles[j] in b for i, j in links for a, b in permutations(members)
         )
-        joined += 1
-        if story["event_type"] == "earnings":
-            assert (story["corroboration"] == "confirmed") >= confirmed
-            assert story["corroboration"] in ("multi_source", "confirmed")
-        else:
-            assert (story["corroboration"] == "confirmed") == bool(confirmed)
-            assert story["tier1_outlets_30m"] <= max(s["tier1_outlets_30m"] for s in originals)
-        assert len(pushes) <= 1
-        assert 0 <= len(old_digest) - len(digest) <= 1
-    assert len(before["stories"]) - len(result["stories"]) == joined
-    assert not remaining_pushes and not remaining_digest
-    assert len(result["pushes"]) == len(before["pushes"])
-    assert 0 <= len(before["digest"]) - len(result["digest"]) <= joined
+
+
+def compare_rows(before, result):
+    # Same ordinary stories, alert IDs, gate decisions, sequences and stored digest.
+    normal = dict(result)
+    for field in ("alerts", "pushes"):
+        normal[field] = []
+        for original in result[field]:
+            row = original.copy()
+            assert row.pop("prev_close_price") == 100
+            assert row.pop("move_prev_close_pct") == 0
+            normal[field].append(row)
+    normal["digest"] = result["stored"]
+    assert before == normal
+    assert listed(before["digest"]) == listed(result["digest"])
+    for row in result["digest"]:
+        if "urls" not in row:
+            assert row in before["digest"]
+            continue
+        assert len(row["urls"]) == 2
+        assert row["url"] == row["urls"][0]
+        sources = [
+            i for i in before["digest"] if i["ticker"] == row["ticker"] and i["url"] in row["urls"]
+        ]
+        assert len(sources) == 2
+        assert all(i["event_type"] == row["event_type"] for i in sources)
+        assert row["unconfirmed"] == any(i["unconfirmed"] for i in sources)
 
 
 def compare_exact(before, result):
-    # O-76 adds two previous-close fields at the flat $100 fixture.
-    for field in ("alerts", "pushes"):
-        for row in result[field]:
-            assert row.pop("prev_close_price") == 100
-            assert row.pop("move_prev_close_pct") == 0
-    assert before == result
+    compare_rows(before, result)
+    assert result["digest"] == before["digest"]
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -1138,7 +1159,55 @@ async def deliveries(engine):
     ]
 
 
-async def moving_deal(seed, *, wake=False, reversals=False, two_wakes=False):
+def listed(items):
+    """Preserve URL multiplicity and the exact move attached to each link."""
+    shown = []
+    for item in items:
+        urls = item.get("urls") or [item["url"]]
+        moves = item.get("moves_pct") or [item["move_pct"]]
+        shown.extend([item["ticker"], url, move] for url, move in zip(urls, moves, strict=True))
+    return sorted(shown, key=str)
+
+
+async def scheduled(seed, path):
+    """Real scheduler, poller, SQLite outbox and event log across a process boundary."""
+    rng = random.Random(seed)
+    clock = FakeClock(rng.choice([utc(8, 55), utc(15, 0), utc(18, 0)]))
+    cfg = settings(trigger=rng.choice([3, 4]))
+    fake = FakeMongo()
+    titles = [ACTIVE, PASSIVE] if seed % 4 < 2 else [REPORTED_EPS, REPORTED_REVENUE]
+    rng.shuffle(titles)
+    if seed % 2:
+        titles.append(THIRD if ACTIVE in titles else "Nvidia Q3 earnings: EPS $0.81")
+    split = rng.randrange(1, len(titles))
+    shown = []
+    for start, end in ((0, split), (split, len(titles))):
+        async with durable(path, fake, clock, cfg, sql_log=True) as engine:
+            if start == 0:
+                await poll_group(engine, clock, {"NVDA": 100}, 1)
+                published = clock.now()
+            for title in titles[start:end]:
+                await ingest(
+                    engine,
+                    clock,
+                    title,
+                    rng.choice(["reuters", "local", "wsj", "bloomberg"]),
+                    rng.choice([published, clock.now()]),
+                )
+                price = rng.choice([92.5, 97.5, 100, 102.5, 104.5, 107.5])
+                await poll_group(engine, clock, {"NVDA": price}, rng.randint(1, 4))
+                wake = await engine.digest_if_due(clock.now(), woke=rng.choice([True, False]))
+                shown.append(
+                    None if wake is None else listed(wake.model_dump(mode="json")["items"])
+                )
+            if end == len(titles):
+                final = await engine.build_digest("wake")
+                shown.append(listed(final.model_dump(mode="json")["items"]))
+                events = await deliveries(engine)
+    return {"deliveries": events, "lists": shown}
+
+
+async def moving_deal(seed, *, wake=False, reversals=False, two_wakes=False, lists=None):
     """Tied or separate report times, held steps, early moves and quiet hours."""
     rng = random.Random(seed)
     clock = FakeClock(et(2026, 12, 16, rng.choice([10, 10, 14]), 0))
@@ -1174,12 +1243,17 @@ async def moving_deal(seed, *, wake=False, reversals=False, two_wakes=False):
     post = rng.choice([*prices, 107.5])
     for index, (title, price) in enumerate(zip(titles, (pre, post, post), strict=True)):
         if (wake and index == 2) or (two_wakes and index > 0):
-            await engine.build_digest("wake")
+            digest = await engine.build_digest("wake")
+            if lists is not None:
+                lists.append(listed(digest.model_dump(mode="json")["items"]))
         outlet = rng.choice(["reuters", "bloomberg", "wsj", "local", "prnewswire"])
         article = make_article(title, "NVDA", first if same_time else clock.now(), outlet=outlet)
         await engine.on_news([article])
         for _ in range(rng.randint(1, 3)):
             await poll(price)
+    if lists is not None:
+        digest = await engine.build_digest("wake")
+        lists.append(listed(digest.model_dump(mode="json")["items"]))
     result = await deliveries(engine)
     await engine.stop()
     return result
@@ -1210,15 +1284,24 @@ async def test_joined_deal_preserves_two_independent_moves():
     ]
 
 
+async def moving_result(seed, **kwargs):
+    lists = []
+    return {"deliveries": await moving_deal(seed, lists=lists, **kwargs), "lists": lists}
+
+
 async def differential(record, compare):
     baseline = json.loads(compare.read_text()) if compare else {}
     results = {}
     failures = []
     joins = pushes = 0
-    for seed in range(910000, 911200):
-        key = f"deal-{seed}"
+    # Repeat the original sample with tied timestamps so ordinary novelty
+    # permits both reports to reach the same list.
+    for index in range(2400):
+        simultaneous = index >= 1200
+        seed = 910000 + index % 1200
+        key = f"tied-{seed}" if simultaneous else f"deal-{seed}"
         pair, reverse, snippets = deal_sequence(seed)
-        result = await outcome(pair, reverse, snippets=snippets)
+        result = await outcome(pair, reverse, snippets=snippets, simultaneous=simultaneous)
         results[key] = result
         if compare:
             before = baseline[key]
@@ -1232,11 +1315,10 @@ async def differential(record, compare):
                     }
                     for p in result["pushes"]
                 ], key
-            assert len(result["stories"]) <= len(before["stories"]), key
-            if len(result["stories"]) < len(before["stories"]):
+            assert result["stories"] == before["stories"], key
+            if len(result["digest"]) < len(before["digest"]):
                 joins += 1
-                [story] = result["stories"]
-                assert_identity_only(story, result)
+                assert_identity_only(result)
                 # Validate the generated evidence independently of the matcher.
                 _, active, passive = pair
                 assert active.partition(" for ")[2] == passive.partition(" for ")[2], key
@@ -1248,17 +1330,41 @@ async def differential(record, compare):
                 for snippet in snippets:
                     if snippet and not snippet.startswith(("Expected to close", "Completion by")):
                         assert snippets[0] == snippets[1], key
-    print(joins, "joins in 1200 deal sequences,", pushes, "baseline pushes retained")
+        if compare and index in (1199, 2399):
+            print(key, joins, "joins in 1200 deal sequences,", pushes, "baseline pushes retained")
+            if simultaneous:
+                assert joins > 0
+            joins = pushes = 0
+    for pair in [*MERGES, *EARNINGS_GRID, *ONE_SIDED, *SPLIT]:
+        for reverse in (False, True):
+            key = json.dumps(["simultaneous", pair, reverse])
+            result = await outcome(pair, reverse, simultaneous=True)
+            results[key] = result
+            if compare:
+                if pair in MERGES or EARNINGS_GRID.get(pair):
+                    assert len(baseline[key]["digest"]) == 2 * len(pair[0].split()), key
+                    assert_identity_only(result)
+                else:
+                    compare_exact(baseline[key], result)
+    for terms in conflicting_terms():
+        for reverse in (False, True):
+            key = json.dumps(["tied-poller", reverse, terms])
+            result = await outcome(
+                OFFER_PAIR, reverse, snippets=terms, simultaneous=True, poller=True
+            )
+            results[key] = result
+            if compare:
+                assert len(result["digest"]) == 2 and not result["pushes"], key
+                compare_exact(baseline[key], result)
     for seed in range(500):
-        results[f"move-{seed}"] = {"deliveries": await moving_deal(seed)}
-        results[f"wake-{seed}"] = {"deliveries": await moving_deal(seed, wake=True)}
+        results[f"move-{seed}"] = await moving_result(seed)
+        results[f"wake-{seed}"] = await moving_result(seed, wake=True)
     for seed in range(172929, 174929):
-        results[f"reversal-{seed}"] = {
-            "deliveries": await moving_deal(seed, wake=bool(seed % 2), reversals=True)
-        }
-        results[f"two-wakes-{seed}"] = {
-            "deliveries": await moving_deal(seed, two_wakes=True, reversals=True)
-        }
+        results[f"reversal-{seed}"] = await moving_result(seed, wake=bool(seed % 2), reversals=True)
+        results[f"two-wakes-{seed}"] = await moving_result(seed, two_wakes=True, reversals=True)
+    with TemporaryDirectory() as directory:
+        for seed in range(724100, 724500):
+            results[f"restart-{seed}"] = await scheduled(seed, Path(directory) / str(seed))
     for seed in range(981000, 981600):
         rng = random.Random(seed)
         pair, reverse, snippets = deal_sequence(seed)
@@ -1298,11 +1404,7 @@ async def differential(record, compare):
             if pair in SINGLE or EARNINGS_GRID[pair]:
                 assert len(before["stories"]) == 2, key
                 assert before["types"] == result["types"], key
-                [story] = result["stories"]
-                assert story["corroboration"] == (
-                    "confirmed" if story["event_type"] == "earnings" else "single_source"
-                ), key
-                assert len(story["article_ids"]) == 2, key
+                assert_identity_only(result)
             else:
                 compare_exact(before, result)
     for terms in conflicting_terms():
@@ -1333,14 +1435,10 @@ async def differential(record, compare):
                     tickers = pair[0].split()
                     assert before["types"] == result["types"], key
                     assert len(before["stories"]) == 2 * len(tickers), key
-                    assert len(result["stories"]) == len(tickers), key
                     roles = dict(zip(tickers, result["types"][0], strict=True))
                     for story in result["stories"]:
                         assert story["event_type"] == roles[story["ticker"]], key
-                        assert len(story["article_ids"]) == 2, key
-                        assert story["corroboration"] == (
-                            "confirmed" if story["event_type"] == "earnings" else "single_source"
-                        ), key
+                    assert_identity_only(result)
                     print(MERGES[pair], reverse)
                 else:
                     compare_exact(before, result)
@@ -1374,6 +1472,17 @@ async def differential(record, compare):
         ]
         assert not differences, (len(differences), differences[:10])
         assert not failures, (len(failures), failures[:3])
+        for key, result in results.items():
+            if "lists" in result:
+                assert baseline[key] == result, key
+            else:
+                compare_rows(baseline[key], result)
+        print(
+            sum(len(r["deliveries"]) for r in results.values()),
+            "deliveries",
+            sum(len(r.get("lists", [None])) for r in results.values()),
+            "digest checks",
+        )
     print(len(results), "engine cases")
 
 

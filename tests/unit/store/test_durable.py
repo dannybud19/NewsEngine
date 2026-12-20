@@ -725,7 +725,7 @@ async def test_alert_keys_are_kept_in_sqlite_and_pruned(tmp_path: Path) -> None:
     clock.advance(31 * 86400)
     late, _ = durable(fake, db, clock)
     await late.init()
-    assert db.fetch_sync("SELECT k FROM kv WHERE k LIKE 'alertkey:%'") == []
+    assert db.recovery.fetch_sync("SELECT k FROM kv WHERE k LIKE 'alertkey:%'") == []
     db.close()
 
 
@@ -745,7 +745,7 @@ async def test_replaying_an_unchanged_group_skips_recovery_writes(tmp_path: Path
     assert await store.add_alert(group)
     assert await store.flush()
     await store.update_alert(group)
-    with patch.object(db, "execute_sync", wraps=db.execute_sync) as execute:
+    with patch.object(db.recovery, "execute_sync", wraps=db.recovery.execute_sync) as execute:
         assert await store.flush()
     assert not any("INTO kv" in call.args[0] for call in execute.call_args_list)
     group.members.append("GOOGL")
@@ -768,7 +768,7 @@ async def test_periodic_eviction_prunes_old_sqlite_keys(tmp_path: Path) -> None:
     assert await store.add_alert(fresh)
     assert await store.flush()
     await store._maybe_evict()
-    assert db.fetch_sync("SELECT k FROM kv WHERE k LIKE 'alertkey:%'") == [
+    assert db.recovery.fetch_sync("SELECT k FROM kv WHERE k LIKE 'alertkey:%'") == [
         ("alertkey:" + fresh.dedupe_key,)
     ]
     db.close()

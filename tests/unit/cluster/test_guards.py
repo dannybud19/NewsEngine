@@ -15,9 +15,9 @@ from newsengine.cluster.guards import (
     is_roundup,
     money_conflict,
     parse_money,
-    parse_money_metrics,
     period_conflict,
 )
+from newsengine.digest.metrics import complementary, parse_money_metrics
 from newsengine.models import Direction
 from newsengine.taxonomy import EventType
 from tests.unit.cluster.helpers import make_article
@@ -219,12 +219,8 @@ def test_money_metric_labels() -> None:
 
 def test_eps_and_revenue_figures_do_not_conflict() -> None:
     ft = Features.of_text
-    assert (
-        hard_conflict(
-            ft(EPS, EventType.EARNINGS), ft(REVENUE, EventType.EARNINGS), cross_metric=True
-        )
-        is None
-    )
+    assert hard_conflict(ft(EPS, EventType.EARNINGS), ft(REVENUE, EventType.EARNINGS)) == "money"
+    assert complementary(EPS, REVENUE, 0.05)
     both = "Nvidia earns $0.81 a share on sales of $35.1B"
     assert hard_conflict(ft(both), ft(EPS)) is None
     assert hard_conflict(ft(both), ft(REVENUE)) is None
@@ -257,16 +253,8 @@ def test_metric_label_stops_at_a_comma() -> None:
     a = ft("Nvidia Q3 earnings beat estimates, EPS of $0.81, revenue tops forecasts")
     revenue = "Nvidia Q3 earnings beat estimates, revenue $35.1 billion"
     assert hard_conflict(a, ft(revenue)) == "money"
-    assert (
-        hard_conflict(
-            ft(
-                "Nvidia Q3 earnings beat estimates, EPS of $0.81, revenue tops forecasts",
-                E.EARNINGS,
-            ),
-            ft(revenue, E.EARNINGS),
-            cross_metric=True,
-        )
-        is None
+    assert complementary(
+        "Nvidia Q3 earnings beat estimates, EPS of $0.81, revenue tops forecasts", revenue, 0.05
     )
     b = ft("Nvidia Q3 earnings beat estimates, EPS of $0.62, revenue tops forecasts")
     assert hard_conflict(a, b) == "money"

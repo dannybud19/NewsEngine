@@ -1,7 +1,8 @@
 """Small local SQLite helper (ARCH 14.3) [O-08, O-25].
 
-One file (or ``:memory:``) holding the things that must survive a restart even with Mongo
-unreachable:
+The primary file (or ``:memory:``) holds state that must survive a restart even with Mongo
+unreachable. DurableStore uses a separate recovery file for offline copies and rejected URLs.
+Both files use the same schema:
 
 - ``quota``      per provider per UTC day call counters (:class:`QuotaCounter`)
 - ``bus_events`` the event log behind the SSE stream (used from P7)
@@ -19,8 +20,11 @@ import asyncio
 import sqlite3
 import threading
 from collections.abc import Sequence
+from functools import cached_property
 from pathlib import Path
 from typing import Any
+
+from newsengine.logging import get_logger
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS quota (
@@ -92,6 +96,15 @@ class LocalDB:
     async def fetch(self, sql: str, params: Params = ()) -> list[tuple[Any, ...]]:
         return await asyncio.to_thread(self.fetch_sync, sql, params)
 
+    async def read_cache(self, sql: str, params: Params) -> list[tuple[Any, ...]]:
+        """Keep small reads local when idle. Never wait for a writer on the event loop."""
+        if not self._lock.acquire(blocking=False):
+            return await self.fetch(sql, params)
+        try:
+            return self._conn.execute(sql, tuple(params)).fetchall()
+        finally:
+            self._lock.release()
+
     # ------------------------------------------------------------ kv helpers
     def kv_get(self, key: str) -> str | None:
         rows = self.fetch_sync("SELECT v FROM kv WHERE k = ?", (key,))
@@ -103,6 +116,20 @@ class LocalDB:
             (key, value),
         )
 
+    @cached_property
+    def recovery(self) -> LocalDB:
+        """Independent writer for optional recovery data. WAL still serializes
+        writers to one file, even on separate connections and worker threads.
+        """
+        if self.path != ":memory:":
+            try:
+                return LocalDB(self.path + ".recovery")
+            except (OSError, sqlite3.Error) as exc:
+                get_logger(__name__).warning("store.recovery_unavailable", error=type(exc).__name__)
+        return LocalDB()
+
     def close(self) -> None:
+        if "recovery" in self.__dict__:
+            self.recovery.close()
         with self._lock:
             self._conn.close()

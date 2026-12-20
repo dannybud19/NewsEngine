@@ -17,10 +17,12 @@ from newsengine.cluster import Clusterer, FixtureEmbedder, HashingEmbedder, Stor
 from newsengine.cluster.clusterer import LATE_COPY_FIELD, NEEDS_REVIEW_FLAG
 from newsengine.cluster.embedder import Embedder
 from newsengine.config import DEFAULT_TICKERS, ClusteringSettings, EmbedderThresholds
-from newsengine.models import Article, Corroboration, StoryStatus
+from newsengine.digest.pairs import pair_items
+from newsengine.models import Article, Corroboration, DigestItem, StoryStatus
 from newsengine.news.outlets import count_outlets
 from newsengine.store.memory import InMemoryStore
 from newsengine.taxonomy import EventType, SourceKind
+from tests.fakes.market import engine_settings
 from tests.unit.cluster.helpers import T0, make_article
 
 H = timedelta(hours=1)
@@ -52,6 +54,36 @@ async def feed(cl: Clusterer, clock: FakeClock, *arts: Article) -> list[StoryUpd
     if clock.now() < latest:
         clock.advance((latest - clock.now()).total_seconds())
     return await cl.ingest(list(arts))
+
+
+def rendered(cl: Clusterer, ticker: str = "NVDA") -> list[DigestItem]:
+    items = [
+        DigestItem(
+            ticker=ticker,
+            story_id=s.id,
+            headline=s.headline,
+            one_line=s.headline,
+            event_type=s.event_type,
+            url=s.sources[0].url,
+        )
+        for s in cl.stories(ticker)
+    ]
+    rows = pair_items(items, engine_settings(), cl.article_for_url)
+    assert sorted(url for row in rows for url in row.model_dump().get("urls", [row.url])) == sorted(
+        item.url for item in items
+    )
+    return rows
+
+
+def check_deal_roles(cl: Clusterer, target: str, priced: bool) -> None:
+    for ticker, role in (("MSFT", EventType.MA_ACQUIRER), (target, EventType.TAKEOVER_TARGET)):
+        stories = cl.stories(ticker)
+        assert len(stories) == 2 and all(
+            len(s.article_ids) == 1 and s.event_type is role for s in stories
+        )
+        rows = rendered(cl, ticker)
+        assert len(rows) == (1 if priced else 2)
+        assert all(row.event_type is role for row in rows)
 
 
 def members(cl: Clusterer, ticker: str = "NVDA") -> list[list[str]]:
@@ -344,7 +376,8 @@ async def test_relaxed_members_survive_reload_and_restore_ordinary_matches(rever
     for item in [eps, revenue] if reverse else [revenue, eps]:
         await feed(cl, clock, item)
     restored, clock = make(store=store)
-    assert await restored.load_active(clock.now()) == 1
+    assert await restored.load_active(clock.now()) == 2
+    assert len(rendered(restored)) == 1
     later = make_article(prefix + "EPS $0.62, revenue $35 billion", at=T0 + M, outlet="bloomberg")
     await feed(restored, clock, later)
     again, clock = make(store=store)
@@ -361,7 +394,9 @@ async def test_relaxed_earnings_enrichment_checks_every_member():
     prefix = "Nvidia Q3 earnings: "
     revenue = make_article(prefix + "revenue $35 billion", at=T0)
     eps = make_article(prefix + "EPS $0.81", at=T0 + M, outlet="local")
-    [merged] = await feed(cl, clock, revenue, eps)
+    updates = await feed(cl, clock, revenue, eps)
+    assert len(updates) == 2 and len(rendered(cl)) == 1
+    [merged] = [u for u in updates if u.story.headline == revenue.title]
     later = make_article(prefix + "EPS $0.62, revenue $35 billion", at=T0, outlet="bloomberg")
     await cl.attach(merged.story.id, [later])
     assert sorted(s.article_ids for s in cl.stories()) == sorted([[revenue.id, later.id], [eps.id]])
@@ -387,7 +422,7 @@ async def test_generic_rewrite_finds_ordinary_story_after_optional_merge(layer, 
     eps = make_article(other, at=T0, outlet="local")
     for article in [eps, first] if reverse else [first, eps]:
         await feed(cl, clock, article)
-    assert len(cl.stories()) == 1
+    assert len(cl.stories()) == 2 and len(rendered(cl)) == 1
     later = make_article(rewrite, at=T0 + M, outlet="bloomberg", snippet=snippet)
     await feed(cl, clock, later)
     assert sorted(s.article_ids for s in cl.stories()) == sorted([[first.id, later.id], [eps.id]])
@@ -404,8 +439,8 @@ async def test_late_copy_preserves_closure_after_optional_merge(detached: bool) 
     for article in [eps, revenue] if detached else [revenue, eps]:
         await feed(cl, clock, article)
     clock.advance(25 * 3600)
-    [closed] = await cl.sweep(clock.now())
-    assert closed.status is StoryStatus.CLOSED
+    closed = await cl.sweep(clock.now())
+    assert len(closed) == 2 and all(s.status is StoryStatus.CLOSED for s in closed)
     copy = make_article(
         "Nvidia brought in $35 billion", at=T0 + 23 * H, outlet="bloomberg", snippet=snippet
     )
@@ -599,7 +634,7 @@ async def test_deal_party_spans(ticker, first, second, same, reverse) -> None:
             EventType.TAKEOVER_TARGET if title.endswith("to be acquired") else EventType.MA_ACQUIRER
         )
         assert update.story.event_type is expected
-    assert len(cl.stories(ticker)) == (1 if same else 2)
+    assert len(rendered(cl, ticker)) == (1 if same else 2)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -702,13 +737,10 @@ async def test_active_and_passive_deal_headlines_merge(order: tuple[str, str], p
     cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
     await feed(cl, clock, make_article(order[0], "MSFT"))
     (up,) = await feed(cl, clock, make_article(order[1], "MSFT", T0 + M, outlet="cnbc"))
-    if not priced:
-        assert up.is_new and len(cl.stories("MSFT")) == 2
-        return
-    assert not up.is_new, "the passive and the active headline are one deal"
-    (story,) = cl.stories("MSFT")
-    assert len(story.article_ids) == 2
-    assert story.event_type is EventType.MA_ACQUIRER  # never a critical target for MSFT
+    assert up.is_new and len(cl.stories("MSFT")) == 2
+    rows = rendered(cl, "MSFT")
+    assert len(rows) == (1 if priced else 2)
+    assert all(row.event_type is EventType.MA_ACQUIRER for row in rows)
 
 
 @pytest.mark.parametrize("priced", [False, True])
@@ -724,13 +756,8 @@ async def test_active_and_passive_merge_keeps_per_ticker_roles(priced) -> None:
     )
     await feed(cl, clock, active)
     ups = await feed(cl, clock, passive)
-    if not priced:
-        assert [u.is_new for u in ups] == [True, True]
-        return
-    assert [u.is_new for u in ups] == [False, False]
-    (msft,), (nvda,) = cl.stories("MSFT"), cl.stories("NVDA")
-    assert msft.event_type is EventType.MA_ACQUIRER and len(msft.article_ids) == 2
-    assert nvda.event_type is EventType.TAKEOVER_TARGET and len(nvda.article_ids) == 2
+    assert [u.is_new for u in ups] == [True, True]
+    check_deal_roles(cl, "NVDA", priced)
 
 
 async def test_opposite_voice_cannot_extend_an_already_conflicting_story():
@@ -1056,7 +1083,8 @@ async def test_explicit_metric_wins_over_incidental_context(metric, explicit, co
     else:
         other = "EPS $0.62" if conflict else "revenue $35 billion"
     (up,) = await feed(cl, clock, make_article(prefix + other, "NVDA", T0 + M, outlet="cnbc"))
-    assert up.is_new is (conflict or not explicit)
+    assert up.is_new
+    assert len(rendered(cl)) == (2 if conflict or not explicit else 1)
 
 
 @pytest.mark.parametrize(
@@ -1096,7 +1124,8 @@ async def test_updated_headline_refreshes_the_per_ticker_counterparty(priced) ->
     corrected = PASSIVE + (" for $69 billion" if priced else "")
     await feed(cl, clock, make_article(corrected, "MSFT", url=url))
     (up,) = await feed(cl, clock, make_article(ACTIVE, "MSFT", T0 + M, outlet="cnbc"))
-    assert up.is_new is not priced
+    assert up.is_new
+    assert len(rendered(cl, "MSFT")) == (1 if priced else 2)
 
 
 # ------------------------------------------------------------ O-64(d): EPS vs revenue
@@ -1114,8 +1143,8 @@ async def test_eps_and_revenue_earnings_headlines_stay_one_story() -> None:
             outlet="cnbc",
         ),
     )
-    assert not up.is_new
-    assert len(cl.stories("NVDA")) == 1
+    assert up.is_new and len(cl.stories("NVDA")) == 2
+    assert len(rendered(cl)) == 1
     (up,) = await feed(
         cl,
         clock,
@@ -1138,8 +1167,11 @@ async def test_cross_metric_merge_keeps_later_same_metric_conflict(first, second
     for i, phrase in enumerate((first, second, third)):
         article = make_article("Nvidia Q3 earnings: " + phrase, at=T0 + i * M)
         (update,) = await feed(cl, clock, article)
-        assert update.is_new is (i != 1)
-    assert [len(s.article_ids) for s in cl.stories()] == [2, 1]
+        assert update.is_new
+        if i == 1:
+            assert len(rendered(cl)) == 1
+    assert [len(s.article_ids) for s in cl.stories()] == [1, 1, 1]
+    assert len(rendered(cl)) == 3
 
 
 # ------------------------------------------------------------ review round 1, findings 5 and 6
@@ -1167,13 +1199,8 @@ async def test_deal_merges_when_the_other_watched_company_is_named_by_ticker(pri
     )
     await feed(cl, clock, active)
     ups = await feed(cl, clock, passive)
-    if not priced:
-        assert [u.is_new for u in ups] == [True, True]
-        return
-    assert [u.is_new for u in ups] == [False, False]
-    (msft,), (nvda,) = cl.stories("MSFT"), cl.stories("NVDA")
-    assert msft.event_type is EventType.MA_ACQUIRER and len(msft.article_ids) == 2
-    assert nvda.event_type is EventType.TAKEOVER_TARGET and len(nvda.article_ids) == 2
+    assert [u.is_new for u in ups] == [True, True]
+    check_deal_roles(cl, "NVDA", priced)
 
 
 @pytest.mark.parametrize(
@@ -1213,13 +1240,8 @@ async def test_deal_merges_when_the_counterparty_has_two_names(priced) -> None:
     )
     await feed(cl, clock, a)
     ups = await feed(cl, clock, b)
-    if not priced:
-        assert [u.is_new for u in ups] == [True, True]
-        return
-    assert [u.is_new for u in ups] == [False, False]
-    (msft,), (googl,) = cl.stories("MSFT"), cl.stories("GOOGL")
-    assert msft.event_type is EventType.MA_ACQUIRER and len(msft.article_ids) == 2
-    assert googl.event_type is EventType.TAKEOVER_TARGET and len(googl.article_ids) == 2
+    assert [u.is_new for u in ups] == [True, True]
+    check_deal_roles(cl, "GOOGL", priced)
     # a different target is still a different deal
     (up,) = await feed(
         cl, clock, make_article("Microsoft to acquire Zynga", "MSFT", T0 + 2 * M, outlet="wsj")
@@ -1244,7 +1266,8 @@ async def test_eps_figure_before_a_comma_is_not_read_as_revenue() -> None:
             outlet="cnbc",
         ),
     )
-    assert not up.is_new and len(cl.stories("NVDA")) == 1
+    assert up.is_new and len(cl.stories("NVDA")) == 2
+    assert len(rendered(cl)) == 1
     (up,) = await feed(
         cl,
         clock,

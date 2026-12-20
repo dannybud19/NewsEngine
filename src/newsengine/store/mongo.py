@@ -657,9 +657,6 @@ class MongoStore:
         doc.pop("_id")
         delivered = doc.pop("delivered", {}) or {}
         update: dict[str, Any] = {"$set": doc}
-        if a.tier is Tier.DIGEST and a.deal_digest is None:
-            # A separate row can take over this report's digest baseline.
-            update["$unset"] = {"deal_digest": ""}
         if delivered:
             for key in delivered:
                 if not key or "." in key or key.startswith("$"):

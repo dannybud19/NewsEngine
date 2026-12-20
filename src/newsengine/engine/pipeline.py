@@ -184,7 +184,6 @@ class Engine:
         self.symbols = list(settings.symbols)
         self.quiet = QuietHours(settings.quiet_hours)
         self.bus = EventBus(event_log, clock)
-
         self._bg: set[asyncio.Future[Any]] = set()
         if isinstance(store, DurableStore):
             # mongo -> mongo_degraded -> mongo flips become bus status events [O-25]
@@ -269,7 +268,13 @@ class Engine:
             companies=companies,
             max_articles=settings.summariser.max_articles,
         )
-        self.digest_builder = DigestBuilder(store, self.quiet, settings, gates=self.gates)
+        self.digest_builder = DigestBuilder(
+            store,
+            self.quiet,
+            settings,
+            gates=self.gates,
+            article_for_url=self.clusterer.article_for_url,
+        )
         self.enrichment: EnrichmentTrigger | None = None
         if providers.enricher is not None:
             enricher = LimitedEnricher(
@@ -837,7 +842,7 @@ class Engine:
         ticker = ticker.upper()
         ps = self.book.state(ticker, now)
         self._states[ticker] = ps
-        stories, identities = self.clusterer.scoring_stories(ticker)
+        stories = self.clusterer.stories(ticker)
         open_ = [s for s in stories if s.status is StoryStatus.OPEN]
         await self._fill_first_seen(open_)
         by_id = {s.id: s for s in stories}
@@ -845,12 +850,9 @@ class Engine:
         for c in self.decider.evaluate(ticker, now, ps, stories):
             if is_backfill:
                 c = c.with_(is_backfill=True)
-            if c.story_id in identities and identities[c.story_id] != c.story_id:
-                c = c.with_(deal_id=identities[c.story_id])
             if divert is not None and divert(c):
                 continue
-            story = by_id.get(c.story_id or "")
-            out.append(await self.submit(c, now, story))
+            out.append(await self.submit(c, now, by_id.get(c.story_id or "")))
         if self.enrichment is not None and not is_backfill:
             for s in open_:
                 self.enrichment.submit(s, judge(s, self.settings, stories).n, ps)
@@ -861,7 +863,7 @@ class Engine:
     ) -> GateResult:
         """Gates (with the store dedupe backstop), then compose and publish."""
         if story is None and c.story_id is not None:
-            story = self.clusterer.scoring_story(c.story_id)
+            story = next((s for s in self.clusterer.stories(c.ticker) if s.id == c.story_id), None)
         res = await self.gates.submit(c, now, self.store)
         if res.alert is None:
             return res
@@ -887,7 +889,7 @@ class Engine:
         cand = c.with_(
             tier=alert.tier,
             kind=alert.kind,
-            story_id=alert.gate_story_id,
+            story_id=alert.story_id,
             ladder_level=alert.ladder_level,
             arm=alert.arm,
             direction=alert.direction,
@@ -970,7 +972,7 @@ class Engine:
     ) -> None:
         if (
             story is not None
-            and alert.gate_story_id == story.id
+            and alert.story_id == story.id
             and alert.reason_status is ReasonStatus.NO_CATALYST
             and alert.kind is AlertKind.PRICE_ONLY
         ):
@@ -1016,9 +1018,7 @@ class Engine:
             if self._summariser_open():
                 break  # it failed again during this sweep: try later
             self._summary_tried[a.id] = now
-            story = self.clusterer.scoring_story(a.deal_peer_id or a.story_id)
-            if story is None:
-                story = await self.store.get_story(a.deal_peer_id or a.story_id)
+            story = await self.store.get_story(a.story_id)
             if story is None:
                 continue
             articles = await self._articles_for(story)
@@ -1240,7 +1240,7 @@ class _RowCandidate:
 
     @property
     def story_id(self) -> str | None:
-        return self.alert.gate_story_id
+        return self.alert.story_id
 
     @property
     def session_day(self) -> date:

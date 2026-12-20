@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -134,6 +135,7 @@ async def fault_run(path, sign, fail_at=None):
         events += await bus_events(engine, "alert")
         wake = await engine.build_digest("wake")
         assert not wake or not wake.items
+    assert len({e.payload["id"] for e in events}) == len(events)
     return writes, [
         (
             e.payload["kind"],
@@ -337,7 +339,7 @@ async def test_cache_cannot_interrupt_apple(tmp_path, sign, restart, delay, pref
     path = tmp_path / "db"
     async with durable(path, fake, clock, settings(), sql_log=True) as engine:
         await poll_group(engine, clock, flat, 1)
-        db = engine.store.localdb
+        db = engine.store.recovery
         execute = db.execute_sync
         attempts = []
 
@@ -346,7 +348,7 @@ async def test_cache_cannot_interrupt_apple(tmp_path, sign, restart, delay, pref
                 "INTO kv" in sql
                 and params[0].startswith(prefix)
                 and not attempts
-                and db.fetch_sync("SELECT seq FROM bus_events WHERE type='alert'")
+                and engine.store.localdb.fetch_sync("SELECT seq FROM bus_events WHERE type='alert'")
             ):
                 attempts.append(get_ident())
                 if delay:
@@ -382,7 +384,7 @@ async def test_cache_cleanup_cannot_abort_restart(tmp_path, restart, delay, pref
     async with durable(path, fake, clock, settings(), sql_log=True) as engine:
         await poll_group(engine, clock, flat, 1)
         await poll_group(engine, clock, {**dict.fromkeys(ORDER, 103.5), "AAPL": 104.5}, 3)
-        db = engine.store.localdb
+        db = engine.store.recovery
         key = prefix + "corrupt"
         db.kv_set(key, "invalid")
         execute = LocalDB.execute_sync
@@ -495,7 +497,7 @@ async def test_future_reject_saved_after_news_push(tmp_path, table, delay, resta
                 ("cnbc", "Nvidia releases earnings", 5),
             )
         ]
-        db = engine.store.localdb
+        db = engine.store.recovery
         execute = db.execute_sync
         attempts = []
 
@@ -594,6 +596,103 @@ async def test_shutdown_during_news_delivery_retains_rejected_url(tmp_path):
         assert not await engine.news_poller.ingest([corrected])
 
 
+@pytest.mark.parametrize("reject", [False, True])
+async def test_flush_cannot_block_apple_inside_sqlite(tmp_path, reject):
+    from newsengine.models import IngestState
+    from newsengine.store.ingest import FUTURE_REJECTS_KEY, dump_rejects
+
+    clock = FakeClock(et(*DAY, 10, 0))
+    async with durable(
+        tmp_path / "db", FakeMongo(), clock, settings(trigger=4), sql_log=True
+    ) as engine:
+        prices = dict.fromkeys(ORDER, 100)
+        await poll_group(engine, clock, prices, 1)
+        prices["MSFT"] = 104.5
+        await poll_group(engine, clock, prices, 5)
+        prices["AAPL"] = 104.5
+        await poll_group(engine, clock, prices, 2)
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def stall():
+            if not started.is_set():
+                loop.call_soon_threadsafe(started.set)
+                time.sleep(5)
+
+        db = engine.store.recovery
+        db._conn.create_function("stall", 0, stall)
+        if reject:
+            db.execute_sync(
+                "CREATE TEMP TRIGGER slow_reject BEFORE INSERT ON outbox "
+                "WHEN new.op='set_ingest_state' BEGIN SELECT stall(); END"
+            )
+            state = IngestState(
+                key=FUTURE_REJECTS_KEY, cursor=dump_rejects({"future": clock.now()})
+            )
+            operation = asyncio.create_task(engine.store.set_ingest_state(state))
+        else:
+            db.execute_sync(
+                "CREATE TEMP TRIGGER slow_key BEFORE INSERT ON kv "
+                "WHEN new.k LIKE 'alertkey:%' BEGIN SELECT stall(); END"
+            )
+            operation = asyncio.create_task(engine.store.flush())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=10)
+            before = time.monotonic()
+            await poll_group(engine, clock, prices, 1)
+            events = await bus_events(engine, "alert")
+            assert events[-1].payload["tickers"] == ["AAPL"]
+            elapsed = time.monotonic() - before
+            assert elapsed < 1
+            print(f"Apple published in {elapsed:.4f}s during {operation.get_name()}")
+            assert not operation.done()
+        finally:
+            if reject:
+                await operation
+            else:
+                # Apple's new rows arrived while the earlier batch was copying.
+                assert not await operation
+                assert engine.store.outbox_depth() > 0
+        assert await engine.store.flush()
+
+
+async def test_failed_reject_cleanup_does_not_block_alert_outbox(tmp_path):
+    from newsengine.models import IngestState
+    from newsengine.store.ingest import FUTURE_REJECTS_KEY, dump_rejects
+
+    clock = FakeClock(et(*DAY, 10, 0))
+    async with durable(tmp_path / "db", FakeMongo(), clock, settings(trigger=4)) as engine:
+        store = engine.store
+        await store.set_ingest_state(
+            IngestState(key=FUTURE_REJECTS_KEY, cursor=dump_rejects({"future": clock.now()}))
+        )
+        store.recovery.execute_sync(
+            "CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON outbox "
+            "BEGIN SELECT RAISE(ABORT, 'cleanup failed'); END"
+        )
+        await poll_group(engine, clock, {"AAPL": 100}, 1)
+        await poll_group(engine, clock, {"AAPL": 104.5}, 3)
+        [push] = await bus_events(engine, "alert")
+        assert not await store.flush()
+        assert store.localdb.fetch_sync("SELECT op FROM outbox") == []
+        assert store.outbox_depth() == 1
+        store.recovery.execute_sync("DROP TRIGGER fail_delete")
+        assert await store.flush()
+        assert await bus_events(engine, "alert") == [push]
+
+
+async def test_unavailable_recovery_file_cannot_prevent_publication(tmp_path):
+    path = tmp_path / "db"
+    (tmp_path / "db.recovery").mkdir()
+    clock = FakeClock(et(*DAY, 10, 0))
+    async with durable(path, FakeMongo(), clock, settings(trigger=4), sql_log=True) as engine:
+        await poll_group(engine, clock, {"AAPL": 100}, 1)
+        await poll_group(engine, clock, {"AAPL": 104.5}, 3)
+        [apple] = await bus_events(engine, "alert")
+        assert apple.payload["tickers"] == ["AAPL"]
+        assert await engine.store.flush()
+
+
 async def shared_write_run(path, sign, order, restart, flatten, fail_at=None):
     """Fail a specific statement once at the crossing, then advance to the next poll."""
     clock = FakeClock(et(*DAY, 10, 0))
@@ -652,6 +751,11 @@ async def shared_write_run(path, sign, order, restart, flatten, fail_at=None):
                 row["direction"],
             )
         )
+    # These schedules never rearm. A recovered crossing must occur only once.
+    crossings = [
+        (kind, tuple(tickers), level, direction) for kind, tickers, _, _, level, direction in pushes
+    ]
+    assert len(crossings) == len(set(crossings))
     return writes, pushes
 
 

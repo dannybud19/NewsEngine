@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 from datetime import UTC, date, datetime
 from enum import StrEnum
-from typing import Annotated, Any, NamedTuple
+from typing import Annotated, Any
 from zoneinfo import ZoneInfo
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
@@ -47,10 +47,6 @@ NEW_YORK = ZoneInfo("America/New_York")
 def ny_date(t: datetime) -> date:
     """Calendar date in New York (the market's day), not the UTC date."""
     return t.astimezone(NEW_YORK).date()
-
-
-def story_id_for(ticker: str, seed_id: str) -> str:
-    return "st_" + sha1_hex(f"{ticker}|{seed_id}")[:20]
 
 
 def provider_key(provider: str, provider_id: str) -> str:
@@ -355,8 +351,6 @@ class Story(_Mutable):
     # last price at or before ``first_seen``: the base of ``move_since_news`` and the 1.5%
     # early bar [O-35, O-62]. Filled from ``PriceBook.price_at`` (scoring.score helper)
     first_seen_price: Price | None = None
-    # O-64(c) keeps the other report's ordinary O-35 price in the same story row.
-    deal_peer_price: Price | None = Field(default=None, exclude_if=lambda price: price is None)
     last_seen: UtcDatetime
     seed_article_id: str
     headline_article_id: str
@@ -383,14 +377,6 @@ class Story(_Mutable):
     tier: int = 0  # retention tier T0..T5
 
 
-class DealDigest(NamedTuple):
-    """Ordinary report represented by another report's digest row."""
-
-    story_id: str
-    level: int
-    deferred: bool = False
-
-
 class Alert(_Mutable):
     """One alert, or one digest entry: DIGEST and DIGEST_PRIORITY candidates are stored as Alert
     rows with that ``tier`` too, so the digest is built from stored alerts [consultant P1-F].
@@ -415,8 +401,6 @@ class Alert(_Mutable):
     priority: int = 0
     tickers: list[str] = Field(min_length=1)
     story_id: str | None = None
-    # When two deal reports share a row, remember which ordinary story fired.
-    deal_peer_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     session_day: date  # trading day the reference close belongs to (NY calendar)
     # previous-close reference [O-24]
     move_pct: float | None = None
@@ -450,8 +434,6 @@ class Alert(_Mutable):
     hourly_cap_exempt: bool = False  # passed a spent budget as a >=7% step or critical [O-40]
     gate_trace: list[str] = Field(default_factory=list)
     delivered: dict[str, UtcDatetime] = Field(default_factory=dict)
-    # O-41 carry-over for an ordinary deal report sharing another report's digest key.
-    deal_digest: DealDigest | None = Field(default=None, exclude_if=lambda value: value is None)
     created_at: UtcDatetime
     updated_at: UtcDatetime
     is_backfill: bool = False
@@ -475,10 +457,6 @@ class Alert(_Mutable):
     @property
     def unconfirmed(self) -> bool:
         return self.corroboration is Corroboration.SINGLE_SOURCE
-
-    @property
-    def gate_story_id(self) -> str | None:
-        return self.deal_peer_id or self.story_id
 
     @property
     def dedupe_key(self) -> str:
@@ -505,10 +483,7 @@ class Alert(_Mutable):
             start = self.window_start.strftime("%Y-%m-%dT%H:%MZ")
             return f"market_wide|mw|{self.direction.value}|{start}|{day}"
         if self.story_id is not None and self.ladder_level is None:
-            # One digest key per deal. Independently eligible deliveries must
-            # retain their ordinary keys, including after a split or restart.
-            sid = self.story_id if self.tier is Tier.DIGEST else self.gate_story_id
-            return f"{self.kind.value}|{sid}|{self.tier.value}"
+            return f"{self.kind.value}|{self.story_id}|{self.tier.value}"
         assert self.direction is not None
         tickers = "+".join(sorted(t.upper() for t in self.tickers))
         return (
@@ -533,6 +508,13 @@ class DigestItem(_Frozen):
     priority: int = 0
 
 
+class PairedDigestItem(DigestItem):
+    """Rendered only. The first URL and move remain the primary ones."""
+
+    urls: tuple[str, str]
+    moves_pct: tuple[float | None, float | None]
+
+
 class Digest(_Mutable):
     id: str
     created_at: UtcDatetime
@@ -540,7 +522,7 @@ class Digest(_Mutable):
     window_to: UtcDatetime
     reason: DigestReason
     alert_ids: list[str] = Field(default_factory=list)
-    items: list[DigestItem] = Field(default_factory=list)
+    items: list[DigestItem | PairedDigestItem] = Field(default_factory=list)
     tickers: list[str] = Field(default_factory=list)
     expire_at: UtcDatetime | None = None  # 12 months (ARCH 14.4)
 

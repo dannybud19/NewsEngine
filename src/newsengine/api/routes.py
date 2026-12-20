@@ -129,7 +129,7 @@ async def latest_digest(request: Request) -> Digest:
     d = await _views(request).store.latest_digest()
     if d is None:
         raise HTTPException(status_code=404, detail="no digest delivered yet")
-    return d
+    return _views(request).engine.digest_builder.render(d)
 
 
 @router.get("/events", response_model=list[BusEvent])

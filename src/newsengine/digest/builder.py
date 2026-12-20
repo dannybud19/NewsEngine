@@ -26,39 +26,36 @@ deferred or backfilled.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 
 from newsengine.alerts.presentation import group_label, present_group
 from newsengine.config import Settings
+from newsengine.digest.pairs import pair_items
 from newsengine.logging import get_logger
 from newsengine.market.quiet import QuietHours
 from newsengine.models import (
     Alert,
     AlertKind,
+    Article,
     Digest,
     DigestItem,
     DigestReason,
+    PairedDigestItem,
     ReasonStatus,
     Session,
     Story,
     Tier,
     sha1_hex,
-    story_id_for,
 )
-from newsengine.scoring.gates import (
-    DEAL_DELIVERED,
-    DIGEST_DELIVERED,
-    SUPERSEDED,
-    TIER_RANK,
-    AlertGates,
-)
+from newsengine.scoring.gates import DIGEST_DELIVERED, TIER_RANK, AlertGates
 from newsengine.store.base import Store
 from newsengine.taxonomy import EventType
 
 log = get_logger(__name__)
 
 DIGEST_TIERS = (Tier.DIGEST_PRIORITY, Tier.DIGEST)
+SUPERSEDED = "superseded"  # Alert.delivered key: the story was pushed, nothing to deliver
 TOP_TYPES = frozenset({EventType.EARNINGS})  # earnings (and halts, none in the MVP) on top
 DIGEST_RETENTION = timedelta(days=365)  # ARCH 14.4: digests kept 12 months
 ROW_LIMIT = 10_000
@@ -88,11 +85,13 @@ class DigestBuilder:
         cfg: Settings,
         *,
         gates: AlertGates | None = None,
+        article_for_url: Callable[[str], Article | None] | None = None,
     ) -> None:
         self.store = store
         self.quiet = quiet
         self.cfg = cfg
         self.gates = gates
+        self.article_for_url = article_for_url
 
     # ------------------------------------------------------------ timing
     def due(
@@ -120,77 +119,51 @@ class DigestBuilder:
             return DigestReason.WORK_START.value
         return None
 
-    async def _display_id(self, row: Alert) -> str | None:
-        """An ordinary story becomes available again when its optional deal splits."""
-        if row.deal_peer_id and row.story_id:
-            # Read the stored deal, since its peer has no row until a split.
-            deal = await self.store.get_story(row.story_id)
-            if deal is None or not any(
-                story_id_for(deal.ticker, mid) == row.deal_peer_id for mid in deal.article_ids
-            ):
-                return row.deal_peer_id
-        return row.story_id
-
     async def _collect(
         self, since: datetime | None, until: datetime
-    ) -> tuple[list[Alert], list[Alert], set[str]]:
-        """Return visible rows, rows needing only a stamp and ordinary interrupt IDs.
-        A delivered deal may still have an undigested second report for O-41."""
+    ) -> tuple[list[Alert], list[Alert]]:
+        """Undelivered digest-tier rows in the window, split into (to deliver, superseded):
+        a row is superseded when its story was pushed as an INTERRUPT (Danny saw it)."""
         rows = [
             r
             for r in await self.store.alerts(since=since, tiers=DIGEST_TIERS, limit=ROW_LIMIT)
             if r.created_at <= until
-            and (
-                (DIGEST_DELIVERED not in r.delivered and SUPERSEDED not in r.delivered)
-                or (r.deal_digest is not None and DEAL_DELIVERED not in r.delivered)
-            )
+            and DIGEST_DELIVERED not in r.delivered
+            and SUPERSEDED not in r.delivered
         ]
         if not rows:
-            return [], [], set()
+            return [], []
         start = min([r.created_at for r in rows] + ([since] if since else []))
-        interrupts = [
-            a
+        pushed = {
+            a.story_id
             for a in await self.store.alerts(since=start, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT)
             if a.story_id is not None and a.created_at <= until
-        ]
-        pushed = {await self._display_id(a) for a in interrupts}
-        keep, gone = [], []
-        for row in rows:
-            if (row.story_id is not None and await self._display_id(row) in pushed) or (
-                DIGEST_DELIVERED in row.delivered or SUPERSEDED in row.delivered
-            ):
-                gone.append(row)
-            else:
-                keep.append(row)
-        return keep, gone, {a.gate_story_id for a in interrupts if a.gate_story_id}
+        }
+        keep = [r for r in rows if r.story_id is None or r.story_id not in pushed]
+        gone = [r for r in rows if r.story_id is not None and r.story_id in pushed]
+        return keep, gone
 
     async def pending_count(self, since: datetime | None, until: datetime) -> int:
         """Undelivered digest rows that were deferred (made outside the work window) or
         backfilled, leaving out stories already pushed (the ``due`` input)."""
-        rows, hidden, pushed = await self._collect(since, until)
-        # A deferred peer can arrive after the first report's digest. Run the
-        # scheduled wake to stamp its baseline even if there is no new text.
-        pending = {r.id for r in rows if r.deferred or r.is_backfill}
-        for row in [*rows, *hidden]:
-            shared = row.deal_digest
-            if shared and shared.deferred and shared.story_id not in pushed:
-                pending.add(row.id)
-        return len(pending)
+        rows, _ = await self._collect(since, until)
+        return sum(1 for r in rows if r.deferred or r.is_backfill)
 
     # ------------------------------------------------------------ build
     async def build(
         self, reason: str | DigestReason, since: datetime | None, until: datetime, now: datetime
     ) -> Digest:
         why = DigestReason(reason)
-        rows, superseded, pushed = await self._collect(since, until)
-        # A wake just for a shared deal's baseline sends nothing. Keep
-        # the last delivered digest available through /digests/latest.
-        stamp_only = not rows and any(row.deal_digest for row in superseded)
-        levels = {}
-        if self.gates is not None:
-            levels = self.gates.digest_levels(rows, superseded, pushed)
-        for a in superseded:
-            await self._stamp(a, SUPERSEDED, now)
+        rows, superseded = await self._collect(since, until)
+        for a in superseded:  # stamped so it never counts as pending again (review #19)
+            a.delivered = {**a.delivered, SUPERSEDED: now}
+            if self.gates is not None:
+                self.gates.note_delivered(a.id, SUPERSEDED, now)
+            a.updated_at = now
+            try:
+                await self.store.update_alert(a)
+            except KeyError:
+                log.warning("digest.row_missing", alert_id=a.id)
         picked = await self._pick(rows)
         items = self._items(picked)
         tickers = sorted({t for a, _, _ in picked for t in a.tickers})
@@ -205,37 +178,37 @@ class DigestBuilder:
             tickers=tickers,
             expire_at=now + DIGEST_RETENTION,
         )
-        if not stamp_only:
-            await self.store.add_digest(digest)
-        for _, members, _ in picked:
+        await self.store.add_digest(digest)
+        for best, members, _ in picked:
             for a in members:
-                await self._stamp(a, DIGEST_DELIVERED, now)
-        if self.gates is not None:
-            for sid, level in levels.items():
-                self.gates.mark_digested(sid, level, now)
+                a.delivered = {**a.delivered, DIGEST_DELIVERED: now}
+                if self.gates is not None:
+                    self.gates.note_delivered(a.id, DIGEST_DELIVERED, now)
+                a.updated_at = now
+                try:
+                    await self.store.update_alert(a)
+                except KeyError:
+                    log.warning("digest.row_missing", alert_id=a.id)
+            if best.story_id is not None and self.gates is not None:
+                level = max(
+                    (max(a.ladder_level or 0, self.gates.rung_of(a.move_pct)) for a in members),
+                    default=0,
+                )
+                self.gates.mark_digested(best.story_id, level, now)
         log.info("digest.built", reason=why.value, items=len(items), id=digest.id)
-        return digest
+        return self.render(digest)
 
-    async def _stamp(self, row: Alert, key: str, now: datetime) -> None:
-        """Stamp both ordinary histories in one store write, even on different wakes."""
-        if DIGEST_DELIVERED not in row.delivered and SUPERSEDED not in row.delivered:
-            row.delivered[key] = now
-        if row.deal_digest:
-            row.delivered[DEAL_DELIVERED] = now
-        if self.gates is not None:
-            self.gates.note_delivered(row)
-        row.updated_at = now
-        try:
-            await self.store.update_alert(row)
-        except KeyError:
-            log.warning("digest.row_missing", alert_id=row.id)
+    def render(self, digest: Digest) -> Digest:
+        """Leave the outbox, persisted list, delivery stamps and alert IDs untouched."""
+        items = pair_items(digest.items, self.cfg, self.article_for_url)
+        return digest.model_copy(update={"items": items})
 
     async def _pick(self, rows: Sequence[Alert]) -> list[tuple[Alert, list[Alert], Story | None]]:
         """One entry per story (or market-wide alert, or price-only ticker), in digest order."""
         groups: dict[str, list[Alert]] = {}
         for r in rows:
             if r.story_id is not None:
-                key = f"story:{await self._display_id(r)}"
+                key = f"story:{r.story_id}"
             elif r.kind is AlertKind.MARKET_WIDE:
                 key = f"mw:{r.id}"
             else:
@@ -247,8 +220,7 @@ class DigestBuilder:
                 members,
                 key=lambda a: (TIER_RANK[a.tier], abs(a.move_pct or 0.0), a.updated_at),
             )
-            display_id = await self._display_id(best)
-            story = await self.store.get_story(display_id) if display_id else None
+            story = await self.store.get_story(best.story_id) if best.story_id else None
             picked.append((best, members, story))
         picked.sort(key=lambda p: self._order(p[0], p[2]))
         return picked
@@ -266,25 +238,25 @@ class DigestBuilder:
         if rows:
             start = min(r.created_at for r in rows)
             pushed = {
-                await self._display_id(a)
+                a.story_id
                 for a in await self.store.alerts(
                     since=start, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT
                 )
                 if a.story_id is not None and a.created_at <= until
             }
-            rows = [
-                r for r in rows if r.story_id is None or await self._display_id(r) not in pushed
-            ]
+            rows = [r for r in rows if r.story_id is None or r.story_id not in pushed]
         picked = await self._pick(rows)
-        return Digest(
-            id="dg_preview_" + sha1_hex(f"{since}|{until.isoformat()}")[:12],
-            created_at=until,
-            window_from=since or min((a.created_at for a, _, _ in picked), default=until),
-            window_to=until,
-            reason=DigestReason.ON_DEMAND,
-            alert_ids=[a.id for a, _, _ in picked],
-            items=self._items(picked),
-            tickers=sorted({t for a, _, _ in picked for t in a.tickers}),
+        return self.render(
+            Digest(
+                id="dg_preview_" + sha1_hex(f"{since}|{until.isoformat()}")[:12],
+                created_at=until,
+                window_from=since or min((a.created_at for a, _, _ in picked), default=until),
+                window_to=until,
+                reason=DigestReason.ON_DEMAND,
+                alert_ids=[a.id for a, _, _ in picked],
+                items=self._items(picked),
+                tickers=sorted({t for a, _, _ in picked for t in a.tickers}),
+            )
         )
 
     @staticmethod
@@ -336,7 +308,7 @@ class DigestBuilder:
             unconfirmed=a.unconfirmed,
             score=a.score,
             deferred=a.deferred,
-            story_id=story.id if story else a.story_id,
+            story_id=a.story_id,
             alert_id=a.id,
             event_type=story.event_type if story is not None else None,
             tier=a.tier,
@@ -350,5 +322,11 @@ class DigestBuilder:
         out = []
         for it in digest.items:
             flag = " (unconfirmed)" if it.unconfirmed else ""
-            out.append(f"{it.ticker}: {it.headline}{flag} - {it.one_line}")
+            links = ""
+            if isinstance(it, PairedDigestItem):
+                links = "".join(
+                    f" {url} {_pct(move)}".rstrip()
+                    for url, move in zip(it.urls, it.moves_pct, strict=True)
+                )
+            out.append(f"{it.ticker}: {it.headline}{flag} - {it.one_line}{links}")
         return out
