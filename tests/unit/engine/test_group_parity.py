@@ -577,6 +577,37 @@ async def test_prior_move_cannot_cover_rearmed_peer(sign, hour):
 
 
 @pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("initial", [4.25, 4.75])
+@pytest.mark.parametrize("restart", [False, True])
+async def test_wake_group_matches_displayed_rebound(sign, initial, restart):
+    engine, clock = await signed_engine(4, 14)
+    await send_news(engine, clock, "AAPL", PRODUCT)
+    flat = dict.fromkeys(TICKERS, 100)
+    await poll_group(engine, clock, {**flat, "AAPL": 100 + sign * initial}, 5)
+    await poll_group(engine, clock, flat, 5)
+    await poll_group(engine, clock, dict.fromkeys(TICKERS, 100 + sign * 4.5), 5)
+    if restart:
+        await engine.stop()
+        engine = make_engine(
+            clock,
+            FakeMarket(clock),
+            cfg=engine.settings,
+            store=engine.store,
+            event_log=engine.event_log,
+        )
+        await engine.start(run_children=False)
+    [story] = [row for row in await engine.store.alerts() if row.story_id]
+    assert story.arm == 0 and engine.gates.ladders["AAPL"].arm == 1
+    result = await deliveries(engine)
+    assert not result["pushes"]
+    own, group = result["digest"]
+    assert own["headline"] == PRODUCT and own["move_pct"] == sign * max(initial, 4.5)
+    assert set(group["stored_members"]) == set(TICKERS)
+    expected = {"MSFT", "NVDA"} if initial < 4.5 else set(TICKERS)
+    assert set(group["tickers"]) == expected
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
 async def test_deferred_reversal_keeps_original_arm_on_restart(sign):
     engine, clock = await signed_engine(4, 14)
     await send_news(engine, clock, "AAPL", PRODUCT)

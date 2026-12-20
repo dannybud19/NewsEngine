@@ -89,6 +89,7 @@ TIER_RANK: dict[Tier, int] = {
 }
 HOLD_MAX_GAP = timedelta(minutes=10)  # a held poll older than this does not count as "previous"
 SNAPSHOT_VERSION = 1
+OBSERVATION_ARM = "observation:arm="
 ARMS_KEY = "gates:arms"  # IngestState row holding today's arm counters
 STORY_REBUILD_LOOKBACK = timedelta(hours=24)
 NEWS_CONDITIONS = frozenset({AlertKind.EARLY_MOVE, AlertKind.CRITICAL_NEWS})  # O-66
@@ -605,6 +606,9 @@ class AlertGates:
             return None
         row = row.model_copy(deep=True)
         if c.move_day is not None and abs(c.move_day) > abs(row.move_pct or 0.0):
+            # Rendering needs the cycle of the displayed observation even when
+            # the deferred alert keeps its original dedupe key.
+            row.gate_trace.append(f"{OBSERVATION_ARM}{self._lad(c.ticker).arm}")
             # The price and its comparisons are one observation. Update the paired news
             # reference together, including when it first becomes available [O-35, O-76].
             new_reference = (

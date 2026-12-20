@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from newsengine.config import Settings
 from newsengine.models import Alert, AlertKind, Direction, Tier
 from newsengine.scoring.candidates import direction_of, level_int
+from newsengine.scoring.gates import OBSERVATION_ARM
 
 _PEER_ARMS = "presentation:peer_arms="
 
@@ -29,6 +30,13 @@ def _original_arms(group: Alert) -> dict[str, int]:
     return dict.fromkeys(group.members, 0)
 
 
+def _displayed_arm(row: Alert) -> int:
+    for tag in reversed(row.gate_trace):
+        if tag.startswith(OBSERVATION_ARM):
+            return int(tag.removeprefix(OBSERVATION_ARM))
+    return row.arm
+
+
 def present_group(group: Alert, delivered: Iterable[Alert], cfg: Settings) -> Alert:
     """Keep the individual move and its headline. Only shorten the group copy."""
     if group.kind is not AlertKind.MARKET_WIDE or not group.members:
@@ -39,7 +47,7 @@ def present_group(group: Alert, delivered: Iterable[Alert], cfg: Settings) -> Al
     for row in delivered:
         if (
             row.ladder_level is None
-            or arms.get(row.tickers[0]) != row.arm
+            or arms.get(row.tickers[0]) != _displayed_arm(row)
             or row.session_day != group.session_day
             or row.reference_type != group.reference_type
             or direction_of(row.move_pct) != group.direction
