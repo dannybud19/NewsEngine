@@ -609,16 +609,28 @@ async def test_wake_group_matches_displayed_rebound(sign, initial, restart):
 
 @pytest.mark.parametrize("sign", [-1, 1])
 @pytest.mark.parametrize("initial", [3.5, 4.25])
-@pytest.mark.parametrize("timing", ["direct", "climb_before_group", "climb_after_group"])
+@pytest.mark.parametrize(
+    "timing", ["direct", "same_poll", "later_poll", "climb_before_group", "climb_after_group"]
+)
 async def test_rearmed_apple_at_three_percent_trigger(sign, initial, timing):
+    from bson import BSON
+    from bson.codec_options import CodecOptions
+
+    from newsengine.alerts.presentation import present_group
+    from newsengine.store.mongo import alert_from_doc, alert_to_doc
+
     engine, clock = await signed_engine(3, 14)
+    clock.advance(0.123456)
     await send_news(engine, clock, "AAPL", PRODUCT)
     flat = dict.fromkeys(TICKERS, 100)
     await poll_group(engine, clock, {**flat, "AAPL": 100 + sign * initial}, 5)
     await poll_group(engine, clock, flat, 5)
     peers = dict.fromkeys(TICKERS, 100 + sign * 3.5)
     apple = 100 + sign * 4.5
-    if timing == "climb_after_group":
+    if timing in ("same_poll", "later_poll"):
+        delay = 1 if timing == "same_poll" else 2
+        await poll_group(engine, clock, {**peers, "AAPL": 100}, delay)
+    elif timing == "climb_after_group":
         await poll_group(engine, clock, peers, 5)
     elif timing == "climb_before_group":
         await poll_group(engine, clock, {**flat, "AAPL": peers["AAPL"]}, 3)
@@ -630,8 +642,19 @@ async def test_rearmed_apple_at_three_percent_trigger(sign, initial, timing):
     assert own["headline"] == PRODUCT and own["move_pct"] == sign * 4.5
     assert group["move_pct"] == pytest.approx(sign * 3.5)
     assert set(group["stored_members"]) == set(TICKERS)
-    expected = {"MSFT", "NVDA"} if timing == "direct" else set(TICKERS)
+    expected = {"MSFT", "NVDA"} if timing in ("direct", "same_poll") else set(TICKERS)
     assert set(group["tickers"]) == expected
+
+    # The archived digest reads millisecond timestamps from BSON while
+    # string-valued traces retain the original microseconds.
+    archived = {}
+    for row in await engine.store.alerts():
+        doc = BSON.encode(alert_to_doc(row)).decode(codec_options=CodecOptions(tz_aware=True))
+        archived[row.id] = alert_from_doc(doc)
+    restored = archived[group["alert_id"]]
+    assert restored.created_at.microsecond == 123000
+    rendered = present_group(restored, [archived[own["alert_id"]]], engine.settings)
+    assert set(rendered.members) == expected
 
 
 @pytest.mark.parametrize("sign", [-1, 1])

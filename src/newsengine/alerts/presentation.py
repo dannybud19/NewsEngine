@@ -62,6 +62,9 @@ def present_group(group: Alert, delivered: Iterable[Alert], cfg: Settings) -> Al
         arm, at, prior = _displayed_crossing(row, first)
         if arms.get(row.tickers[0]) != arm:
             continue
+        # BSON truncates group timestamps to milliseconds. Traces retain
+        # microseconds, so compare at the same precision after a reload.
+        at = at.replace(microsecond=at.microsecond // 1000 * 1000)
         # A direct jump over the first rung includes that crossing. A later
         # escalation (including an in-place deferred upgrade) does not.
         if row.ladder_level == first or (
