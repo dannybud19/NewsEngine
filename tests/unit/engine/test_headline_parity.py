@@ -434,6 +434,18 @@ SNIPPETS.extend(
         ("Shares rose 5%.", "Expected to close in 2027."),
     )
 )
+SNIPPETS.extend(
+    (
+        OFFER_PAIR,
+        (f"The offer went from {terms} to a higher amount.", f"The offer went to {terms}."),
+    )
+    for terms in (
+        "$45 million of cash plus $10 million in stock",
+        "$45.50 cash plus $10.25 in stock",
+        "45,000 euros plus 10,000 shares",
+        "90% of net asset value plus $10 million",
+    )
+)
 for variants in (
     ("U.S. $45 billion", "U.K. $45 billion", "$45 billion"),
     ("45 dollars per share", "45 U.S. dollars per share", "45 Canadian dollars per share"),

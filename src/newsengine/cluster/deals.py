@@ -42,13 +42,20 @@ _BOUNDARY = re.compile(
 )
 
 
-def deal_numbers(title: str, snippet: str | None) -> set[str]:
+_FIGURE = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
+
+
+def deal_numbers(title: str, snippet: str | None) -> set[str] | None:
+    """Keep literal terms. None means that one phrase contains several figures."""
     expressions = set()
     for text in (title, snippet or ""):
         normalized = " ".join(text.casefold().split())
         prices = _YEAR.sub(";", normalized)
         for phrase in _BOUNDARY.split(prices):
-            if re.search(r"\d", phrase):
+            figures = _FIGURE.findall(phrase)
+            if len(figures) > 1:
+                return None
+            if figures:
                 expressions.add(phrase.strip())
     return expressions
 
