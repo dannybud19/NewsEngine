@@ -63,6 +63,7 @@ from newsengine.store.base import (
     AlertKeyConflict,
     check_compact,
 )
+from newsengine.store.ingest import RejectWriter
 from newsengine.store.vectors import check_query, rank_by_cosine
 
 VECTOR_INDEX: Final[str] = "articles_embedding"
@@ -328,7 +329,7 @@ def mongo_field(kind: str, name: str) -> str:
 
 
 # ---------------------------------------------------------------- the store
-class MongoStore:
+class MongoStore(RejectWriter):
     """``Store`` on MongoDB. ``client_factory`` is ``AsyncMongoClient`` in production and a
     fake in tests; it is called once, lazily, inside the running loop (the async client is
     not thread safe and belongs to one loop)."""
@@ -444,6 +445,7 @@ class MongoStore:
         self._vector_ready = None
 
     async def close(self) -> None:
+        await self._wait_for_rejects()
         if self._client is not None:
             client, self._client = self._client, None
             await client.close()

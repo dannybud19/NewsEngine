@@ -8,9 +8,16 @@ must add Mongo's older entries to that row instead of dropping them.
 
 from __future__ import annotations
 
+import asyncio
 import json
+from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
 from typing import Final
+
+from newsengine.logging import get_logger
+from newsengine.models import IngestState
+
+log = get_logger(__name__)
 
 FUTURE_REJECTS_KEY: Final = "poller:future_rejects"
 FUTURE_REJECT_TTL: Final = timedelta(days=30)
@@ -51,3 +58,41 @@ def merge_rejects(a: dict[str, datetime], b: dict[str, datetime]) -> dict[str, d
         if k not in out or seen > out[k]:
             out[k] = seen
     return out
+
+
+class RejectWriter(ABC):
+    """Serialize optional cursor writes outside ingestion for stores that perform I/O."""
+
+    _reject_writer: asyncio.Task[None] | None = None
+    _next_rejects: IngestState | None = None
+
+    @abstractmethod
+    async def set_ingest_state(self, s: IngestState) -> None: ...
+
+    def queue_rejects(self, state: IngestState) -> None:
+        # Each snapshot includes all earlier sightings. Keep only the latest
+        # behind an in-flight write, even when another poll finishes first.
+        self._next_rejects = state
+        if self._reject_writer is None or self._reject_writer.done():
+            self._reject_writer = asyncio.create_task(self._write_rejects())
+
+    async def _wait_for_rejects(self) -> None:
+        while self._reject_writer is not None:
+            # Private cancellation must not cancel the drainer. Shield still
+            # propagates cancellation of the caller.
+            await asyncio.shield(asyncio.gather(self._reject_writer, return_exceptions=True))
+            if self._next_rejects is None:
+                break
+            self.queue_rejects(self._next_rejects)
+
+    async def _write_rejects(self) -> None:
+        while self._next_rejects is not None:
+            state = self._next_rejects
+            try:
+                await self.set_ingest_state(state)
+            except Exception as exc:
+                # The poller retains the sightings and retries on its next poll.
+                log.warning("store.reject_save_failed", error=type(exc).__name__)
+            finally:
+                if self._next_rejects is state:
+                    self._next_rejects = None

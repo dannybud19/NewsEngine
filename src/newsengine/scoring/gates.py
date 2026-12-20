@@ -42,8 +42,8 @@ re-alert [O-38, O-41].
 
 from __future__ import annotations
 
+import asyncio
 import json
-import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -957,17 +957,17 @@ class AlertGates:
                     return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
             elif res.action == "update":
                 await store.update_alert(res.alert)
-        except sqlite3.Error:
-            # Main already counted this attempt before enqueueing. Retrying a missed
-            # push here could displace a later interrupt, even across a restart.
-            self._commit(candidate, res)
-            raise
         except AlertKeyConflict:
             log.info("gates.dedupe_store", key=res.alert.dedupe_key)
             return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
         except KeyError:
             log.warning("gates.update_missing", alert_id=res.alert.id)
             return GateResult("drop", None, [*res.trace, "store:missing alert"])
+        except (asyncio.CancelledError, Exception):
+            # Main counted this attempt before awaiting the store. Keep that
+            # gate history on interruption without recording a delivery.
+            self._commit(candidate, res)
+            raise
         return self._commit(candidate, res)
 
     async def rebuild(self, store: Store, now: datetime) -> int:

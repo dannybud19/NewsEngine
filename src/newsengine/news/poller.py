@@ -296,6 +296,15 @@ class NewsPoller:
             key=FUTURE_REJECTS_KEY, last_success=now, watermark=now, cursor=dump_rejects(rejects)
         )
 
+    async def restore_rejects(self, state: IngestState) -> None:
+        """Use a snapshot immediately, even while its storage copy is pending."""
+        try:
+            self._future_rejects = parse_rejects(state.cursor)
+        except ValueError:
+            log.warning("news.future_rejects_unreadable")
+            return
+        await self.save_rejects(state)
+
     async def _load_future_rejects(
         self, now: datetime
     ) -> tuple[dict[str, datetime], dict[str, datetime]]:

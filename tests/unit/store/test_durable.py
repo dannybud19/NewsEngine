@@ -715,6 +715,8 @@ async def test_alert_keys_are_kept_in_sqlite_and_pruned(tmp_path: Path) -> None:
     await again.init()
     assert [a.id for a in await again.hot.alerts()] == ["al1"]  # restored from the outbox
     assert await again.add_alert(alert(1, id="dup")) is False
+    assert await again.drain() == 0  # offline maintenance must still copy the key
+    assert again.outbox_depth() == 1
     db.execute_sync("DELETE FROM outbox")  # as if it had drained before the restart
     third, _ = durable(fake, db, clock)
     await third.init()
@@ -725,6 +727,7 @@ async def test_alert_keys_are_kept_in_sqlite_and_pruned(tmp_path: Path) -> None:
     clock.advance(31 * 86400)
     late, _ = durable(fake, db, clock)
     await late.init()
+    assert await late.drain() == 0
     assert db.recovery.fetch_sync("SELECT k FROM kv WHERE k LIKE 'alertkey:%'") == []
     db.close()
 

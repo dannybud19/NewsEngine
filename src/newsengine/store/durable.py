@@ -54,6 +54,7 @@ from newsengine.models import (
 from newsengine.store.base import AlertKeyConflict, Store
 from newsengine.store.ingest import (
     FUTURE_REJECTS_KEY,
+    RejectWriter,
     dump_rejects,
     merge_rejects,
     parse_rejects,
@@ -170,7 +171,7 @@ _MODEL_OPS: Final[dict[str, tuple[str, type[Any]]]] = {
 }
 
 
-class DurableStore:
+class DurableStore(RejectWriter):
     """``Store`` that never blocks on Mongo. ``run()`` is the drainer (a supervised child)."""
 
     def __init__(
@@ -215,10 +216,12 @@ class DurableStore:
         self._drain_lock = asyncio.Lock()
         self.recovery = localdb.recovery
         self._reject_lock = asyncio.Lock()
-        self._reject_writer: asyncio.Task[None] | None = None
-        self._next_rejects: IngestState | None = None
         # Health reads must never wait on the recovery writer.
         self._pending_rejects = 0
+        # Load recovery state before polling, but leave all maintenance writes
+        # to the first drain (or close, if shutdown wins the race).
+        self._expired: list[str] = []
+        self._startup_copies: list[tuple[Alert | IngestState, bool]] = []
 
     # ================================================================ status
     def outbox_depth(self) -> int:
@@ -307,7 +310,7 @@ class DurableStore:
         await self._replay_pending_into_hot()
         # Mongo and pending updates win. With just a drained SQLite outbox left,
         # the minute in the key alone cannot reconstruct the group's covered steps.
-        for group in await self._prune_groups():
+        for group in await self._prune_groups(load=True):
             await self.hot.restore_alert(group)
 
     async def _connect(self) -> None:
@@ -334,20 +337,20 @@ class DurableStore:
         if list_states is not None:
             for st in await list_states():
                 if st.key == FUTURE_REJECTS_KEY:
-                    await self._remember(await self._cache_rejects(st))
+                    self._startup_copies.append((await self._cache_rejects(st), False))
                 elif await self.hot.get_ingest_state(st.key) is None:
                     await self.hot.set_ingest_state(st)
         else:
             rejects = await r.get_ingest_state(FUTURE_REJECTS_KEY)
             if rejects is not None:
-                await self._remember(await self._cache_rejects(rejects))
+                self._startup_copies.append((await self._cache_rejects(rejects), False))
         d = await r.latest_digest()
         if d is not None and await self.hot.latest_digest() is None:
             await self.hot.add_digest(d)
         alerts = await r.alerts(since=cutoff, limit=WARM_LIMIT)
         for a in alerts:
             await self.hot.restore_alert(a)
-            await self._remember(a)
+            self._startup_copies.append((a, False))
         stories = await r.stories(cutoff, limit=WARM_LIMIT)
         for s in stories:
             if await self.hot.get_story(s.id) is None:
@@ -397,7 +400,7 @@ class DurableStore:
         rows = await older([s.id for s in stories], cutoff)
         for a in rows:
             self.hot.retire_alert_key(a.dedupe_key, a.id)
-            await self._remember(a)
+            self._startup_copies.append((a, False))
         if rows:
             log.info("store.alert_keys_rebuilt", keys=len(rows))
 
@@ -440,11 +443,14 @@ class DurableStore:
                 if saved is None or (local and saved != value):
                     await asyncio.to_thread(self.recovery.kv_set, key, value)
 
-    async def _forget(self, key: str) -> None:
+    async def _forget(self, key: str, *, defer: bool = False) -> None:
+        if defer:
+            self._expired.append(key)
+            return
         with self._recovery_write():
             await self.recovery.execute("DELETE FROM kv WHERE k = ?", (key,))
 
-    async def _prune_groups(self) -> list[Alert]:
+    async def _prune_groups(self, *, load: bool = False) -> list[Alert]:
         groups: list[Alert] = []
         floor = self.clock.now() - self.hot_window - EVICT_SLACK
         rows = await self.recovery.read_cache(
@@ -455,10 +461,10 @@ class DurableStore:
                 group = Alert.model_validate_json(value)
             except ValueError:
                 log.warning("store.group_cache_unreadable")
-                await self._forget(key)
+                await self._forget(key, defer=load)
                 continue
             if group.created_at < floor:
-                await self._forget(key)
+                await self._forget(key, defer=load)
             elif group.kind is AlertKind.MARKET_WIDE:
                 groups.append(group)
         return groups
@@ -477,7 +483,7 @@ class DurableStore:
             except (ValueError, TypeError):
                 stale = True
             if stale:
-                await self._forget(k)
+                await self._forget(k, defer=load)
                 continue
             if load:
                 self.hot.retire_alert_key(str(k)[len(ALERT_KEY_PREFIX) :], str(alert_id))
@@ -495,7 +501,7 @@ class DurableStore:
             try:
                 copy = await self._apply(self.hot, op, json.loads(doc), hot=True)
                 if copy is not None:
-                    await self._remember(copy, local=True)
+                    self._startup_copies.append((copy, True))
             except Exception as exc:  # the hot copy is best effort; Mongo gets the row anyway
                 log.warning("store.hot_replay_failed", op=op, error=type(exc).__name__)
         if rows:
@@ -509,8 +515,7 @@ class DurableStore:
         self._closed = True
         try:
             # Finish the local queue even if Mongo is unavailable during drain.
-            if self._reject_writer is not None:
-                await asyncio.shield(self._reject_writer)
+            await self._wait_for_rejects()
             await self.drain()
         except Exception as exc:
             log.warning("store.final_drain_failed", error=type(exc).__name__)
@@ -614,10 +619,18 @@ class DurableStore:
             finally:
                 # Shutdown can cancel a later Mongo request or the copying
                 # itself. Finish acknowledged rows before releasing the lock.
-                if copies:
+                if copies or self._startup_copies or self._expired:
                     await self._finish_write(self._save_copies(copies))
 
     async def _save_copies(self, copies: list[Alert | IngestState]) -> None:
+        # Delete stale keys before installing their replacements. Replay
+        # local updates after warm rows, then the newest acknowledged rows.
+        for key in self._expired:
+            await self._forget(key)
+        self._expired.clear()
+        for row, local in self._startup_copies:
+            await self._remember(row, local=local)
+        self._startup_copies.clear()
         for row in copies:
             await self._remember(row, local=True)
 
@@ -679,8 +692,7 @@ class DurableStore:
                     self.drained += 1
             # A failed reject copy must leave acknowledged alert rows drained.
             try:
-                if self._reject_writer is not None:
-                    await asyncio.shield(self._reject_writer)
+                await self._wait_for_rejects()
                 moved += await self._drain_rejects(copies)
             except Exception as exc:
                 raise _Pause(exc) from exc
@@ -962,22 +974,6 @@ class DurableStore:
         if remote is not None:
             await self.hot.set_ingest_state(remote)  # cache, not a write
         return remote
-
-    def queue_rejects(self, state: IngestState) -> None:
-        """The poller's cursor includes all earlier sightings. Bound the backlog
-        to the latest snapshot while a slow write is running."""
-        self._next_rejects = state
-        if self._reject_writer is None or self._reject_writer.done():
-            self._reject_writer = asyncio.create_task(self._write_rejects())
-
-    async def _write_rejects(self) -> None:
-        while self._next_rejects is not None:
-            state = self._next_rejects
-            # The poller keeps the cursor in memory and retries on its next poll.
-            with self._recovery_write():
-                await self.set_ingest_state(state)
-            if self._next_rejects is state:
-                self._next_rejects = None
 
     async def _enqueue_reject(self, s: IngestState) -> None:
         payload = json.dumps(_enc(s.model_dump(mode="python")))

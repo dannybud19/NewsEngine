@@ -403,6 +403,9 @@ async def test_cache_cleanup_cannot_abort_restart(tmp_path, restart, delay, pref
                 await poll_group(engine, clock, flat, 4)
     with patch.object(LocalDB, "execute_sync", inject):
         async with durable(path, fake, clock, settings(), sql_log=True) as engine:
+            if restart:
+                assert not attempts
+                assert await engine.store.flush()
             assert attempts and publisher not in attempts
             await poll_group(engine, clock, flat, 4)
             group, apple = await bus_events(engine, "alert")

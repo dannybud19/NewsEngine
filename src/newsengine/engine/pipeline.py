@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+from collections import deque
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -305,6 +306,7 @@ class Engine:
         # set once live polling stopped waiting: the frozen gap is retried in the background
         self._catchup_gap: tuple[datetime, datetime] | None = None
         self._fingerprints: dict[str, tuple[Any, ...]] = {}
+        self._individual_pushes: deque[Alert] = deque(maxlen=REHYDRATE_EVENTS)
         self._fsp_at: dict[str, datetime] = {}  # story id -> first_seen its price belongs to
         self._stale: dict[str, bool] = {}
         self._summary_tried: dict[str, datetime] = {}  # alert id -> last sweeper attempt
@@ -513,7 +515,10 @@ class Engine:
         for raw in data.get("ingest") or []:
             st = IngestState.model_validate(raw)
             if await self.store.get_ingest_state(st.key) is None:
-                await self.store.set_ingest_state(st)
+                if st.key == FUTURE_REJECTS_KEY:
+                    await self.news_poller.restore_rejects(st)
+                else:
+                    await self.store.set_ingest_state(st)
         if data.get("last_digest_at"):
             self.last_digest_at = datetime.fromisoformat(str(data["last_digest_at"]))
         if data.get("last_price_poll"):
@@ -528,6 +533,7 @@ class Engine:
         first_seq: dict[str, int] = {}
         last = self.event_log.last_seq()
         events = await self.event_log.since(max(0, last - REHYDRATE_EVENTS)) if last else []
+        self._individual_pushes.clear()
         for ev in events or []:
             if ev.type not in ALERT_EVENT_TYPES:
                 continue
@@ -536,6 +542,7 @@ class Engine:
             except ValueError:
                 continue
             first_seq.setdefault(a.id, ev.seq)
+            self._record_push(ev.type, a)
             found[a.id] = a
         for a in [*self.gates.alerts.values(), *self.gates.story_alerts.values()]:
             # A same-rung observation can advance to the next session
@@ -904,18 +911,22 @@ class Engine:
             alert.corroboration = story.corroboration
         return composed
 
+    def _record_push(self, event_type: str, row: Alert) -> None:
+        # A sequence can originate from an update. Keep the displayed crossing
+        # from the actual push, independent of subsequent edits to the gate row.
+        if (
+            event_type == "alert"
+            and row.tier is Tier.INTERRUPT
+            and row.kind is not AlertKind.MARKET_WIDE
+            and row.ladder_level is not None
+        ):
+            self._individual_pushes.append(row.model_copy(deep=True))
+
     async def _publish(self, alert: Alert, type_: str) -> None:
-        # A later ticker may still be held, capped or fail to publish. Only
-        # earlier published interrupts can cover a peer at this point.
-        earlier = (
-            row
-            for row in self.gates.alerts.values()
-            if row.tier is Tier.INTERRUPT
-            and row.seq is not None
-            and row.created_at <= alert.created_at
-        )
+        earlier = (row for row in self._individual_pushes if row.created_at <= alert.created_at)
         shown = present_event(alert, earlier, self.settings)
         ev = await self.bus.publish(type_, shown.model_dump(mode="json"))
+        self._record_push(ev.type, shown)
         if alert.seq is None:
             alert.seq = ev.seq
             await self._write(alert)
