@@ -1,6 +1,6 @@
 """O-64(c,d) pairs only within a list already selected for display."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 from newsengine.cluster.deals import company_ids, deal_numbers, deal_side
 from newsengine.cluster.guards import fiscal_periods
@@ -21,8 +21,7 @@ def _pair_key(
         metric, direction, issuer = reported_metric(item.headline)
         if not metric or (issuer and names.get(issuer) != item.ticker):
             return None
-        periods = sorted(fiscal_periods(item.headline))
-        return (item.ticker, role, direction, *periods), metric == "eps"
+        return (item.ticker, role, direction), metric == "eps"
     if role not in (EventType.MA_ACQUIRER, EventType.TAKEOVER_TARGET) or not article_for_url:
         return None
     side = deal_side(item.headline, item.ticker, role, names)
@@ -39,10 +38,28 @@ def _pair_key(
     return (item.ticker, role, other, *terms), passive
 
 
-def _compatible(first: DigestItem, second: DigestItem, tolerance: float) -> bool:
-    if first.event_type is not EventType.EARNINGS:
-        return True
-    return complementary(first.headline, second.headline, tolerance)
+def _candidate_groups(
+    items: list[DigestItem], cfg: Settings, article_for_url: Callable[[str], Article | None] | None
+) -> Iterator[list[tuple[int, bool]]]:
+    names = company_ids({t.symbol: [t.company, *t.aliases] for t in cfg.tickers})
+    groups: dict[tuple[str, ...], list[tuple[int, bool]]] = {}
+    for index, item in enumerate(items):
+        key = _pair_key(item, names, article_for_url)
+        if key is not None:
+            subject, side = key
+            groups.setdefault(subject, []).append((index, side))
+    for subject, candidates in groups.items():
+        # For a single pair, complementary accepts an omitted quarter and rejects
+        # conflicting ones. With competing reports, require an explicit period.
+        if len(candidates) <= 2 or subject[1] != EventType.EARNINGS:
+            yield candidates
+            continue
+        releases: dict[frozenset[str], list[tuple[int, bool]]] = {}
+        for index, side in candidates:
+            period = fiscal_periods(items[index].headline)
+            if period:
+                releases.setdefault(period, []).append((index, side))
+        yield from releases.values()
 
 
 def pair_items(
@@ -51,24 +68,19 @@ def pair_items(
     """Keep the first row's position and primary link. Ambiguous groups stay separate."""
     if len(items) < 2:
         return items
-    names = company_ids({t.symbol: [t.company, *t.aliases] for t in cfg.tickers})
-    groups: dict[tuple[str, ...], list[tuple[int, bool]]] = {}
-    for index, item in enumerate(items):
-        key = _pair_key(item, names, article_for_url)
-        if key is not None:
-            subject, side = key
-            groups.setdefault(subject, []).append((index, side))
     result = list(items)
     paired = set()
-    for candidates in groups.values():
+    for candidates in _candidate_groups(items, cfg, article_for_url):
         if len(candidates) != 2:
             continue
         (i, left), (j, right) = candidates
         first, second = items[i], items[j]
-        if left == right or not _compatible(first, second, cfg.clustering.money_tolerance):
+        if left == right:
             continue
         headline = first.headline
         if first.event_type is EventType.EARNINGS:
+            if not complementary(headline, second.headline, cfg.clustering.money_tolerance):
+                continue
             headline = f"{headline} / {second.headline}"
         result[i] = PairedDigestItem.model_validate(
             {

@@ -20,6 +20,7 @@ PASSIVE = "Nvidia agrees to be acquired by Microsoft"
 THIRD = "Nvidia to be bought by Microsoft"
 EPS = "Nvidia Q3 earnings: EPS $0.62"
 REVENUE = "Nvidia Q3 earnings: revenue $35 billion"
+UNDATED_REVENUE = "Nvidia quarterly earnings: revenue $35 billion"
 Q2 = ("Nvidia Q2 earnings: EPS $0.50", "Nvidia Q2 earnings: revenue $32 billion")
 
 
@@ -298,7 +299,23 @@ async def test_revenue_step_precedes_later_eps_move(tmp_path, sign, restart):
             await finish(engine)
 
 
-@pytest.mark.parametrize("titles", [(ACTIVE, PASSIVE), (EPS, REVENUE)])
+@pytest.mark.parametrize("titles", list(permutations((EPS, UNDATED_REVENUE, Q2[0]))))
+async def test_unlabelled_quarter_cannot_choose_between_two_eps_reports(tmp_path, titles):
+    clock = FakeClock(utc(8, 55))
+    async with durable(tmp_path / "db", FakeMongo(), clock, settings(trigger=4)) as engine:
+        await poll_group(engine, clock, {"NVDA": 100}, 1)
+        for title, outlet in zip(titles, ["reuters", "bloomberg", "wsj"], strict=True):
+            await ingest(engine, clock, title, outlet, utc(8, 56))
+            clock.advance(60)
+        wake = await engine.build_digest("wake")
+        assert sorted(item.headline for item in wake.items) == sorted(titles)
+        assert await pushes(engine) == []
+
+
+@pytest.mark.parametrize(
+    "titles",
+    [(ACTIVE, PASSIVE), (EPS, REVENUE), (EPS, UNDATED_REVENUE), (UNDATED_REVENUE, EPS)],
+)
 async def test_both_links_reach_preview_wake_and_latest(tmp_path, titles):
     clock = FakeClock(utc(8, 55))
     async with durable(
