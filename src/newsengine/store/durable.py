@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from enum import StrEnum
@@ -585,6 +585,16 @@ class DurableStore:
         self.dead += 1
         log.error("store.outbox_dead_letter", op=op, collection=collection, error=err)
 
+    @staticmethod
+    async def _finish_write(write: Coroutine[Any, Any, None]) -> None:
+        """A worker can commit after cancellation. Finish its bookkeeping before shutdown."""
+        pending = asyncio.create_task(write)
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            await pending
+            raise
+
     async def drain(self) -> int:
         """Replay pending rows in order until the outbox is empty or Mongo fails. Returns how
         many rows reached Mongo. Never raises: an outage or a systemic refusal (auth, quota,
@@ -598,12 +608,7 @@ class DurableStore:
                 # Shutdown can cancel a later Mongo request or the copying
                 # itself. Finish acknowledged rows before releasing the lock.
                 if copies:
-                    pending = asyncio.create_task(self._save_copies(copies))
-                    try:
-                        await asyncio.shield(pending)
-                    except asyncio.CancelledError:
-                        await pending
-                        raise
+                    await self._finish_write(self._save_copies(copies))
 
     async def _save_copies(self, copies: list[Alert | IngestState]) -> None:
         for row in copies:
@@ -617,12 +622,15 @@ class DurableStore:
             rows = await self.recovery.fetch("SELECT id, op, doc FROM outbox ORDER BY id")
         for row_id, op, doc in rows:
             copy = await self._call(self._apply(self.remote, op, json.loads(doc)))
-            await self.recovery.execute("DELETE FROM outbox WHERE id = ?", (row_id,))
-            self._pending_rejects -= 1
             if copy is not None:
                 copies.append(copy)
-            self.drained += 1
+            await self._finish_write(self._ack_reject(row_id))
         return len(rows)
+
+    async def _ack_reject(self, row_id: int) -> None:
+        await self.recovery.execute("DELETE FROM outbox WHERE id = ?", (row_id,))
+        self._pending_rejects -= 1
+        self.drained += 1
 
     async def _drain(self, copies: list[Alert | IngestState]) -> int:
         moved = 0
@@ -644,6 +652,12 @@ class DurableStore:
                         copy = await self._call(
                             self._apply(self.remote, row[2], json.loads(row[3]))
                         )
+                    except asyncio.CancelledError:
+                        # A cancelled primary request must not strand the independent
+                        # reject queue. Leave any failed reject in SQLite for retry.
+                        with self._recovery_write():
+                            await self._drain_rejects(copies)
+                        raise
                     except Exception as exc:
                         if is_systemic(exc) or dead_run + 1 >= DEAD_RUN_PAUSE:
                             raise _Pause(exc) from exc
@@ -940,20 +954,23 @@ class DurableStore:
             await self.hot.set_ingest_state(remote)  # cache, not a write
         return remote
 
+    async def _enqueue_reject(self, s: IngestState) -> None:
+        payload = json.dumps(_enc(s.model_dump(mode="python")))
+        async with self._reject_lock:
+            await self.recovery.execute(
+                INSERT_OUTBOX,
+                ("ingest_state", "set_ingest_state", payload, self.clock.now().isoformat()),
+            )
+            self._pending_rejects += 1
+        if self._wake is not None:
+            self._wake.set()
+        await self._cache_rejects(s)
+
     async def set_ingest_state(self, s: IngestState) -> None:
         if s.key == FUTURE_REJECTS_KEY:
             # The live loop has already published this batch. Merge after
             # the asynchronous write in case Mongo recovered in the meantime.
-            payload = json.dumps(_enc(s.model_dump(mode="python")))
-            async with self._reject_lock:
-                await self.recovery.execute(
-                    INSERT_OUTBOX,
-                    ("ingest_state", "set_ingest_state", payload, self.clock.now().isoformat()),
-                )
-                self._pending_rejects += 1
-            if self._wake is not None:
-                self._wake.set()
-            await self._cache_rejects(s)
+            await self._finish_write(self._enqueue_reject(s))
             return
         await self.hot.set_ingest_state(s)
         self._enqueue("ingest_state", "set_ingest_state", s.model_dump(mode="python"))

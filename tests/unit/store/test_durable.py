@@ -836,6 +836,53 @@ async def test_shutdown_preserves_acknowledged_offline_copies(
     db.close()
 
 
+@pytest.mark.parametrize("statement", ["INSERT", "DELETE"])
+async def test_cancel_during_reject_write_keeps_queue_and_offline_copy(
+    tmp_path: Path, statement: str
+) -> None:
+    from unittest.mock import patch
+
+    from newsengine.store.ingest import FUTURE_REJECTS_KEY, dump_rejects
+
+    fake = FakeMongo()
+    clock = FakeClock(NOW)
+    db = LocalDB(tmp_path / "l.sqlite3")
+    store, _ = durable(fake, db, clock)
+    await store.init()
+    state = IngestState(key=FUTURE_REJECTS_KEY, cursor=dump_rejects({"future": NOW}))
+    if statement == "DELETE":
+        await store.set_ingest_state(state)
+    committed = asyncio.Event()
+    resume = asyncio.Event()
+    execute = db.recovery.execute
+
+    async def pause(sql, params=()):
+        changed = await execute(sql, params)
+        if sql.lstrip().startswith(statement) and "outbox" in sql:
+            committed.set()
+            await resume.wait()
+        return changed
+
+    with patch.object(db.recovery, "execute", pause):
+        task = asyncio.create_task(
+            store.set_ingest_state(state) if statement == "INSERT" else store.drain()
+        )
+        await asyncio.wait_for(committed.wait(), timeout=5)
+        task.cancel()
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert store.outbox_depth() == (1 if statement == "INSERT" else 0)
+    assert await store.flush()
+    await store.close()
+    fake.server.down = True
+    offline, _ = durable(fake, db, clock)
+    await offline.init()
+    assert await offline.get_ingest_state(FUTURE_REJECTS_KEY) == state
+    await offline.close()
+    db.close()
+
+
 async def test_future_rejects_seen_offline_merge_with_mongo_on_recovery(tmp_path: Path) -> None:
     """Review round 1, finding 3 (store side): a degraded start wrote its own reject row;
     the warm-up adds Mongo's entries to it and queues the merged row."""
