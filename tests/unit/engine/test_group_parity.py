@@ -608,6 +608,33 @@ async def test_wake_group_matches_displayed_rebound(sign, initial, restart):
 
 
 @pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("initial", [3.5, 4.25])
+@pytest.mark.parametrize("timing", ["direct", "climb_before_group", "climb_after_group"])
+async def test_rearmed_apple_at_three_percent_trigger(sign, initial, timing):
+    engine, clock = await signed_engine(3, 14)
+    await send_news(engine, clock, "AAPL", PRODUCT)
+    flat = dict.fromkeys(TICKERS, 100)
+    await poll_group(engine, clock, {**flat, "AAPL": 100 + sign * initial}, 5)
+    await poll_group(engine, clock, flat, 5)
+    peers = dict.fromkeys(TICKERS, 100 + sign * 3.5)
+    apple = 100 + sign * 4.5
+    if timing == "climb_after_group":
+        await poll_group(engine, clock, peers, 5)
+    elif timing == "climb_before_group":
+        await poll_group(engine, clock, {**flat, "AAPL": peers["AAPL"]}, 3)
+        await poll_group(engine, clock, {**flat, "AAPL": apple}, 3)
+    await poll_group(engine, clock, {**peers, "AAPL": apple}, 5)
+    result = await deliveries(engine)
+    assert not result["pushes"]
+    own, group = result["digest"]
+    assert own["headline"] == PRODUCT and own["move_pct"] == sign * 4.5
+    assert group["move_pct"] == pytest.approx(sign * 3.5)
+    assert set(group["stored_members"]) == set(TICKERS)
+    expected = {"MSFT", "NVDA"} if timing == "direct" else set(TICKERS)
+    assert set(group["tickers"]) == expected
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
 async def test_deferred_reversal_keeps_original_arm_on_restart(sign):
     engine, clock = await signed_engine(4, 14)
     await send_news(engine, clock, "AAPL", PRODUCT)

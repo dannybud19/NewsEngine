@@ -2,11 +2,12 @@
 
 import json
 from collections.abc import Iterable
+from datetime import datetime
 
 from newsengine.config import Settings
 from newsengine.models import Alert, AlertKind, Direction, Tier
 from newsengine.scoring.candidates import direction_of, level_int
-from newsengine.scoring.gates import OBSERVATION_ARM
+from newsengine.scoring.gates import OBSERVATION_CROSSING
 
 _PEER_ARMS = "presentation:peer_arms="
 
@@ -30,11 +31,17 @@ def _original_arms(group: Alert) -> dict[str, int]:
     return dict.fromkeys(group.members, 0)
 
 
-def _displayed_arm(row: Alert) -> int:
+def _displayed_crossing(row: Alert, first: int) -> tuple[int, datetime, bool]:
+    """Return the displayed move's arm, time and whether it climbed from the first rung."""
     for tag in reversed(row.gate_trace):
-        if tag.startswith(OBSERVATION_ARM):
-            return int(tag.removeprefix(OBSERVATION_ARM))
-    return row.arm
+        if tag.startswith(OBSERVATION_CROSSING):
+            arm, at, prior = json.loads(tag.removeprefix(OBSERVATION_CROSSING))
+            return arm, datetime.fromisoformat(at), prior
+        if tag.startswith("observation:arm="):
+            # Earlier traces identify the cycle but cannot prove a direct jump.
+            return int(tag.removeprefix("observation:arm=")), row.created_at, True
+    prior = any(tag.startswith(f"decide:ladder {first}% ") for tag in row.gate_trace)
+    return row.arm, row.created_at, prior
 
 
 def present_group(group: Alert, delivered: Iterable[Alert], cfg: Settings) -> Alert:
@@ -47,18 +54,20 @@ def present_group(group: Alert, delivered: Iterable[Alert], cfg: Settings) -> Al
     for row in delivered:
         if (
             row.ladder_level is None
-            or arms.get(row.tickers[0]) != _displayed_arm(row)
             or row.session_day != group.session_day
             or row.reference_type != group.reference_type
             or direction_of(row.move_pct) != group.direction
         ):
             continue
+        arm, at, prior = _displayed_crossing(row, first)
+        if arms.get(row.tickers[0]) != arm:
+            continue
         # A direct jump over the first rung includes that crossing. A later
         # escalation (including an in-place deferred upgrade) does not.
         if row.ladder_level == first or (
             first < row.ladder_level < cfg.alerts.hourly_cap_exempt_ladder_pct
-            and row.created_at <= group.created_at
-            and not any(tag.startswith(f"decide:ladder {first}% ") for tag in row.gate_trace)
+            and at <= group.created_at
+            and not prior
         ):
             covered.add(row.tickers[0])
     leader, *peers = group.members
