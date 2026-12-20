@@ -183,6 +183,9 @@ class DigestBuilder:
     ) -> Digest:
         why = DigestReason(reason)
         rows, superseded, pushed = await self._collect(since, until)
+        # A wake just for a shared deal's baseline sends nothing. Keep
+        # the last delivered digest available through /digests/latest.
+        stamp_only = not rows and any(row.deal_digest for row in superseded)
         levels = {}
         if self.gates is not None:
             levels = self.gates.digest_levels(rows, superseded, pushed)
@@ -202,7 +205,8 @@ class DigestBuilder:
             tickers=tickers,
             expire_at=now + DIGEST_RETENTION,
         )
-        await self.store.add_digest(digest)
+        if not stamp_only:
+            await self.store.add_digest(digest)
         for _, members, _ in picked:
             for a in members:
                 await self._stamp(a, DIGEST_DELIVERED, now)

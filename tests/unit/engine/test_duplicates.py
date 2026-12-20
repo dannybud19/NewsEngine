@@ -591,7 +591,8 @@ async def test_scheduled_wake_for_later_report(tmp_path, hour):
     fake = FakeMongo()
     async with _restart(tmp_path, fake, clock, "initial") as (engine, store):
         await engine.gates.submit(_deal_candidate(clock, "a"), clock.now(), store)
-        await engine.build_digest("wake")
+        first = await engine.build_digest("wake")
+        assert len(first.items) == 1
         clock.advance((hour - 10) * 3600 + 60)
         result = await engine.gates.submit(_deal_candidate(clock, "b", "a"), clock.now(), store)
         assert result.shared_digest
@@ -603,6 +604,7 @@ async def test_scheduled_wake_for_later_report(tmp_path, hour):
         else:
             assert wake is None
         assert await engine.digest_if_due(clock.now(), woke=True) is None
+        assert await engine.store.latest_digest() == first
 
 
 @pytest.mark.parametrize("restart", [False, True])
