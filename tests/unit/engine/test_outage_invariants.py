@@ -95,7 +95,7 @@ SNAPSHOTS = ["stale", "current", "lost"]
         SNAPSHOTS,
         [True, False],
         [True, False],
-        fast=1,
+        fast=3,
         keep={(DAYS[2], "stale", True, True)},
     ),
 )
@@ -143,7 +143,7 @@ async def test_only_a_live_dated_quote_can_rearm(
 # ------------------------------ (i) a delivered id is never pushed again, and is stored
 @pytest.mark.parametrize(
     ("day", "how"),
-    spread(DAYS[1:], HOW_NAMES[1:], fast=1, keep={(DAYS[2], "wipe"), (DAYS[1], "crash_wipe")}),
+    spread(DAYS[1:], HOW_NAMES[1:], fast=4, keep={(DAYS[2], "wipe"), (DAYS[1], "crash_wipe")}),
 )
 async def test_alert_known_to_a_surviving_source_reaches_mongo_once(
     tmp_path: Path, day: datetime, how: str
@@ -183,7 +183,7 @@ async def test_alert_known_to_a_surviving_source_reaches_mongo_once(
 # -------------------------------------- (ii) a Mongo row is never replaced by another
 @pytest.mark.parametrize(
     ("day", "how", "recover_min", "recross"),
-    spread(DAYS[1:], HOW_NAMES, [9, 13, 17], [False, True], fast=2),
+    spread(DAYS[1:], HOW_NAMES, [9, 13, 17], [False, True], fast=5),
 )
 async def test_mongo_rows_are_never_rewritten(
     tmp_path: Path, day: datetime, how: str, recover_min: int, recross: bool
@@ -225,7 +225,7 @@ async def test_mongo_rows_are_never_rewritten(
 # ------------------------------- (iv) unknown history: held until a live reset [D-24]
 @pytest.mark.parametrize(
     ("day", "how", "pushed_before", "direction"),
-    spread(DAYS[1:], ["none", "stop", "crash"], [True, False], [1, -1], fast=2),
+    spread(DAYS[1:], ["none", "stop", "crash"], [True, False], [1, -1], fast=3),
 )
 async def test_unknown_history_is_held_until_a_live_reset(
     tmp_path: Path, day: datetime, how: str, pushed_before: bool, direction: int

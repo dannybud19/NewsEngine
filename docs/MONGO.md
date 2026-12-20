@@ -170,7 +170,20 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   carries it there. Unmarked rows are handed to the outbox in pages until none is left,
   however many and however old, and nothing is trimmed or evicted while one is unmarked.
   The start loads only the hot window of the cache, so it stays quick with a large
-  cache (D-02). Two more
+  cache (D-02). The outbox is read the same way at the start: pending writes are
+  replayed in pages, and old cached alerts on their way to Mongo are left in the outbox
+  to drain in their turn. While a ticker is held, every further price step of it is
+  held too (a higher step, or one on the other side reached without a quote under the
+  re-arm level): it is the same standing move, so it is not alerted under a new id, and
+  it shows in `/health` `held_moves` until a live reset or a matching Mongo row. The
+  re-arm counters kept in Mongo carry the date of each ticker's last reset, so a
+  restart that lost SQLite but kept a snapshot still knows the reset and alerts the
+  next crossing. A market-wide row written before members were dated restores every
+  member without a dated join as delivered. When copies of one alert disagree (outbox,
+  cache, Mongo), the members and their joins are the union of all copies. Known
+  limitation, accepted: if SQLite and the snapshot are both lost during an outage and
+  Mongo is up at the next start with no row for an alert that was sent, nothing is left
+  that knows it was sent, so that move is alerted again under a new id. Two more
   starts are treated the same way on purpose, because the file cannot prove what was
   sent: the first start after upgrading from a version without the history mark, if
   Mongo is down at that moment, and a restart during an outage after the session day

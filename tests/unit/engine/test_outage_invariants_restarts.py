@@ -33,7 +33,7 @@ from tests.unit.store.test_durable import remote_on
         [1, 2],
         [3.5, -3.5],
         HOW_NAMES,
-        fast=1,
+        fast=2,
         keep={
             (DAYS[1], NOTHING_LEFT, 2, 3.5, "crash"),  # reviewer finding 1
             (DAYS[2], NOTHING_LEFT, 2, -3.5, "none"),  # reviewer finding 2
@@ -50,8 +50,10 @@ async def test_a_delivered_or_held_step_is_never_pushed_again(
     loses ``second`` with Mongo down, and the move returns to +7.5%.
 
     While any source still knows the step as delivered or held, it is not pushed again
-    and the hold is never lowered. Only when the second restart leaves nothing at all is
-    the return a new crossing over the first quote [D-24], and then under a new id."""
+    and the hold is never lowered. When the second restart leaves nothing at all, the
+    first quote of that run is held at the first step (on either side) and the return to
+    +7.5% comes without a quote under the re-arm level: held as well, not pushed under a
+    new id [D-24]. Until fix round 9 this test expected a second push there."""
     clock = FakeClock(day)
     fake = FakeMongo()
     fake.down = True
@@ -78,12 +80,15 @@ async def test_a_delivered_or_held_step_is_never_pushed_again(
         fake.down = True
         await restart(box, second)
         market.set_move("NVDA", day + 22 * MIN, MOVE)
+        await clock.run_until(day + 21 * MIN)
+        if second != NOTHING_LEFT:  # before the return: the hold itself came through
+            assert known or up_hold(await held(box)) == 7, "the hold was lowered or dropped"
         await clock.run_until(day + 27 * MIN)
         pushes = await watch.check()
-        if second == NOTHING_LEFT:
-            assert len(pushes) == 2  # nothing knew the step: a crossing over the first quote
+        assert pushes == [push]
+        if second == NOTHING_LEFT:  # nothing knew the step: held from the first quote on
+            assert up_hold(await held(box)) == 7  # also when that quote was at -3.5%
         else:
-            assert pushes == [push]
             assert known or up_hold(await held(box)) == 7, "the hold was lowered or dropped"
         fake.down = False
         await clock.run_until(day + 32 * MIN)
@@ -91,7 +96,7 @@ async def test_a_delivered_or_held_step_is_never_pushed_again(
         stored = [a.id for a in await remote_on(fake).alerts() if a.ladder_level]
         kept = known and (outages == 2 or second != NOTHING_LEFT)
         assert (push.payload["id"] in stored) == kept
-        assert len(stored) == int(kept) + int(second == NOTHING_LEFT)
+        assert len(stored) == int(kept)
         if second != NOTHING_LEFT:
             assert known or up_hold(await held(box)) == 7
     finally:

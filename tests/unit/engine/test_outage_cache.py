@@ -49,7 +49,7 @@ def lose(box: Box, *, snapshot: bool, sqlite: bool) -> None:
 
 @pytest.mark.parametrize(
     ("snapshot", "sqlite", "how", "recover_min"),
-    spread(KEPT, HOW_NAMES, [8, 12, 30], fast=2, keep={(True, False, "none", 30)}),
+    spread(KEPT, HOW_NAMES, [8, 12, 30], fast=6, keep={(True, False, "none", 30)}),
 )
 async def test_locally_known_step_stays_fired_without_a_reset(
     tmp_path: Path, snapshot: bool, sqlite: bool, how: str, recover_min: int
@@ -70,6 +70,12 @@ async def test_locally_known_step_stays_fired_without_a_reset(
     try:
         for at in sorted({recover_min, 14}):
             await clock.run_until(start + at * MIN)
+            # The known step is in force on whatever arm the ticker is on now, also on
+            # one raised for unknown history: the hold of the same level is not what
+            # keeps it quiet (fix round 9).
+            if at <= 14:  # before the restart in this run, which may lose everything
+                lad = box.eng.gates.ladders["NVDA"]
+                assert (7, "up", lad.arm) in lad.fired
             if at == recover_min:
                 box.fake.down = False
             if at == 14:

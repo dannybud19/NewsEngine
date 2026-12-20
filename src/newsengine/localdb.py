@@ -89,6 +89,12 @@ class LocalDB:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS recent_alerts_created ON recent_alerts (created)"
         )
+        # Only rows not yet handed to Mongo: the check for one, and each page of the
+        # hand-over, stay quick whatever the number of rows already handed over.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS recent_alerts_unqueued"
+            " ON recent_alerts (created, id) WHERE queued = 0"
+        )
 
     # ------------------------------------------------------------ sync API
     def execute_sync(self, sql: str, params: Params = ()) -> int:

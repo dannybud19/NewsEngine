@@ -35,6 +35,11 @@ The API serves local state immediately. Mongo startup retries and close seeding 
 
 After merging, run `make check-all` for the golden replay, determinism, full fixture day and one-hour Mongo outage simulations in addition to the fast checks.
 
+## Follow-ups (known limitations, not blocking)
+
+1. Both local files lost during a Mongo outage (PR #25 round 9): if `state/local.sqlite3` and the snapshot are both lost and Mongo is up at the next start with no row for an alert that was sent, nothing is left that knows it was sent, so that move is alerted again under a new id. Accepted as is; see docs/MONGO.md. Closing it would need a third durable record of delivery outside `state/`.
+2. One outage, then a reset, then both local files lost (the H2-1 reviewer's three-fault variant, PR #25 round 9): the first alert went out during the outage, Mongo came back and recorded the reset, the run died as the move crossed again and both files were lost. Mongo is up at the next start, but the second crossing is not alerted. With either file left it is. Left as it is for Danny to decide.
+
 ## Waiting on Danny (yes/no)
 
 1. O-47 + O-01: interrupts only Mon to Fri 09:00 to 18:00 UK; 18:00 to 21:00 UK US trading and after-hours earnings wait for the 09:00 digest (settings `quiet_breakthrough_pct`, `quiet_hours_breakthrough` exist)

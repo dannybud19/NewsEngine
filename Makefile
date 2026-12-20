@@ -30,10 +30,14 @@ typecheck:
 # Unit + contract(memory) tests, sockets disabled (D-23). Integration tests run separately
 # with loopback only; exit code 5 (no tests collected) is fine until P8 adds some.
 # Keep each module together so replay tests can share their cached day.
-TEST_WORKERS ?= 4
+# Four workers, or one per core on a smaller machine: more workers than cores only add
+# start-up and switching time.
+TEST_WORKERS ?= $(shell n=$$(nproc 2>/dev/null || echo 4); [ "$$n" -lt 4 ] && echo $$n || echo 4)
+COV_ENV :=
+COV_CONFIG :=
 test test-fast:
-	$(BIN)/pytest -q -n $(TEST_WORKERS) --dist loadfile -m "$(TEST_FILTER)" --disable-socket --allow-unix-socket \
-		--cov=newsengine --cov-report=term --cov-fail-under=85
+	$(COV_ENV) $(BIN)/pytest -q -n $(TEST_WORKERS) --dist loadfile -m "$(TEST_FILTER)" --disable-socket --allow-unix-socket \
+		--cov=newsengine $(COV_CONFIG) --cov-report=term --cov-fail-under=85
 	$(MAKE) test-integration
 
 test-integration:
@@ -43,6 +47,9 @@ test-integration:
 TEST_FILTER := not integration
 # Keep full-day fake-clock simulations and the 60-day retention run in check-all.
 test-fast: TEST_FILTER := not integration and not slow
+# The fast run measures line coverage (coverage-fast.toml); check-all measures branches.
+test-fast: COV_ENV := COVERAGE_CORE=sysmon
+test-fast: COV_CONFIG := --cov-config=coverage-fast.toml
 check: lint
 	$(MAKE) -j2 typecheck test-fast
 

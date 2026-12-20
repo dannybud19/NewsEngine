@@ -74,6 +74,8 @@ EVICT_SLACK: Final = timedelta(hours=2)  # hot keeps this much more than the win
 EVICT_EVERY: Final = timedelta(minutes=15)
 WARM_LIMIT: Final[int] = 100_000
 QUEUE_PAGE: Final[int] = 500  # cached alerts handed to the outbox per step
+# outbox label of a cached alert from before the hot window, handed over for Mongo
+COLD_ALERTS: Final[str] = "alerts_cold"
 
 
 def is_systemic(exc: BaseException) -> bool:
@@ -289,7 +291,7 @@ class DurableStore:
             "SELECT doc FROM recent_alerts WHERE created >= ?", (cutoff.isoformat(),)
         )
         for (doc,) in rows:
-            await self.hot.restore_alert(Alert.model_validate_json(doc))
+            await self.hot.restore_alert(Alert.model_validate_json(doc), own=True)
 
     def _cache_alert(self, alert_id: str, *, queued: bool) -> None:
         """``queued``: Mongo has this alert, or an outbox row carries it there. The mark
@@ -323,9 +325,12 @@ class DurableStore:
                 "SELECT id, doc FROM recent_alerts WHERE queued = 0 ORDER BY created, id LIMIT ?",
                 (QUEUE_PAGE,),
             )
+            cutoff = self.clock.now() - self.hot_window - EVICT_SLACK
             for alert_id, doc in rows:
                 alert = Alert.model_validate_json(doc)
-                self._enqueue("alerts", "add_alert", alert.model_dump(mode="python"))
+                # a row from before the hot window is marked: a later start need not read it
+                label = COLD_ALERTS if alert.created_at < cutoff else "alerts"
+                self._enqueue(label, "add_alert", alert.model_dump(mode="python"))
                 self.localdb.execute_sync(
                     "UPDATE recent_alerts SET queued = 1 WHERE id = ?", (alert_id,)
                 )
@@ -427,14 +432,28 @@ class DurableStore:
         log.info("store.warmed", alerts=len(alerts), stories=len(stories), tickers=len(tickers))
 
     async def _replay_pending_into_hot(self) -> None:
-        rows = self.localdb.fetch_sync("SELECT id, op, doc FROM outbox ORDER BY id")
-        for _, op, doc in rows:
-            try:
-                await self._apply(self.hot, op, json.loads(doc), hot=True)
-            except Exception as exc:  # the hot copy is best effort; Mongo gets the row anyway
-                log.warning("store.hot_replay_failed", op=op, error=type(exc).__name__)
-        if rows:
-            log.info("store.outbox_pending", rows=len(rows))
+        """Pending writes are served from the hot store at once. Old cached alerts on
+        their way to Mongo (``COLD_ALERTS``) are older than the hot window: they stay in
+        the outbox and drain in their turn, so a long backlog of them costs nothing here
+        [D-02]. The rest is read in pages."""
+        last, total = 0, 0
+        while True:
+            rows = self.localdb.fetch_sync(
+                "SELECT id, op, doc FROM outbox WHERE id > ? AND collection != ?"
+                " ORDER BY id LIMIT ?",
+                (last, COLD_ALERTS, QUEUE_PAGE),
+            )
+            for row_id, op, doc in rows:
+                last = row_id
+                try:
+                    await self._apply(self.hot, op, json.loads(doc), hot=True)
+                except Exception as exc:  # the hot copy is best effort; Mongo gets the row anyway
+                    log.warning("store.hot_replay_failed", op=op, error=type(exc).__name__)
+            total += len(rows)
+            if len(rows) < QUEUE_PAGE:
+                break
+        if depth := self.outbox_depth():
+            log.info("store.outbox_pending", rows=depth, replayed=total)
 
     async def close(self) -> None:
         """One last bounded drain, then close Mongo. Pending rows stay in SQLite for the

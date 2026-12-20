@@ -206,6 +206,35 @@ def test_rebuild_dates_each_member_and_keeps_its_arm() -> None:
     assert fired == {tk: {(4, "down", 2)} for tk in ("NVDA", "AAPL", "MSFT")}
 
 
+def test_rebuild_puts_a_member_step_on_the_arm_its_row_names() -> None:
+    """A member's step goes on the arm its ``member joined`` line names, not on the arm
+    the ladder has reached when the row is read. Rows are read by creation time, so this
+    takes a row read after one that names a later arm (fix round 9, full reviewer)."""
+    from datetime import timedelta
+
+    from newsengine.scoring.gates import AlertGates
+    from tests.fakes.scenarios import CAL, DAY
+
+    paths = {"NVDA": [-4.2] * 6, "AAPL": [-3.6, -3.6, -3.6, -4.4, -4.4, -4.4], "MSFT": [-3.4] * 6}
+    rig = run_scenario(paths, T)
+    [group] = [r.alert for r in rig.new() if r.alert and r.alert.kind is AlertKind.MARKET_WIDE]
+    assert group.window_start is not None
+    later_arm = group.model_copy(
+        update={
+            "id": "al_other",
+            "created_at": group.created_at - timedelta(milliseconds=5),
+            "window_start": group.window_start - timedelta(minutes=30),
+            "gate_trace": [t.replace("NVDA arm=0", "NVDA arm=3") for t in group.gate_trace],
+        }
+    )
+    gates = AlertGates(rig.cfg, rig.gates.quiet, CAL, rig.clock)
+    gates.rebuild_from_alerts([later_arm, group], DAY)
+    lad = gates.ladders["NVDA"]
+    assert lad.arm == 3
+    assert lad.fired == {(4, "down", 0), (4, "down", 3)}
+    assert lad.alert_ids == {(4, "down", 0): group.id, (4, "down", 3): "al_other"}
+
+
 def test_rebuild_is_a_union_with_what_the_gates_hold() -> None:
     """A rebuild on the same day (Mongo recovery) never forgets a step the running gates
     fired, even when the stored rows given to it do not have it (fix round 8)."""

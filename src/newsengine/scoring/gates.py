@@ -238,7 +238,7 @@ class AlertGates:
         self.peer_cross: dict[str, tuple[int, datetime]] = {}
         self.keys: set[str] = set()
         self.alerts: dict[str, Alert] = {}
-        self._group_rows: list[Alert] = []  # market-wide rows of a rebuild in progress
+        self._group_rows: list[tuple[Alert, str]] = []  # undated group members of a rebuild
 
     def _roll(self, now: datetime) -> None:
         day = self.calendar.session_day(now)
@@ -458,9 +458,34 @@ class AlertGates:
             tk: lad.arm for tk, lad in self.ladders.items() if lad.arm and not _unused_floor(lad)
         }
         day = None if self.day is None else self.day.isoformat()
-        return IngestState(
-            key=ARMS_KEY, last_success=now, cursor=json.dumps({"day": day, "arms": arms})
+        # The date of each ticker's last reset goes with its counter: a reader that lost
+        # its local files can then tell a counter that a reset moved from one that was
+        # raised for unknown history, and does not carry the ended step onto it [O-51].
+        resets = (
+            {tk: at.isoformat() for tk, at in sorted(self.resets.items())}
+            if self.history_day == self.day
+            else {}
         )
+        return IngestState(
+            key=ARMS_KEY,
+            last_success=now,
+            cursor=json.dumps({"day": day, "arms": arms, "resets": resets}),
+        )
+
+    @staticmethod
+    def resets_from_record(rec: IngestState | None, session_day: date) -> dict[str, datetime]:
+        """The reset dates of ``arm_record``; none from a record made before they were kept."""
+        if rec is None or not rec.cursor:
+            return {}
+        try:
+            data = json.loads(rec.cursor)
+            if data.get("day") != session_day.isoformat():
+                return {}
+            return {
+                str(k): datetime.fromisoformat(v) for k, v in (data.get("resets") or {}).items()
+            }
+        except (ValueError, TypeError, AttributeError):
+            return {}
 
     @staticmethod
     def arms_from_record(rec: IngestState | None, session_day: date) -> dict[str, int]:
@@ -929,13 +954,25 @@ class AlertGates:
                 lad = self._lad(c.ticker)
                 alert.gate_trace.append(_joined(c.ticker, lad.arm, alert.created_at))
                 self._fire_ladder(lad, self.first_rung, d, alert.id)
-            elif joins := _joins(alert):  # rebuild: each member's step, on its own arm
-                for tk, (arm, _) in joins.items():  # a group only ever holds first steps
+            else:  # rebuild: each member's step, on its own arm
+                joins = _joins(alert)
+                # A row dates its members from the start when its maker's own join is in
+                # it (dated at creation, to Mongo's millisecond). Then a member without a
+                # line fired no step. In a row an earlier version made, such a member may
+                # have: it counts as delivered, on today's arm, never as re-armed.
+                dated = any(
+                    timedelta(0) <= at - alert.created_at < timedelta(milliseconds=1)
+                    for _, at in joins.values()
+                )
+                for tk in dict.fromkeys([*members, *joins]):  # a group only holds first steps
+                    if tk.upper() not in joins:
+                        if not dated:
+                            self._group_rows.append((alert, tk))
+                        continue
+                    arm = joins[tk.upper()][0]
                     lad = self._lad(tk)
                     lad.arm = max(lad.arm, arm)
                     self._fire_ladder(lad, self.first_rung, d, alert.id, arm)
-            else:
-                self._group_rows.append(alert)
         elif alert.ladder_level is not None and d is not None:
             lad = self._lad(alert.tickers[0])
             # rebuild from stored rows: the arm comes from the row [O-51]. Not from the
@@ -1023,8 +1060,13 @@ class AlertGates:
         recent = await store.alerts(since=now - STORY_REBUILD_LOOKBACK, limit=100_000)
         seen = {a.id for a in today}
         alerts = today + [a for a in recent if a.id not in seen and a.story_id is not None]
-        arms = self.arms_from_record(await store.get_ingest_state(ARMS_KEY), day)
-        self.rebuild_from_alerts(alerts, day, arms=arms)
+        rec = await store.get_ingest_state(ARMS_KEY)
+        if self.day == day:
+            # Mongo's reset dates join what a surviving local source (a snapshot, the
+            # running engine) holds for today. With every local source lost they are not
+            # used: that case is left as it was, for the owner to decide (PR #25 round 9).
+            self.merge_history(day, resets=self.resets_from_record(rec, day).items())
+        self.rebuild_from_alerts(alerts, day, arms=self.arms_from_record(rec, day))
         return len(alerts)
 
     def rebuild_from_alerts(
@@ -1080,10 +1122,9 @@ class AlertGates:
             lad.carried |= old.carried & lad.fired
             for step, alert_id in old.alert_ids.items():
                 lad.alert_ids.setdefault(step, alert_id)
-        for a in self._group_rows:  # made before joins were dated: all on today's arm
-            for tk in a.members or a.tickers:
-                assert a.direction is not None
-                self._fire_ladder(self._lad(tk), self.first_rung, a.direction.value, a.id)
+        for a, tk in self._group_rows:  # joined before joins were dated: on today's arm
+            assert a.direction is not None
+            self._fire_ladder(self._lad(tk), self.first_rung, a.direction.value, a.id)
         self._group_rows = []
         for tk in list(self.ladders):
             self.carry_live_steps(tk)

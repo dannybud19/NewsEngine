@@ -1138,6 +1138,30 @@ class Engine:
                 and c.ladder_level <= held
             ):
                 continue  # this step may already have alerted before the loss [D-24]
+            unknown = bool(self.gates.standing.get(ticker))
+            if (
+                unknown
+                and c.kind is AlertKind.PRICE_ONLY
+                and (c.ladder_level or 0) >= self.gates.first_rung
+            ):
+                # Another step while the ticker is held (a higher one, or one on the other
+                # side reached without a quote under the re-arm level): what alerted before
+                # the loss is still unknown, so it is held too, never pushed under a new id.
+                d = "up" if (c.move_day or 0) > 0 else "down"
+                self.gates.merge_history(
+                    self.calendar.session_day(now),
+                    holds=[(ticker, d, c.ladder_level or 0, ps.observed_at or now)],
+                )
+                self._save_history()
+                log.warning(
+                    "engine.initial_move_held",
+                    ticker=ticker,
+                    step=c.ladder_level,
+                    move=round(c.move_day or 0.0, 3),
+                    reason="another step of a held ticker; may already have alerted",
+                    until="Mongo returns with its alert, or a live quote under the re-arm level",
+                )
+                continue
             if is_backfill:
                 c = c.with_(is_backfill=True)
             if divert is not None and divert(c):

@@ -277,10 +277,12 @@ async def test_older_snapshot_hold_cannot_let_a_higher_step_repeat(
     tmp_path: Path, day: datetime
 ) -> None:
     """Mongo is down with nothing local and NVDA stands at +4.5%: the 4% step is held and
-    the snapshot is saved. The move then reaches +7.5% and the 7% step alerts. The older
-    snapshot is put back and ``local.sqlite3`` is lost. The snapshot's hold at 4% says
-    nothing about what was sent after it, so the first live quote is judged afresh: the
-    7% step is held, not pushed a second time, also after Mongo returns without a row."""
+    the snapshot is saved. The move then reaches +7.5%: the same standing move, so the
+    hold goes up to the 7% step and nothing is pushed (fix round 9; until then this test
+    expected the 7% step to alert here). The older snapshot is put back and
+    ``local.sqlite3`` is lost. The snapshot's hold at 4% says nothing about what happened
+    after it, so the first live quote is judged afresh: the 7% step is held, not pushed,
+    also after Mongo returns without a row."""
     clock = FakeClock(day)
     market = market_at(clock, day, 4.5)
     market.set_move("NVDA", day + 4 * MIN, 7.5)
@@ -294,8 +296,8 @@ async def test_older_snapshot_hold_cannot_let_a_higher_step_repeat(
         await box.eng.save_snapshot()
         shutil.copy(box.state / SNAPSHOT_FILE, tmp_path / "old.json")
         await clock.run_until(day + 8 * MIN)
-        [push] = new_alerts(await box.events())
-        assert push.payload["ladder_level"] == 7
+        assert new_alerts(await box.events()) == []
+        assert (await box.eng.health())["held_moves"] == {"NVDA": 7}
         await box.stop()
         shutil.copy(tmp_path / "old.json", box.state / SNAPSHOT_FILE)
         box.lose_sqlite()
@@ -305,7 +307,7 @@ async def test_older_snapshot_hold_cannot_let_a_higher_step_repeat(
         fake.down = False
         await clock.run_until(day + 17 * MIN)
         assert await box.store.ping() and box.store.outbox_depth() == box.store.dead == 0
-        assert new_alerts(await box.events()) == [push]
+        assert new_alerts(await box.events()) == []
         assert (await box.eng.health())["held_moves"] == {"NVDA": 7}
     finally:
         await box.stop()

@@ -40,9 +40,10 @@ KEPT = [(True, True), (False, True), (True, False)]
 def spread(*axes: list[Any], fast: int = 0, keep: Any = ()) -> list[Any]:
     """The full product of ``axes``. The fast suite keeps a diagonal through it: case ``t``
     takes value ``t`` of every axis, wrapping round the short ones, for ``fast`` cases
-    (default: the longest axis). ``make check`` holds one or a few cases per rule; the
-    whole product runs in ``make check-all`` (fix round 8). ``keep`` names further cases
-    (by their values) that stay fast: the ones that alone catch a fix."""
+    (default: the longest axis). ``make check`` holds a few cases per rule, with every
+    recovery moment among them (fix round 9); the whole product runs in
+    ``make check-all``. ``keep`` names further cases (by their values) that stay fast:
+    the ones that alone catch a fix."""
     count = fast or max(len(axis) for axis in axes)
     diagonal = {tuple(t % len(axis) for axis in axes) for t in range(count)}
     out = []
@@ -70,7 +71,7 @@ async def restart(box: Box, how: str) -> None:
 # ------------------------------------------------- finding 1: an observed reset survives
 @pytest.mark.parametrize(
     ("recover_s", "how"),
-    spread([180, 330, 490, 605, 620, 650, 700, 760, 840], HOW_NAMES, fast=3),
+    spread([180, 330, 490, 605, 620, 650, 700, 760, 840], HOW_NAMES),
 )
 async def test_observed_reset_survives_recovery_at_any_moment(
     tmp_path: Path, recover_s: int, how: str

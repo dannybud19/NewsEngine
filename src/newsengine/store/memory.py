@@ -29,6 +29,8 @@ from newsengine.models import (
 from newsengine.store.base import AGE_FIELD, FOREVER_FIELDS, TICK_TTL_DAYS, TIER_FIELD
 from newsengine.store.vectors import rank_by_cosine
 
+MEMBER_JOINED = "member joined "  # trace line of a market-wide alert (scoring.gates)
+
 
 def _copy[M: BaseModel](m: M) -> M:
     return m.model_copy(deep=True)
@@ -184,6 +186,11 @@ class InMemoryStore:
 
     # ------------------------------------------------------------ alerts and digests
     async def add_alert(self, a: Alert) -> bool:
+        return self._add_alert(a, own=False)
+
+    def _add_alert(self, a: Alert, *, own: bool) -> bool:
+        """``own``: the caller made ``a`` for this store and keeps no reference to it, so
+        it is stored as it is (the copy is most of the cost of loading a large cache)."""
         key = a.dedupe_key
         if key in self._alert_keys or a.id in self._alerts:
             return False
@@ -192,7 +199,7 @@ class InMemoryStore:
             return False
         # an evicted row coming back (read back from Mongo) takes its key over again
         self._retired_keys.pop(key, None)
-        self._alerts[a.id] = _copy(a)
+        self._alerts[a.id] = a if own else _copy(a)
         self._alert_keys[key] = a.id
         return True
 
@@ -201,17 +208,50 @@ class InMemoryStore:
         row = self._alerts.get(alert_id)
         return _copy(row) if row is not None else None
 
-    async def restore_alert(self, a: Alert) -> bool:
+    async def restore_alert(self, a: Alert, *, own: bool = False) -> bool:
         """Combine restart copies by ID. Keep the newest content and earliest delivery
-        per channel, including marks missing from a subsequent reason patch [O-67]."""
+        per channel, including marks missing from a subsequent reason patch [O-67].
+
+        Copies of one alert can disagree without one being newer (an outbox row written
+        before members joined in the same poll, the cache row after). What any copy says
+        was delivered stays: the members and their dated joins are the union [D-24]."""
         current = self._alerts.get(a.id)
         if current is None:
-            return await self.add_alert(a)
-        if a.updated_at > current.updated_at:
+            return self._add_alert(a, own=own)
+        newer, older = (a, current) if a.updated_at > current.updated_at else (current, a)
+        joined = self._join_copies(newer, older)
+        if joined is not None:
+            self._merge_delivery(joined, a)
+            await self.update_alert(joined)
+        elif newer is a:
             await self.update_alert(a)
         else:
             self._merge_delivery(current, a)
         return False
+
+    @staticmethod
+    def _join_copies(newer: Alert, older: Alert) -> Alert | None:
+        """``newer`` with the members and ``member joined`` lines only ``older`` has; None
+        when it lacks nothing, or when the two are not copies of one alert."""
+        if abs(newer.created_at - older.created_at) >= timedelta(milliseconds=1):
+            return None  # the id was made again: another alert (fix round 8)
+        tickers = list(dict.fromkeys([*newer.tickers, *older.tickers]))
+        members = list(dict.fromkeys([*newer.members, *older.members]))
+        lines = [
+            ln
+            for ln in older.gate_trace
+            if ln.startswith(MEMBER_JOINED) and ln not in newer.gate_trace
+        ]
+        if tickers == newer.tickers and members == newer.members and not lines:
+            return None
+        return newer.model_copy(
+            deep=True,
+            update={
+                "tickers": tickers,
+                "members": members,
+                "gate_trace": [*newer.gate_trace, *lines],
+            },
+        )
 
     @staticmethod
     def _merge_delivery(target: Alert, other: Alert) -> None:

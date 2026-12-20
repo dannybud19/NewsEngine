@@ -88,15 +88,17 @@ async def test_r8_1_snapshot_between_two_steps(tmp_path: Path, day: datetime) ->
         market.set_move("NVDA", again + 5 * MIN, 7.8)
         await box.start()
         await clock.run_until(again + 10 * MIN)
-        await watch.check()
+        # Fix round 9: the engine restarted without the 7% alert in any local source and
+        # holds the move at the 4% step [D-24]. While its history is unknown the rise to
+        # the 7% step is the same standing move, so it is held too and never pushed again
+        # (until round 9 this test expected a third push under a new id).
+        assert await watch.check() == first
+        assert (await box.eng.health())["held_moves"] == {"NVDA": 7}
         fake.down = False
         await clock.run_until(again + 16 * MIN)
-        # No id twice and no Mongo row rewritten (``Watch``). The engine restarted without
-        # the 7% alert in any local source, so it holds the standing move at the 4% step
-        # [D-24] and may alert the 7% step once more, under an id of its own.
-        pushes = await watch.settled()
-        assert pushes[:2] == first and len(pushes) == 3
-        assert pushes[2].payload["ladder_level"] == 7
+        assert await watch.settled() == first
+        assert len(await remote_on(fake).alerts()) == 2
+        assert (await box.eng.health())["held_moves"] == {}
     finally:
         await box.stop()
 
