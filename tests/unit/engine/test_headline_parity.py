@@ -15,6 +15,7 @@ import pytest
 
 from newsengine.clock import FakeClock
 from newsengine.config import TickerConfig
+from newsengine.models import NewsItem
 from newsengine.scoring.enrich import EnrichmentTrigger
 from tests.fakes.market import FakeMarket, bus_events, engine_settings, make_engine
 from tests.fakes.prices import et, quote
@@ -497,6 +498,24 @@ SNIPPETS.extend(
 )
 
 
+def conflicting_terms():
+    for n in range(40, 65):
+        for left, right in [
+            ("USD", "EUR"),
+            ("GBP", "CAD"),
+            ("US$", "A$"),
+            ("JPY", "CNY"),
+            ("INR", "CHF"),
+        ]:
+            yield (f"Offer in {left}: {n} billion", f"Offer in {right}: {n} billion")
+        for unit in ("ADS", "unit", "bond", "warrant", "preferred share"):
+            yield (f"${n} for each share", f"${n} for each {unit}")
+        for basis in ("market value", "net assets", "closing price", "NAV", "opening price"):
+            yield (f"{n}% premium to book value", f"{n}% premium to {basis}")
+        for suffix in ("for debt", "for cash", "for stock", "for shares", "for fees"):
+            yield (f"${n} billion", f"${n} billion and ${n} billion {suffix}")
+
+
 def deal_sequence(seed):
     """A separate generator using reviewer A's seed range and snippet examples."""
     rng = random.Random(seed)
@@ -598,6 +617,7 @@ async def outcome(
     gap=None,
     snippets=None,
     enrichment_count=1,
+    poller=False,
 ):
     symbols, first, second = pair
     if reverse:
@@ -655,6 +675,17 @@ async def outcome(
                 seen_after=delay,
                 snippet=snippets[pair[1:].index(title)] if snippets else None,
             )
+            if poller:
+                item = NewsItem(
+                    provider="massive_news",
+                    url=f"https://{outlet}.com/deal",
+                    headline=title,
+                    snippet=article.snippet,
+                    published_at=clock.now(),
+                    first_seen_at=clock.now(),
+                    tickers=tuple(tickers),
+                )
+                [article] = await engine.news_poller.ingest([item])
             ids[article.id] = title
             await engine.on_news([article])
             types.append([engine.clusterer._type(article.id, ticker) for ticker in tickers])
@@ -665,6 +696,7 @@ async def outcome(
         "stories": [s.model_dump(mode="json") for s in engine.clusterer.stories()],
         "alerts": [a.model_dump(mode="json") for a in await engine.store.alerts()],
         "pushes": [e.payload for e in await bus_events(engine, "alert")],
+        "deliveries": await deliveries(engine),
         "digest": [item.model_dump(mode="json") for item in digest.items],
     }
     await engine.stop()
@@ -700,9 +732,7 @@ async def test_only_date_years_are_ignored(reverse, price, snippets):
         assert len(result["stories"]) == 2 and not result["pushes"]
         return
     [story] = result["stories"]
-    assert story["corroboration"] == "confirmed"
-    [push] = result["pushes"]
-    assert push["kind"] == "critical_news"
+    assert_identity_only(story, result)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -717,9 +747,7 @@ async def test_price_in_title_matches_price_in_snippet(reverse, amount):
     assert len(conflict["stories"]) == 2 and not conflict["pushes"]
     result = await outcome(pair, reverse, snippets=("Closes in 2027.", snippets[1]))
     [story] = result["stories"]
-    assert story["corroboration"] == "confirmed"
-    [push] = result["pushes"]
-    assert push["kind"] == "critical_news"
+    assert_identity_only(story, result)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -731,7 +759,15 @@ async def test_non_price_title_context(reverse, suffix):
         assert len(result["stories"]) == 2 and not result["pushes"]
         result = await outcome((symbols, active + suffix, passive + suffix), reverse)
     [story] = result["stories"]
-    assert story["corroboration"] == "confirmed"
+    assert_identity_only(story, result)
+
+
+def assert_identity_only(story, result):
+    assert not result["pushes"]
+    assert story["corroboration"] == "single_source"
+    assert len(story["outlets"]) == story["tier1_outlets_30m"] == 1
+    assert len(story["article_ids"]) == len(story["sources"]) == 2
+    assert len(result["digest"]) == len(result["alerts"]) == 1
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -739,9 +775,7 @@ async def test_non_price_title_context(reverse, suffix):
 async def test_single_word_role_matches(pair, reverse):
     result = await outcome(pair, reverse)
     [story] = result["stories"]
-    assert story["corroboration"] == "confirmed"
-    assert len(story["article_ids"]) == 2
-    assert [p["kind"] for p in result["pushes"]] == (["critical_news"] if pair[0] == "NVDA" else [])
+    assert_identity_only(story, result)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -791,7 +825,7 @@ async def test_unconfigured_party_follows_ordinary_match(pair, reverse):
         [story] = result["stories"]
         assert len(story["article_ids"]) == 2
         assert story["event_type"] == "ma_acquirer"
-        assert story["corroboration"] == "confirmed"
+        assert_identity_only(story, result)
     assert not result["pushes"]
 
 
@@ -896,6 +930,34 @@ async def test_third_report_preserves_ordinary_confirmation(pair, titles, links,
             assert len(result["digest"]) == 2
 
 
+@pytest.mark.parametrize(
+    "titles,order",
+    [
+        ((BUY, PASSIVE_40, PASSIVE_70), (0, 2, 1)),
+        ((BUY, PASSIVE_40, PASSIVE_70), (2, 0, 1)),
+        (
+            (
+                "Nvidia agrees to be acquired by Microsoft",
+                BUY,
+                "Nvidia to be bought by Microsoft for $500 billion",
+            ),
+            (1, 2, 0),
+        ),
+        *[
+            (
+                (BUY + " for $500 billion", f"Nvidia agrees to be acquired by {buyer}", BUY),
+                (1, 2, 0),
+            )
+            for buyer in ("Microsoft", "MSFT")
+        ],
+    ],
+)
+async def test_five_previously_allowed_extra_pushes_are_silent(titles, order):
+    symbols = "MSFT NVDA" if titles[2] == BUY else "NVDA"
+    result = await outcome((symbols, *titles[:2]), False, triple=titles, order=order)
+    assert result["deliveries"] == []
+
+
 @pytest.mark.parametrize("pair,titles,links", TRIPLES[1:3])
 async def test_already_pushed_takeover_keeps_one_interrupt_after_separation(pair, titles, links):
     result = await outcome(pair, False, triple=titles, order=(1, 0, 2), middle="wsj")
@@ -914,7 +976,7 @@ async def test_enriched_takeover_keeps_both_major_outlets(local):
         triple=titles,
         order=(1, 0, 2),
         enrich=True,
-        enrichment_count=2 if local == BUY else 1,
+        enrichment_count=2,
     )
     if local == BUY:
         # Main enriches the unpriced story first and leaves Reuters alone.
@@ -923,10 +985,10 @@ async def test_enriched_takeover_keeps_both_major_outlets(local):
             sorted(src["headline"] for src in s["sources"]) for s in result["stories"]
         ) == sorted([[PASSIVE_40], sorted(titles[1:])])
         return
-    [push] = result["pushes"]
-    assert push["kind"] == "critical_news"
+    assert not result["pushes"]
     [confirmed] = result["stories"]
-    assert confirmed["corroboration"] == "confirmed"
+    assert confirmed["corroboration"] == "multi_source"
+    assert confirmed["tier1_outlets_30m"] == 1
     assert len(confirmed["article_ids"]) == 3
     assert {s["headline"] for s in confirmed["sources"]} == set(titles)
 
@@ -987,7 +1049,7 @@ def compare_three(before, result, titles, links):
             remaining_pushes.remove(push)
         for item in digest:
             remaining_digest.remove(item)
-        assert len(pushes) >= len(old_pushes)
+        assert len(pushes) == len(old_pushes)
         for push in pushes:
             assert push["tickers"] == [story["ticker"]]
             assert push["kind"] == "critical_news"
@@ -1005,18 +1067,17 @@ def compare_three(before, result, titles, links):
             for a, b in permutations(originals)
         )
         joined += 1
-        assert (story["corroboration"] == "confirmed") >= confirmed
+        if story["event_type"] == "earnings":
+            assert (story["corroboration"] == "confirmed") >= confirmed
+            assert story["corroboration"] in ("multi_source", "confirmed")
+        else:
+            assert (story["corroboration"] == "confirmed") == bool(confirmed)
+            assert story["tier1_outlets_30m"] <= max(s["tier1_outlets_30m"] for s in originals)
         assert len(pushes) <= 1
-        if pushes and not old_pushes and confirmed:
-            # A mixed-voice story can retain the seed's novelty instead of
-            # being scored as a follow-up. Require a direct allowlisted
-            # connection for every headline contributing to that push.
-            linked = {titles[i] for link in links for i in link}
-            assert set(story["titles"]) <= linked
         assert 0 <= len(old_digest) - len(digest) <= 1
     assert len(before["stories"]) - len(result["stories"]) == joined
     assert not remaining_pushes and not remaining_digest
-    assert len(result["pushes"]) >= len(before["pushes"])
+    assert len(result["pushes"]) == len(before["pushes"])
     assert 0 <= len(before["digest"]) - len(result["digest"]) <= joined
 
 
@@ -1027,6 +1088,126 @@ def compare_exact(before, result):
             assert row.pop("prev_close_price") == 100
             assert row.pop("move_prev_close_pct") == 0
     assert before == result
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "snippets",
+    [
+        *list(conflicting_terms())[100:120:5],
+        ("forty billion dollars", "seventy billion dollars"),
+        ("$45 billion and $45 billion", "$45 billion and $45 billion"),
+    ],
+)
+async def test_conflicting_offer_through_poller(snippets, reverse):
+    result = await outcome(OFFER_PAIR, reverse, snippets=snippets, poller=True)
+    assert not result["pushes"]
+    assert all(s["corroboration"] == "single_source" for s in result["stories"])
+    if any(c.isdigit() for c in snippets[0]):
+        assert len(result["stories"]) == 2
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("unit", ["billion dollars", "dollars a share"])
+async def test_conflicting_written_offers(unit, reverse):
+    pair = ("NVDA", "Consortium to buy Nvidia", "Nvidia to be acquired by Consortium")
+    snippets = (f"Offer of forty {unit}.", f"Offer of seventy {unit}.")
+    result = await outcome(pair, reverse, snippets=snippets, poller=True)
+    assert not result["pushes"]
+    assert all(s["corroboration"] == "single_source" for s in result["stories"])
+
+
+async def deliveries(engine):
+    events = await bus_events(engine, "alert", "alert_deferred")
+    return [
+        [
+            event.type,
+            event.ts.isoformat(),
+            row["tickers"],
+            row["created_at"],
+            row["kind"],
+            row["priority"],
+            row["tier"],
+            row["deferred"],
+            row["corroboration"],
+            row["reason"],
+            row["sources"],
+        ]
+        for event in events
+        for row in (event.payload,)
+    ]
+
+
+async def moving_deal(seed, *, wake=False, reversals=False, two_wakes=False):
+    """Tied or separate report times, held steps, early moves and quiet hours."""
+    rng = random.Random(seed)
+    clock = FakeClock(et(2026, 12, 16, rng.choice([10, 10, 14]), 0))
+    engine = make_engine(clock, FakeMarket(clock))
+    await engine.start(run_children=False)
+
+    async def poll(price):
+        now = clock.now()
+        close = engine.book.expected_close(engine.calendar.session_day(now)).date()
+        q = quote(price, now, pc=100, pc_date=close, ticker="NVDA")
+        engine.book.update(q)
+        await engine.on_price_quotes([q], now)
+        clock.advance(60)
+
+    await poll(100)
+    first = clock.now()
+    titles = [BUY, "Nvidia agrees to be acquired by Microsoft"]
+    if rng.choice([True, False]):
+        titles.reverse()
+    titles.append(
+        rng.choice(
+            [
+                "Microsoft to buy Nvidia",
+                "Nvidia to be bought by Microsoft",
+                "Nvidia to be acquired by Microsoft, sources say",
+                "Microsoft agrees to buy Nvidia for $40 billion",
+            ]
+        )
+    )
+    same_time = rng.choice([False, True])
+    prices = [100, 102, 102.8, 104.5, 96, 97, 92.5] if reversals else [100, 102, 104.5]
+    pre = rng.choice(prices)
+    post = rng.choice([*prices, 107.5])
+    for index, (title, price) in enumerate(zip(titles, (pre, post, post), strict=True)):
+        if (wake and index == 2) or (two_wakes and index > 0):
+            await engine.build_digest("wake")
+        outlet = rng.choice(["reuters", "bloomberg", "wsj", "local", "prnewswire"])
+        article = make_article(title, "NVDA", first if same_time else clock.now(), outlet=outlet)
+        await engine.on_news([article])
+        for _ in range(rng.randint(1, 3)):
+            await poll(price)
+    result = await deliveries(engine)
+    await engine.stop()
+    return result
+
+
+@pytest.mark.parametrize("seed", [29, 35, 70, 240, 269, 285, 375, 410, 418])
+async def test_wake_covers_both_ordinary_deal_reports(seed):
+    assert await moving_deal(seed, wake=True) == []
+
+
+@pytest.mark.parametrize("seed", [172981, 173042])
+async def test_second_wake_preserves_later_deal_reports_step(seed):
+    assert await moving_deal(seed, two_wakes=True, reversals=True) == []
+
+
+async def test_wake_preserves_second_reports_seven_percent_step():
+    # The first story pushed on the drop. Main digested the second at -7.5%.
+    # A reversal to +7.5% has not climbed above that story's digest baseline.
+    [push] = await moving_deal(173253, wake=True, reversals=True)
+    assert (push[0], push[1], push[5], push[9]) == ("alert", "2026-12-16T15:02:00+00:00", 2, BUY)
+
+
+async def test_joined_deal_preserves_two_independent_moves():
+    events = await moving_deal(2)
+    assert [(e[0], e[1], e[5], e[9]) for e in events] == [
+        ("alert", "2026-12-16T15:05:00+00:00", 2, BUY),
+        ("alert", "2026-12-16T15:05:00+00:00", 1, "Nvidia agrees to be acquired by Microsoft"),
+    ]
 
 
 async def differential(record, compare):
@@ -1055,7 +1236,7 @@ async def differential(record, compare):
             if len(result["stories"]) < len(before["stories"]):
                 joins += 1
                 [story] = result["stories"]
-                assert story["corroboration"] == "confirmed", key
+                assert_identity_only(story, result)
                 # Validate the generated evidence independently of the matcher.
                 _, active, passive = pair
                 assert active.partition(" for ")[2] == passive.partition(" for ")[2], key
@@ -1068,6 +1249,44 @@ async def differential(record, compare):
                     if snippet and not snippet.startswith(("Expected to close", "Completion by")):
                         assert snippets[0] == snippets[1], key
     print(joins, "joins in 1200 deal sequences,", pushes, "baseline pushes retained")
+    for seed in range(500):
+        results[f"move-{seed}"] = {"deliveries": await moving_deal(seed)}
+        results[f"wake-{seed}"] = {"deliveries": await moving_deal(seed, wake=True)}
+    for seed in range(172929, 174929):
+        results[f"reversal-{seed}"] = {
+            "deliveries": await moving_deal(seed, wake=bool(seed % 2), reversals=True)
+        }
+        results[f"two-wakes-{seed}"] = {
+            "deliveries": await moving_deal(seed, two_wakes=True, reversals=True)
+        }
+    for seed in range(981000, 981600):
+        rng = random.Random(seed)
+        pair, reverse, snippets = deal_sequence(seed)
+        results[f"fresh-pair-{seed}"] = await outcome(pair, reverse, snippets=snippets)
+        symbols, active, passive = rng.choice([OFFER_PAIR, SINGLE[0], ("NVDA", BID, PASSIVE_40)])
+        third = rng.choice(
+            [
+                "Microsoft agrees to acquire Nvidia",
+                "Nvidia to be bought by Microsoft",
+                "Nvidia to be bought by Microsoft for $40 billion",
+                "Microsoft to acquire AMD",
+                "Consortium agrees to buy Nvidia",
+                "Nvidia agrees to be acquired by Consortium",
+            ]
+        )
+        results[f"fresh-triple-{seed}"] = await outcome(
+            (symbols, active, passive),
+            False,
+            triple=(active, passive, third),
+            order=rng.choice(ORDERS),
+            middle=rng.choice(["wsj", "local"]),
+        )
+    for reverse in (False, True):
+        for unit in ("billion dollars", "dollars a share"):
+            terms = (f"Offer of forty {unit}.", f"Offer of seventy {unit}.")
+            results[f"written-{reverse}-{unit}"] = await outcome(
+                SINGLE[0], reverse, snippets=terms, poller=True
+            )
     for pair in [*SINGLE, *EARNINGS_GRID]:
         for reverse in (False, True):
             key = json.dumps(["generated", pair, reverse])
@@ -1080,10 +1299,20 @@ async def differential(record, compare):
                 assert len(before["stories"]) == 2, key
                 assert before["types"] == result["types"], key
                 [story] = result["stories"]
-                assert story["corroboration"] == "confirmed", key
+                assert story["corroboration"] == (
+                    "confirmed" if story["event_type"] == "earnings" else "single_source"
+                ), key
                 assert len(story["article_ids"]) == 2, key
             else:
                 compare_exact(before, result)
+    for terms in conflicting_terms():
+        for reverse in (False, True):
+            key = json.dumps(["poller", reverse, terms])
+            result = await outcome(OFFER_PAIR, reverse, snippets=terms, poller=True)
+            results[key] = result
+            if compare:
+                assert not result["pushes"] and len(result["stories"]) == 2
+                compare_exact(baseline[key], result)
     for pair, snippets in SNIPPETS:
         for reverse in (False, True):
             key = json.dumps([pair, reverse, snippets])
@@ -1109,7 +1338,9 @@ async def differential(record, compare):
                     for story in result["stories"]:
                         assert story["event_type"] == roles[story["ticker"]], key
                         assert len(story["article_ids"]) == 2, key
-                        assert story["corroboration"] == "confirmed", key
+                        assert story["corroboration"] == (
+                            "confirmed" if story["event_type"] == "earnings" else "single_source"
+                        ), key
                     print(MERGES[pair], reverse)
                 else:
                     compare_exact(before, result)
@@ -1136,7 +1367,13 @@ async def differential(record, compare):
         record.write_text(json.dumps(results, sort_keys=True))
     else:
         assert baseline.keys() == results.keys()
-        assert not failures, failures
+        differences = [
+            key
+            for key, result in results.items()
+            if result["deliveries"] != baseline[key]["deliveries"]
+        ]
+        assert not differences, (len(differences), differences[:10])
+        assert not failures, (len(failures), failures[:3])
     print(len(results), "engine cases")
 
 

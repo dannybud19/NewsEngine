@@ -32,32 +32,28 @@ _YEAR = re.compile(
 )
 
 
-# Keep unknown currency and unit words verbatim. Split at sentence and
-# offer boundaries, never between a number and its unit. Ambiguous extra
-# wording can decline a join but cannot equate two different units.
-# "of" alone is not a boundary: keep the basis of "90% of net asset value".
-_BOUNDARY = re.compile(
-    r"[;:!?]|(?<!\b[a-z])\.(?!\d)|,(?!\d)|\b(?:for|is|was|at|worth|offers?|bid|valued|"
-    r"and|or|after|before|with|from|to|on|will|would|premium|deal)(?: of)?\b"
-)
-
-
 _FIGURE = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
 
 
-def deal_numbers(title: str, snippet: str | None) -> set[str] | None:
-    """Keep literal terms. None means that one phrase contains several figures."""
-    expressions = set()
-    for text in (title, snippet or ""):
-        normalized = " ".join(text.casefold().split())
-        prices = _YEAR.sub(";", normalized)
-        for phrase in _BOUNDARY.split(prices):
-            figures = _FIGURE.findall(phrase)
-            if len(figures) > 1:
-                return None
-            if figures:
-                expressions.add(phrase.strip())
-    return expressions
+def deal_numbers(title: str, snippet: str | None) -> tuple[str, ...] | None:
+    """One literal expression or none. Any second figure, even a repeat, vetoes the join."""
+    title = " ".join(title.split())
+    # Strip only the matched parties and verb, never punctuation
+    # or words inside the terms. Preserve digits in company names.
+    parties = re.split(r"(?i: for |[,;] )", title, maxsplit=1)[0]
+    if _DEAL.fullmatch(parties) and not _FIGURE.search(parties):
+        title = title[len(parties) :].casefold().removeprefix(" for ").lstrip(",; ")
+    expressions: list[str] = []
+    for field in (title, snippet or ""):
+        text = " ".join(field.casefold().split())
+        text = _YEAR.sub("", text).removesuffix(".").strip()
+        figures = _FIGURE.findall(text)
+        if not figures:
+            continue
+        if len(figures) > 1 or expressions:
+            return None
+        expressions.append(text.removeprefix("the offer is "))
+    return tuple(expressions)
 
 
 def company_ids(aliases: dict[str, list[str]]) -> dict[str, str]:

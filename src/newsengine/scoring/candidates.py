@@ -79,6 +79,8 @@ class AlertCandidate:
     prev_close_price: float | None = None
     move_prev_close: float | None = None
     trace: tuple[str, ...] = field(default_factory=tuple)
+    # O-64(c) groups the stored deal, while gates see the ordinary story_id.
+    deal_id: str | None = None
 
     @property
     def is_critical_confirmed(self) -> bool:

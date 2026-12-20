@@ -129,9 +129,13 @@ def test_literal_offer_expressions() -> None:
     ) != deal_numbers(
         "Nvidia to be acquired by Microsoft", "The offer is $69   BILLION. Shares rose 5%."
     )
-    assert deal_numbers("Expected to close by 2028", "Premium of 3.2 percent") == {"3.2 percent"}
+    assert deal_numbers("Expected to close by 2028", "Premium of 3.2 percent") == (
+        "premium of 3.2 percent",
+    )
     assert deal_numbers("Shares rose 5%", None) == deal_numbers("", "SHARES   ROSE 5%.")
-    assert deal_numbers("Closes in 2027", "Closing in June 2028") == set()
+    assert deal_numbers("Closes in 2027", "Closing in June 2028") == ()
+    assert deal_numbers("Microsoft to buy Nvidia for $45", "The offer is $45.") is None
+    assert deal_numbers("Microsoft to buy Nvidia", "$45 per share plus $45 per share") is None
     for amount in ("USD 45 billion", "$45 per share", "45 yen", "45 per preferred share"):
         assert deal_numbers(f"Microsoft to buy Nvidia for {amount}", None) == deal_numbers(
             "Nvidia to be acquired by Microsoft", f"The offer is {amount.upper()}."

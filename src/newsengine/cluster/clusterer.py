@@ -109,6 +109,10 @@ class _Live:
     vec_sum: np.ndarray | None = None
     salient: set[str] = field(default_factory=set)
 
+    @property
+    def joined_deal(self) -> bool:
+        return bool(self.relaxed_ids) and self.story.event_type is not EventType.EARNINGS
+
 
 @dataclass
 class _Touched:
@@ -185,6 +189,40 @@ class Clusterer:
             out = [s for s in out if s.ticker == ticker]
         return [s.model_copy(deep=True) for s in sorted(out, key=lambda s: (s.first_seen, s.id))]
 
+    def scoring_stories(self, ticker: str) -> tuple[list[Story], dict[str, str]]:
+        """Use ordinary story IDs, windows and headlines until the delivery decision."""
+        stories = []
+        identities = {}
+        for lv in self._ticker_stories(ticker):
+            parts = self._ordinary_parts(lv) if lv.joined_deal else []
+            if not parts:
+                stories.append(lv.story.model_copy(deep=True))
+                continue
+            for part in parts:
+                stories.append(part.story)
+                identities[part.story.id] = lv.story.id
+        return sorted(stories, key=lambda s: (s.first_seen, s.id)), identities
+
+    def scoring_story(self, story_id: str) -> Story | None:
+        """Resolve the original headline and articles for delayed composition."""
+        owner = self._owner(story_id)
+        if owner is None:
+            return None
+        if not owner.joined_deal:
+            return owner.story.model_copy(deep=True)
+        return next((p.story for p in self._ordinary_parts(owner) if p.story.id == story_id), None)
+
+    def _owner(self, story_id: str) -> _Live | None:
+        """Resolve an ordinary enrichment or price lookup to its one stored deal."""
+        if story_id in self._stories:
+            return self._stories[story_id]
+        for lv in self._stories.values():
+            if lv.joined_deal:
+                seed = next(mid for mid in lv.story.article_ids if mid in lv.relaxed_ids)
+                if _story_id(lv.story.ticker, seed) == story_id:
+                    return lv
+        return None
+
     # ------------------------------------------------------------ public API
     async def ingest(self, articles: Iterable[Article]) -> list[StoryUpdate]:
         """Cluster one batch of new relevant articles; persist articles and stories."""
@@ -221,7 +259,7 @@ class Clusterer:
         the matching layers: the enricher searched for this story, so its results belong to
         it. Outlet stats are rebuilt through ``count_outlets()`` as for any member [O-23].
         Articles already known are ignored. Returns the story update (empty if unknown)."""
-        lv = self._stories.get(story_id)
+        lv = self._owner(story_id)
         if lv is None:
             return []
         touched: dict[str, _Touched] = {}
@@ -238,17 +276,22 @@ class Clusterer:
             self._features[a.id] = Features.of_article(a)
             if lv.relaxed_ids and not self._relaxes(a, lv):
                 await self._separate(lv, touched)
-            self._join(lv, a, touched, layer="enrich")
+                lv = self._stories[story_id]
+            self._join(lv, a, touched, layer="enrich", secondary=story_id != lv.story.id)
             await self.store.upsert_article(a)
         return await self._finish(touched)
 
     async def set_first_seen_price(self, story_id: str, price: float | None) -> Story | None:
         """Set ``first_seen_price`` on a live story (the engine resolves it from the price
         history, O-35) and persist it. Returns a copy of the story, or None if unknown."""
-        lv = self._stories.get(story_id)
+        lv = self._owner(story_id)
         if lv is None:
             return None
-        if lv.story.first_seen_price != price:
+        if story_id != lv.story.id:
+            if lv.story.deal_peer_price != price:
+                lv.story.deal_peer_price = price
+                await self.store.upsert_story(lv.story)
+        elif lv.story.first_seen_price != price:
             lv.story.first_seen_price = price
             await self.store.upsert_story(lv.story)
         return lv.story.model_copy(deep=True)
@@ -564,13 +607,12 @@ class Clusterer:
         self, a: Article, ticker: str, now: datetime, touched: dict[str, _Touched]
     ) -> None:
         stories = self._ticker_stories(ticker)
-        # If a new report cannot join the whole story, let all three ordinary
-        # matchers see the two original groups. Only undo the optional join
-        # if one of those groups actually wins.
+        # Match deals against the ordinary groups, even if the terms still
+        # agree. A new report belongs to the group that wins on main.
         candidates: list[_Live] = []
         projected: dict[str, str] = {}
         for lv in stories:
-            if not lv.relaxed_ids or self._relaxes(a, lv):
+            if not lv.relaxed_ids or (not lv.joined_deal and self._relaxes(a, lv)):
                 candidates.append(lv)
                 continue
             for part in self._ordinary_parts(lv):
@@ -594,7 +636,11 @@ class Clusterer:
             seed = match.story.seed_article_id
             if seed in projected:
                 anchor = self._articles[seed]
-                await self._separate(self._stories[anchor.story_ids[ticker]], touched, seed)
+                owner = self._stories[anchor.story_ids[ticker]]
+                if owner.joined_deal and self._relaxes(a, owner):
+                    self._join(owner, a, touched, layer, secondary=seed in owner.relaxed_ids)
+                    return
+                await self._separate(owner, touched)
                 match = self._stories[anchor.story_ids[ticker]]
             self._join(match, a, touched, layer=layer)
             return
@@ -602,12 +648,14 @@ class Clusterer:
         matches = [
             lv
             for lv in stories
-            if self._window_ok(lv.story, a.published_at) and self._relaxes(a, lv)
+            if not lv.joined_deal
+            and self._window_ok(lv.story, a.published_at)
+            and self._relaxes(a, lv)
         ]
         if len(matches) == 1:
             self._join(matches[0], a, touched, layer="relaxed")
             return
-        self._new_story(a, ticker, stories, touched)
+        self._new_story(a, ticker, candidates, touched)
 
     def _side(self, aid: str, s: Story) -> tuple[str, bool] | None:
         """The two sides of a permitted join are metrics or grammatical voices."""
@@ -640,9 +688,7 @@ class Clusterer:
         numbers = None
         if s.event_type is not EventType.EARNINGS:
             numbers = deal_numbers(a.title, a.snippet)
-            # With several figures the same set can describe different
-            # offers. Leave those reports to the ordinary match.
-            if numbers is None or len(numbers) > 1:
+            if numbers is None:
                 return False
         for mid in s.article_ids:
             fb = self._feat(mid, s.ticker)
@@ -682,6 +728,9 @@ class Clusterer:
                     "id": _story_id(s.ticker, ids[0]),
                     "seed_article_id": ids[0],
                     "article_ids": ids,
+                    "sources": [self._source(self._articles[mid]) for mid in ids],
+                    "first_seen_price": s.deal_peer_price if relaxed else s.first_seen_price,
+                    "deal_peer_price": None,
                     "first_seen": min(times),
                     "last_seen": max(times),
                 }
@@ -691,9 +740,7 @@ class Clusterer:
             parts.append(part)
         return parts
 
-    async def _separate(
-        self, lv: _Live, touched: dict[str, _Touched], match: str | None = None
-    ) -> None:
+    async def _separate(self, lv: _Live, touched: dict[str, _Touched]) -> None:
         """Undo just the optional join before scoring either ordinary story."""
         s = lv.story
         ticker = s.ticker
@@ -701,16 +748,8 @@ class Clusterer:
         move = [self._articles[mid] for mid in s.article_ids if mid in lv.relaxed_ids]
         keep = [self._articles[mid] for mid in s.article_ids if mid not in lv.relaxed_ids]
         other_id = _story_id(ticker, move[0].id)
-        # For a confirmed takeover the alert key belongs to the report
-        # being corroborated. Moving it to a fresh key would push it twice.
-        if (
-            s.event_type is EventType.TAKEOVER_TARGET
-            and s.corroboration is Corroboration.CONFIRMED
-            and match in lv.relaxed_ids
-        ):
-            keep, move = move, keep
-            s.seed_article_id = keep[0].id
-            s.first_seen_price = None
+        other_price = s.deal_peer_price
+        s.deal_peer_price = None
         s.article_ids = [m.id for m in keep]
         lv.relaxed_ids.clear()
         tc.added = [mid for mid in tc.added if mid in s.article_ids]
@@ -721,6 +760,7 @@ class Clusterer:
         self._rebuild(lv)
         self._new_story(move[0], ticker, self._ticker_stories(ticker), touched, sid=other_id)
         restored = self._stories[other_id]
+        restored.story.first_seen_price = other_price
         for m in move[1:]:
             self._join(restored, m, touched, layer="type")
         # A late copy may split a closed story. Restore its status before
@@ -774,11 +814,25 @@ class Clusterer:
         touched[sid] = _Touched(is_new=True, before=None, added=[a.id])
         log.debug("cluster.new_story", ticker=ticker, story=sid, follows=s.follows)
 
-    def _join(self, lv: _Live, a: Article, touched: dict[str, _Touched], layer: str) -> None:
+    def _join(
+        self,
+        lv: _Live,
+        a: Article,
+        touched: dict[str, _Touched],
+        layer: str,
+        *,
+        secondary: bool = False,
+    ) -> None:
         tc = self._touch(lv, touched)
         s = lv.story
-        if (layer == "relaxed" or lv.relaxed_ids) and self._side(a.id, s) != self._side(
-            s.seed_article_id, s
+        if (
+            secondary
+            or layer == "relaxed"
+            or (
+                lv.relaxed_ids
+                and not lv.joined_deal
+                and self._side(a.id, s) != self._side(s.seed_article_id, s)
+            )
         ):
             lv.relaxed_ids.add(a.id)
             a.flags = [*a.flags, RELAXED_PREFIX + s.ticker]
@@ -856,6 +910,29 @@ class Clusterer:
             return
         head = min(members, key=self._headline_rank)
         s.headline_article_id, s.headline, s.one_line = head.id, head.title, head.one_line
+        if lv.joined_deal:
+            # Display the strongest single ordinary group. Never pool evidence,
+            # including source weight, confidence or the primary-source flag.
+            parts = self._ordinary_parts(lv)
+            if parts:
+                best = max(
+                    (p.story for p in parts),
+                    key=lambda p: (
+                        p.corroboration is Corroboration.CONFIRMED,
+                        p.has_primary_source,
+                        p.corroboration is Corroboration.MULTI_SOURCE,
+                        p.tier1_outlets_30m,
+                        len(p.outlets),
+                        p.weighted_outlets_30m,
+                    ),
+                )
+                s.outlets = best.outlets
+                s.weighted_outlets_30m = best.weighted_outlets_30m
+                s.tier1_outlets_30m = best.tier1_outlets_30m
+                s.has_primary_source = best.has_primary_source
+                s.corroboration = best.corroboration
+                s.confidence = best.confidence
+            return
         count = count_outlets(members, min(m.seen_at for m in members))
         s.outlets = sorted(count.outlets)
         # An earlier seed from the other side of an optional join must not

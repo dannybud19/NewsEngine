@@ -515,9 +515,7 @@ async def test_bystander_keeps_main_confirmation(other, msft_count, nvda_count, 
     assert len(nvda) == nvda_count
     expected = Corroboration.CONFIRMED if pushes else Corroboration.SINGLE_SOURCE
     assert all(s.corroboration is expected for s in nvda)
-    # The explicit active/passive pair confirms. Main discounts a later
-    # takeover as a follow-up when a separate same-type story came first.
-    follows = reverse and len(nvda) == 2 and nvda[0].event_type is EventType.TAKEOVER_TARGET
+    # An optional voice join cannot add confirmation to either ordinary story.
     await engine.on_news(
         [
             make_article(
@@ -525,17 +523,107 @@ async def test_bystander_keeps_main_confirmation(other, msft_count, nvda_count, 
             )
         ]
     )
-    [confirmed] = [
+    confirmed = [
         s for s in engine.clusterer.stories("NVDA") if s.corroboration is Corroboration.CONFIRMED
     ]
-    assert confirmed.event_type is EventType.TAKEOVER_TARGET
+    assert len(confirmed) == pushes
+    assert all(s.event_type is EventType.TAKEOVER_TARGET for s in confirmed)
     events = await bus_events(engine, "alert")
-    if follows:
-        assert not events
-    else:
-        [push] = events
+    assert len(events) == pushes
+    for push in events:
         assert push.payload["kind"] == "critical_news" and push.payload["tickers"] == ["NVDA"]
     await engine.stop()
+
+
+@pytest.mark.parametrize("first_wake", [False, True])
+@pytest.mark.parametrize("same_time", [False, True])
+async def test_restart_before_shared_deal_digest(tmp_path, first_wake, same_time):
+    clock = FakeClock(et(*DAY, 10, 0))
+    fake = FakeMongo()
+    async with _restart(tmp_path, fake, clock, "initial") as (engine, _):
+        await _poll_group(engine, clock, {"NVDA": 100}, 1)
+        await engine.on_news([make_article("Microsoft to acquire Nvidia", "NVDA", clock.now())])
+        first = clock.now()
+        if first_wake:
+            assert len((await engine.build_digest("wake")).items) == 1
+        clock.advance(60)
+        await engine.on_news(
+            [
+                make_article(
+                    "Nvidia agrees to be acquired by Microsoft",
+                    "NVDA",
+                    first if same_time else clock.now(),
+                    outlet="bloomberg",
+                )
+            ]
+        )
+        parts, _ = engine.clusterer.scoring_stories("NVDA")
+        active, passive = sorted(parts, key=lambda part: part.headline)
+    async with _restart(tmp_path, fake, clock, "before-digest") as (engine, _):
+        digest = await engine.build_digest("wake")
+        assert len(digest.items) == int(not first_wake)
+        assert len(await engine.store.alerts()) == 1
+    async with _restart(tmp_path, fake, clock, "after-digest") as (engine, _):
+        assert engine.gates.stories[active.id].digested_at == (first if first_wake else clock.now())
+        # Main discounts a later publication as a follow-up. Only reports
+        # published together both qualify for the digest in this schedule.
+        if same_time:
+            assert engine.gates.stories[passive.id].digested_at == clock.now()
+        else:
+            assert passive.id not in engine.gates.stories
+
+
+async def test_shared_deal_digest_restores_both_gate_histories(tmp_path):
+    clock = FakeClock(et(*DAY, 10, 0))
+    fake = FakeMongo()
+    cfg = engine_settings()
+    async with _restart(tmp_path, fake, clock, "first", cfg) as (engine, _):
+        await _poll_group(engine, clock, {"NVDA": 100}, 1)
+        for title, outlet in [
+            ("Microsoft to acquire Nvidia", "reuters"),
+            ("Nvidia agrees to be acquired by Microsoft", "bloomberg"),
+        ]:
+            await engine.on_news([make_article(title, "NVDA", clock.now(), outlet=outlet)])
+        digest = await engine.build_digest("wake")
+        assert len(digest.items) == 1
+        parts, _ = engine.clusterer.scoring_stories("NVDA")
+        assert len(parts) == 2
+        assert all(engine.gates.stories[p.id].digested_at == clock.now() for p in parts)
+    async with _restart(tmp_path, fake, clock, "without-snapshot", cfg) as (engine, _):
+        assert all(engine.gates.stories[p.id].digested_at == clock.now() for p in parts)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_deal_evidence_survives_restart(tmp_path, reverse):
+    clock = FakeClock(et(*DAY, 10, 0))
+    fake = FakeMongo()
+    cfg = engine_settings()
+    titles = ["Microsoft to acquire Nvidia", "Nvidia agrees to be acquired by Microsoft"]
+    if reverse:
+        titles.reverse()
+    async with _restart(tmp_path, fake, clock, "state", cfg) as (engine, _):
+        for title, outlet, price in zip(titles, ("reuters", "wsj"), (100, 101), strict=True):
+            await _poll_group(engine, clock, {"NVDA": price}, 1)
+            await engine.on_news([make_article(title, "NVDA", clock.now(), outlet=outlet)])
+        [story] = await engine.store.stories(et(*DAY, 9, 0))
+        assert len(story.article_ids) == 2 and len(story.outlets) == 1
+        assert story.corroboration is Corroboration.SINGLE_SOURCE
+        assert not await bus_events(engine, "alert")
+        [row] = await engine.store.alerts()
+        assert row.story_id == story.id
+    async with _restart(tmp_path, fake, clock, "state", cfg) as (engine, _):
+        parts, _ = engine.clusterer.scoring_stories("NVDA")
+        assert [(part.headline, part.first_seen_price) for part in parts] == [
+            (titles[0], 100),
+            (titles[1], 101),
+        ]
+        await _poll_group(engine, clock, {"NVDA": 101}, 1)
+        third = "Nvidia to be bought by Microsoft" if reverse else "Microsoft to buy Nvidia"
+        await engine.on_news([make_article(third, "NVDA", clock.now(), outlet="bloomberg")])
+        [push] = await bus_events(engine, "alert")
+        assert push.payload["kind"] == "critical_news"
+        assert {s["headline"] for s in push.payload["sources"]} == {titles[0], third}
+        assert push.payload["story_id"] == story.id
 
 
 @pytest.mark.parametrize("price", [" for $500 billion", ""])
@@ -550,7 +638,7 @@ async def test_deal_with_mixed_voice_anchors_keeps_both_major_reports(price) -> 
         await engine.on_news([make_article(title, "NVDA", clock.now(), outlet=outlet)])
         clock.advance(60)
     [story] = engine.clusterer.stories("NVDA")
-    assert story.headline == headline and story.corroboration is Corroboration.MULTI_SOURCE
+    assert story.headline == headline and story.corroboration is Corroboration.SINGLE_SOURCE
     assert not await bus_events(engine, "alert")
     third = "Nvidia to be bought by Microsoft" + price
     await engine.on_news([make_article(third, "NVDA", clock.now(), outlet="bloomberg")])
@@ -564,8 +652,8 @@ async def test_deal_with_mixed_voice_anchors_keeps_both_major_reports(price) -> 
     else:
         [confirmed] = stories
         assert len(confirmed.article_ids) == 3
-        [push] = await bus_events(engine, "alert")
-        assert push.payload["kind"] == "critical_news" and push.payload["tickers"] == ["NVDA"]
+        # The later passive story is still a follow-up on main.
+        assert not await bus_events(engine, "alert")
     assert confirmed.corroboration is Corroboration.CONFIRMED
     await engine.stop()
 

@@ -94,6 +94,8 @@ ARMS_KEY = "gates:arms"  # IngestState row holding today's arm counters
 STORY_REBUILD_LOOKBACK = timedelta(hours=24)
 NEWS_CONDITIONS = frozenset({AlertKind.EARLY_MOVE, AlertKind.CRITICAL_NEWS})  # O-66
 DIGEST_DELIVERED = "digest"  # Alert.delivered key the digest builder stamps (P6b)
+DEAL_DELIVERED = "deal_digest"  # separate O-41 timestamp for the other ordinary report
+SUPERSEDED = "superseded"  # the story was pushed, nothing to deliver
 
 
 @dataclass
@@ -104,6 +106,7 @@ class GateResult:
     deferred_update: bool = False
     group_join: bool = False
     story_attachment: bool = False
+    shared_digest: bool = False
 
 
 @dataclass
@@ -384,12 +387,47 @@ class AlertGates:
         st.digested_level = ladder_level
         st.baseline = None
 
-    def note_delivered(self, alert_id: str, key: str, at: datetime) -> None:
-        """Stamp the gates' own copy of an alert (``delivered[key]``, first time wins), so a
-        later update written back from that copy carries the stamp too."""
+    def digest_levels(
+        self, rows: list[Alert], superseded: list[Alert], pushed: set[str]
+    ) -> dict[str, int]:
+        """O-41 uses each ordinary report's own step, even for one rendered deal."""
+        levels: dict[str, int] = {}
+        ordinary = {row.gate_story_id for row in [*rows, *superseded]}
+        hidden = {row.id for row in superseded}
+        for row in [*rows, *superseded]:
+            sid = row.gate_story_id
+            if sid is None:
+                continue
+            shared = row.deal_digest
+            row.deal_digest = None
+            if (
+                sid not in pushed
+                and DIGEST_DELIVERED not in row.delivered
+                and SUPERSEDED not in row.delivered
+            ):
+                levels[sid] = max(
+                    levels.get(sid, 0), row.ladder_level or 0, self.rung_of(row.move_pct)
+                )
+                # A push for the other voice can hide this entry from the digest.
+                if row.id in hidden:
+                    row.deal_digest = (sid, levels[sid])
+            # A plain digest row may also stand for the other ordinary
+            # report. Its own row takes precedence if the deal later split.
+            if shared:
+                peer, level = shared
+                if peer not in pushed and peer not in ordinary:
+                    row.deal_digest = (peer, level)
+                    levels[peer] = level
+        return levels
+
+    def note_delivered(
+        self, alert_id: str, key: str, at: datetime, deal_digest: tuple[str, int] | None = None
+    ) -> None:
+        """Keep the digest stamp on the gates' copy for subsequent updates."""
         for a in (self.alerts.get(alert_id), self.story_alerts.get(alert_id)):
             if a is not None and key not in a.delivered:
                 a.delivered = {**a.delivered, key: at}
+                a.deal_digest = deal_digest
 
     # ------------------------------------------------------------ the gates
     def apply(self, candidate: AlertCandidate, now: datetime) -> GateResult:
@@ -409,6 +447,8 @@ class AlertGates:
             row.updated_at, row.gate_trace = staged.updated_at, staged.gate_trace
             self._fire_ladder(self._lad(c.ticker), self.first_rung, direction, row.id)
             res.alert = row
+        elif res.shared_digest and res.alert is not None:
+            self.alerts[res.alert.id] = self.story_alerts[res.alert.id] = res.alert
         elif res.story_attachment and res.alert is not None:
             self.alerts[res.alert.id] = res.alert
             self._record_rest_story(res.alert)
@@ -447,7 +487,8 @@ class AlertGates:
                 existing = self.alerts.get(existing_id) if existing_id else None
                 if c.story_id and existing is not None and existing.story_id is None:
                     existing = existing.model_copy(deep=True)
-                    existing.story_id = c.story_id
+                    existing.story_id = c.deal_id or c.story_id
+                    existing.deal_peer_id = c.story_id if c.deal_id else None
                     existing.updated_at = now
                     existing.gate_trace.append(f"story attached {c.story_id}")
                     # the story now owns this alert: its news rows update it, no second push
@@ -580,6 +621,22 @@ class AlertGates:
 
         # ---- dedupe [O-38]
         if alert.dedupe_key in self.keys:
+            existing = self.story_alerts.get(alert.id)
+            if (
+                alert.tier is Tier.DIGEST
+                and existing is not None
+                and c.story_id is not None
+                and (c.deal_id or existing.deal_peer_id)
+                and existing.gate_story_id != c.story_id
+                and existing.deal_digest is None
+            ):
+                # Replace the second ordinary digest insert with the same
+                # outbox operation on the shared row. Its first observed
+                # step must survive a restart before the next digest.
+                row = existing.model_copy(deep=True)
+                row.deal_digest = (c.story_id, self.rung_of(alert.move_pct))
+                row.updated_at = now
+                return GateResult("update", row, [*trace, "digest:shared deal"], shared_digest=True)
             return GateResult("drop", None, [*trace, "dedupe:key exists"])
 
         return GateResult("new", alert, alert.gate_trace)
@@ -810,7 +867,8 @@ class AlertGates:
             kind=c.kind,
             priority=c.priority,
             tickers=list(c.tickers or (c.ticker,)),
-            story_id=c.story_id if c.kind is not AlertKind.MARKET_WIDE else None,
+            story_id=(c.deal_id or c.story_id) if c.kind is not AlertKind.MARKET_WIDE else None,
+            deal_peer_id=c.story_id if c.deal_id else None,
             session_day=c.session_day,
             move_pct=c.move_day,
             ref_price=c.ref_price,
@@ -894,9 +952,9 @@ class AlertGates:
     def _record_rest_story(self, alert: Alert) -> None:
         """Story bookkeeping only (no budget count): used when a story attaches to an
         alert that was already counted."""
-        if alert.story_id is None:
+        if alert.gate_story_id is None:
             return
-        st = self.stories.setdefault(alert.story_id, _StoryState())
+        st = self.stories.setdefault(alert.gate_story_id, _StoryState())
         rank = TIER_RANK[alert.tier]
         if rank >= st.rank:
             st.rank = rank
@@ -908,8 +966,8 @@ class AlertGates:
         self.story_alerts[alert.id] = alert
 
     def _record_rest(self, alert: Alert, *, today: bool = True) -> None:
-        if alert.story_id is not None:
-            st = self.stories.setdefault(alert.story_id, _StoryState())
+        if alert.gate_story_id is not None:
+            st = self.stories.setdefault(alert.gate_story_id, _StoryState())
             if alert.kind in NEWS_CONDITIONS:
                 st.conds.add(alert.kind.value)
             rank = TIER_RANK[alert.tier]
@@ -936,6 +994,12 @@ class AlertGates:
                 if st.deferred_until is None or until > st.deferred_until:
                     st.deferred_id, st.deferred_until = alert.id, until
             self.story_alerts[alert.id] = alert
+        if alert.deal_digest is not None:
+            sid, level = alert.deal_digest
+            at = alert.delivered.get(DEAL_DELIVERED)
+            peer = self.stories.setdefault(sid, _StoryState())
+            if at is not None and (peer.digested_at is None or at > peer.digested_at):
+                self.mark_digested(sid, level, at)
         if alert.tier is Tier.INTERRUPT and today:
             self.interrupts.append(alert.created_at)
             for tk in alert.tickers:
