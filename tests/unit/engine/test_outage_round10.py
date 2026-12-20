@@ -17,7 +17,7 @@ from tests.fakes.fake_mongo import FakeMongo
 from tests.fakes.market import FakeMarket
 from tests.unit.engine.test_outage_invariants import Watch, held
 from tests.unit.engine.test_outage_merge import DAYS, new_alerts
-from tests.unit.engine.test_outage_restart import MIN, Box
+from tests.unit.engine.test_outage_restart import MIN, Box, mongo_with_nvda_alert
 from tests.unit.engine.test_outage_round8 import GROUP
 from tests.unit.store.test_durable import remote_on
 
@@ -199,5 +199,70 @@ async def test_r10_2_unknown_history_further_step_is_the_one_named_branch(
         await clock.run_until(day + 20 * MIN)
         assert await watch.settled() == pushes
         assert len(await remote_on(fake).alerts()) == len(pushes)
+    finally:
+        await box.stop()
+
+
+@pytest.mark.parametrize("day", DAYS[1:])
+async def test_r10_2_mongo_back_without_a_row_then_two_live_steps(
+    tmp_path: Path, day: datetime
+) -> None:
+    """The full reviewer's fourth sequence: the 4% step is held, Mongo is back at minute
+    5 with no row, so the hold stays [D-24] and history is known. The live 7% and 10%
+    crossings both interrupt and both are stored."""
+    box, fake, clock, market = await held_at_four(tmp_path, day)
+    watch = Watch(box, fake)
+    try:
+        await clock.run_until(day + 5 * MIN)
+        fake.down = False
+        market.set_move("NVDA", day + 10 * MIN, 7.5)
+        market.set_move("NVDA", day + 14 * MIN, 10.5)
+        await clock.run_until(day + 22 * MIN)
+        pushes = await watch.settled()
+        assert [p.payload["ladder_level"] for p in pushes] == [7, 10]
+        assert await held(box) == {"NVDA": 4}
+        stored = sorted(a.id for a in await remote_on(fake).alerts())
+        assert stored == sorted(p.payload["id"] for p in pushes)
+    finally:
+        await box.stop()
+
+
+@pytest.mark.parametrize("day", DAYS[1:])
+async def test_r10_2_mongo_back_with_the_earlier_alert_then_a_live_step(
+    tmp_path: Path, day: datetime
+) -> None:
+    """The full reviewer's fifth sequence: an earlier run alerted the 4% step, the local
+    files are gone and Mongo is down. The first quote is held at 4%. Mongo returns with
+    the 4% row: the row takes over, the hold ends, history is known, and the live 10%
+    crossing alerts and is stored next to it.
+
+    The 7% crossing happens during the outage, while history is still unknown: that is
+    the case left to the owner, and as decided for now it is held and not alerted."""
+    clock = FakeClock(day)
+    market = FakeMarket(clock)
+    market.set_move("NVDA", day, 4.5)
+    fake, prior = await mongo_with_nvda_alert(clock, market)
+    fake.down = True
+    began = clock.now()
+    market.set_move("NVDA", began + 6 * MIN, 7.5)
+    market.set_move("NVDA", began + 20 * MIN, 10.5)
+    box = Box(tmp_path, fake, clock, market)
+    watch = Watch(box, fake)
+    await box.start()
+    try:
+        await clock.run_until(began + 12 * MIN)
+        during = await watch.check()
+        assert [p.payload["ladder_level"] for p in during] == (
+            [] if pipeline_mod.HOLD_FURTHER_STEPS_WHILE_UNKNOWN else [7]
+        )
+        fake.down = False
+        await clock.run_until(began + 28 * MIN)
+        pushes = await watch.settled()
+        assert [p.payload["ladder_level"] for p in pushes][-1] == 10
+        assert len(pushes) == len(during) + 1
+        stored = sorted(a.id for a in await remote_on(fake).alerts())
+        assert stored == sorted([prior.id, *(p.payload["id"] for p in pushes)])
+        # the 4% hold ended with its row; a 7% hold made while unknown has no row and stays
+        assert await held(box) == ({} if during else {"NVDA": 7})
     finally:
         await box.stop()

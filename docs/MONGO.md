@@ -137,8 +137,7 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   Mongo is down, the engine holds that price-only step until a live reset or
   reconciliation (a change of sign alone is not a reset, as in normal running). `/health` lists it under `held_moves` (ticker and signed ladder step)
   and the log has `engine.initial_move_held`. The hold is saved in `state/local.sqlite3`,
-  so restarts during the outage keep it. New crossings, higher steps and news use the
-  usual gates. An alert made before Mongo history is read gets its own key (a raised
+  so restarts during the outage keep it. A hold covers only steps whose history is unknown: once Mongo has answered or the SQLite file vouches, new crossings and higher steps that no stored row has use the usual gates, also while a lower step is still held. While history is still unknown, a further step of a held ticker is held too (D-24; owner answer pending). News always uses the usual gates. An alert made before Mongo history is read gets its own key (a raised
   re-arm counter), so it is stored next to any earlier alert, never over it. A step
   that the SQLite alert cache shows as already sent stays sent until the move really
   drops under the re-arm level; a drop seen during the outage is saved in SQLite and

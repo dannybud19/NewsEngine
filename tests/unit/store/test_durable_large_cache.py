@@ -18,7 +18,38 @@ from tests.fakes.fake_mongo import FakeMongo
 from tests.unit.store.test_durable import NOW, alert, durable, remote_on
 
 ROWS = 100_001
-START_SECONDS = 5.0  # 11.85 s before the fix on the reviewer's VM, about 0.1 s after
+START_SECONDS = 5.0  # of this process's own CPU time: 11.85 s before the fix on the
+# reviewer's VM, about 0.1 s after. Other work on the machine does not count against it
+# (a wall-clock bound of 5 s failed once at 6.95 s on a loaded VM, 3.0 s to 4.2 s alone).
+HOT_START_SECONDS = 8.0  # with every row inside the hot window: about 16 s before, 2 s to 4 s after
+START_WALL_SECONDS = 30.0  # the wall clock, loose: only a start that hangs fails it
+START_STATEMENTS = 10  # SQL statements of one local start: a fixed few, not one per row
+
+
+class Start:
+    """One local start, measured by the work done as well as by the time taken."""
+
+    def __init__(self, db: LocalDB) -> None:
+        self.db, self.statements = db, 0
+
+    def __enter__(self) -> Start:
+        self.db._conn.set_trace_callback(self._count)
+        self.wall, self.cpu = time.perf_counter(), time.process_time()
+        return self
+
+    def _count(self, _sql: str) -> None:
+        self.statements += 1
+
+    def __exit__(self, *_: object) -> None:
+        self.cpu = time.process_time() - self.cpu
+        self.wall = time.perf_counter() - self.wall
+        self.db._conn.set_trace_callback(None)
+
+    def check(self, seconds: float = START_SECONDS) -> None:
+        assert self.cpu < seconds and self.wall < START_WALL_SECONDS, (self.cpu, self.wall)
+        assert self.statements <= START_STATEMENTS, self.statements
+
+
 START_PEAK_BYTES = 64 * 2**20  # 625 MiB before the fix
 
 
@@ -39,12 +70,12 @@ async def test_100_001_cached_alerts_start_fast_and_all_reach_mongo(tmp_path: Pa
     store, _ = durable(fake, db, clock)
 
     tracemalloc.start()
-    began = time.perf_counter()
-    await store.init_local()
-    took = time.perf_counter() - began
+    with Start(db) as start:
+        await store.init_local()
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    assert took < START_SECONDS and peak < START_PEAK_BYTES, (took, peak)
+    start.check()
+    assert peak < START_PEAK_BYTES, peak
     assert await store.hot.alerts(limit=10) == []
 
     await store.connect()
@@ -55,12 +86,12 @@ async def test_100_001_cached_alerts_start_fast_and_all_reach_mongo(tmp_path: Pa
     db = LocalDB(tmp_path / "local.sqlite3")
     store, _ = durable(fake, db, clock)
     tracemalloc.start()
-    began = time.perf_counter()
-    await store.init_local()
-    took = time.perf_counter() - began
+    with Start(db) as start:
+        await store.init_local()
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    assert took < START_SECONDS and peak < START_PEAK_BYTES, (took, peak)
+    start.check()
+    assert peak < START_PEAK_BYTES, peak
     assert await store.hot.alerts(limit=10) == []
     plan = db.fetch_sync("EXPLAIN QUERY PLAN SELECT 1 FROM recent_alerts WHERE queued = 0 LIMIT 1")
     assert "recent_alerts_unqueued" in str(plan)
@@ -97,9 +128,8 @@ async def test_100_000_alerts_inside_the_hot_window_start_fast(tmp_path: Path) -
     conn.execute("COMMIT")
     del rows
     store, _ = durable(FakeMongo(), db, clock)
-    began = time.perf_counter()
-    await store.init_local()
-    took = time.perf_counter() - began
-    assert took < START_SECONDS, took
+    with Start(db) as start:
+        await store.init_local()
+    start.check(HOT_START_SECONDS)
     assert len(await store.hot.alerts(limit=2 * ROWS)) == ROWS - 1
     db.close()
