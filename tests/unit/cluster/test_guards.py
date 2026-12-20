@@ -126,10 +126,11 @@ def test_counterparty() -> None:
 def test_literal_offer_expressions() -> None:
     assert deal_numbers(
         "Microsoft to buy Nvidia for $69 billion", "Closes in 2027."
-    ) == deal_numbers(
+    ) != deal_numbers(
         "Nvidia to be acquired by Microsoft", "The offer is $69   BILLION. Shares rose 5%."
     )
-    assert deal_numbers("Expected to close by 2028", "Premium of 3.2 percent") == set()
+    assert deal_numbers("Expected to close by 2028", "Premium of 3.2 percent") == {"3.2 percent"}
+    assert deal_numbers("Shares rose 5%", None) == deal_numbers("", "SHARES   ROSE 5%.")
     assert deal_numbers("Closes in 2027", "Closing in June 2028") == set()
     for amount in ("USD 45 billion", "$45 per share", "45 yen", "45 per preferred share"):
         assert deal_numbers(f"Microsoft to buy Nvidia for {amount}", None) == deal_numbers(

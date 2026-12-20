@@ -83,6 +83,7 @@ from newsengine.models import (
     IngestState,
     LatestPrice,
     ReasonStatus,
+    ReferenceType,
     Session,
     Story,
     StoryStatus,
@@ -142,17 +143,28 @@ class CatchUp:
     gap_s: float = 0.0
 
 
-def _fingerprint(a: Alert) -> tuple[Any, ...]:
-    """The fields whose change is worth an ``alert_updated`` event. A drifting move alone is
-    not (story candidates come back as an update on every poll, P6b note)."""
-    return (
-        a.tier,
-        a.story_id,
-        tuple(a.members),
-        a.dedupe_key,  # includes the ladder rung, direction, arm and session day
-        a.reason,
-        a.reason_status,
-        a.corroboration,
+@dataclass(frozen=True)
+class _Fingerprint:
+    content: tuple[Any, ...]
+    distinct_session_close: bool
+
+
+def _fingerprint(a: Alert) -> _Fingerprint:
+    """A change of closing price can reverse the displayed move on the same
+    rung. Ordinary drift against the same reference stays silent [O-76]."""
+    return _Fingerprint(
+        content=(
+            a.tier,
+            a.story_id,
+            tuple(a.members),
+            a.dedupe_key,  # includes the ladder rung, direction, arm and session day
+            a.reason,
+            a.reason_status,
+            a.corroboration,
+        ),
+        distinct_session_close=(
+            a.reference_type is ReferenceType.SESSION_CLOSE and a.ref_price != a.prev_close_price
+        ),
     )
 
 
@@ -300,7 +312,7 @@ class Engine:
         self._catchup_first_try: datetime | None = None
         # set once live polling stopped waiting: the frozen gap is retried in the background
         self._catchup_gap: tuple[datetime, datetime] | None = None
-        self._fingerprints: dict[str, tuple[Any, ...]] = {}
+        self._fingerprints: dict[str, _Fingerprint] = {}
         self._fsp_at: dict[str, datetime] = {}  # story id -> first_seen its price belongs to
         self._stale: dict[str, bool] = {}
         self._summary_tried: dict[str, datetime] = {}  # alert id -> last sweeper attempt
@@ -970,9 +982,13 @@ class Engine:
 
     async def _updated(self, alert: Alert) -> None:
         fp = _fingerprint(alert)
-        if self._fingerprints.get(alert.id) == fp:
+        previous = self._fingerprints.get(alert.id)
+        if previous == fp:
             return
-        await self._write(alert)
+        # A reference-only update was stored by AlertGates.submit. Only
+        # the stream and its recovery log still need the new observation.
+        if previous is None or previous.content != fp.content:
+            await self._write(alert)
         self._fingerprints[alert.id] = fp
         if alert.tier in PUBLISHED_TIERS and not alert.is_backfill:
             await self._publish(alert, "alert_updated")

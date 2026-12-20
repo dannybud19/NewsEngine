@@ -30,14 +30,15 @@ _YEAR = re.compile(
     r"november|december)\s+(?:19|20|21)\d{2}"
     r"(?=$|[.,;:!?](?!\d)|\s+(?:and|or|if|pending|subject|following|after|before)\b)"
 )
-_PERCENT = re.compile(r"(?<![\w.,])\d+(?:,\d{3})*(?:\.\d+)?\s*(?:%|per\s*cent\b|pct\b)")
+
 
 # Keep unknown currency and unit words verbatim. Split at sentence and
 # offer boundaries, never between a number and its unit. Ambiguous extra
 # wording can decline a join but cannot equate two different units.
+# "of" alone is not a boundary: keep the basis of "90% of net asset value".
 _BOUNDARY = re.compile(
     r"[;:!?]|(?<!\b[a-z])\.(?!\d)|,(?!\d)|\b(?:for|is|was|at|worth|offers?|bid|valued|"
-    r"and|or|after|before|with|from|to|of|on|will|would|premium|deal)\b"
+    r"and|or|after|before|with|from|to|on|will|would|premium|deal)(?: of)?\b"
 )
 
 
@@ -45,7 +46,7 @@ def deal_numbers(title: str, snippet: str | None) -> set[str]:
     expressions = set()
     for text in (title, snippet or ""):
         normalized = " ".join(text.casefold().split())
-        prices = _YEAR.sub(";", _PERCENT.sub(";", normalized))
+        prices = _YEAR.sub(";", normalized)
         for phrase in _BOUNDARY.split(prices):
             if re.search(r"\d", phrase):
                 expressions.add(phrase.strip())

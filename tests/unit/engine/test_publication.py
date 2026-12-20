@@ -20,7 +20,7 @@ from newsengine.store.mongo import MongoStore
 from newsengine.summarise import FakeSummariser
 from tests.fakes.fake_mongo import FakeMongo
 from tests.fakes.market import FakeMarket, bus_events, engine_settings, et, make_engine
-from tests.unit.engine.test_group_parity import CEO, DAY, poll_group, send_news
+from tests.unit.engine.test_group_parity import CEO, DAY, PRODUCT, poll_group, send_news
 
 ORDER = ("MSFT", "NVDA", "AAPL")
 
@@ -75,6 +75,10 @@ async def publication_times(trigger, sign):
     await task
     assert summary.calls == 1
     events = await bus_events(engine, "alert", "alert_deferred")
+    group, apple = events
+    assert "AAPL" in group.payload["tickers"]
+    assert apple.payload["tickers"] == ["AAPL"]
+    assert apple.payload["direction"] == group.payload["direction"]
     await engine.stop()
     return [(event.type, event.payload["kind"], event.ts.isoformat()) for event in events]
 
@@ -220,6 +224,42 @@ async def test_missing_close_preserves_google_takeover(tmp_path, sign):
         assert push.payload["kind"] == "critical_news"
         assert push.payload["story_id"] == story.id
         assert push.ts == et(*DAY, 16, 13)
+
+
+@pytest.mark.parametrize("close,price", [(110, 105), (90, 94.5)])
+async def test_reference_reversal_survives_event_log_recovery(close, price):
+    clock = FakeClock(et(*DAY, 16, 0))
+    cfg = settings(("AAPL",), trigger=4)
+    engine = make_engine(clock, FakeMarket(clock), cfg=cfg)
+    await engine.start(run_children=False)
+    await poll_group(engine, clock, {"AAPL": close}, 1)
+    await send_news(engine, clock, "AAPL", PRODUCT)
+    await poll_group(engine, clock, {"AAPL": price}, 8)
+    [first] = await bus_events(engine, "alert_deferred")
+    assert first.payload["ref_price"] == close and first.payload["ladder_level"] == 4
+    await engine.stop()
+
+    log = engine.event_log
+    fallback = make_engine(clock, FakeMarket(clock), cfg=cfg, store=engine.store, event_log=log)
+    await fallback.start(run_children=False)
+    with patch.object(fallback, "_write", wraps=fallback._write) as write:
+        await poll_group(fallback, clock, {"AAPL": price}, 8)
+        # The gates already persisted this observation.
+        write.assert_not_awaited()
+    assert not await bus_events(fallback, "alert")
+    [update] = await bus_events(fallback, "alert_updated")
+    assert update.payload["id"] == first.payload["id"]
+    assert update.payload["direction"] != first.payload["direction"]
+    assert update.payload["ref_price"] == 100 and update.payload["move_pct"] == price - 100
+    await fallback.stop()
+
+    restored = make_engine(clock, FakeMarket(clock), cfg=cfg, event_log=log)
+    await restored.start(run_children=False)
+    [row] = await restored.store.alerts()
+    assert row.id == first.payload["id"] and row.ref_price == 100
+    assert row.move_pct == price - 100 and row.direction.value == first.payload["direction"]
+    assert (4, first.payload["direction"], 0) in restored.gates.ladders["AAPL"].fired
+    await restored.stop()
 
 
 async def differential(record, compare):

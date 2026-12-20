@@ -424,6 +424,16 @@ SNIPPETS.extend(
 )
 
 OFFER_PAIR = ("NVDA", "Microsoft to Buy Nvidia", "Nvidia to Be Acquired by Microsoft")
+SNIPPETS.extend(
+    (OFFER_PAIR, (left, right))
+    for left, right in (
+        ("The offer is 90% of net asset value.", "The offer is 110% of net asset value."),
+        ("The offer is 90% of net asset value.", "The offer is 90% of book value."),
+        ("Shares rose 5%.", "Shares rose 5 percent."),
+        ("Shares rose 2.5 percent.", "Shares rose 2.6 percent."),
+        ("Shares rose 5%.", "Expected to close in 2027."),
+    )
+)
 for variants in (
     ("U.S. $45 billion", "U.K. $45 billion", "$45 billion"),
     ("45 dollars per share", "45 U.S. dollars per share", "45 Canadian dollars per share"),
@@ -671,9 +681,12 @@ async def test_distinct_offers(pair, snippets, reverse):
         ("Shares rose 7%.", "Shares fell 9%."),
     ],
 )
-async def test_price_ignores_dates_and_percentages(reverse, price, snippets):
+async def test_only_date_years_are_ignored(reverse, price, snippets):
     symbols, active, passive = OFFER_PAIR
     result = await outcome((symbols, active + price, passive + price), reverse, snippets=snippets)
+    if any("Shares" in snippet for snippet in snippets):
+        assert len(result["stories"]) == 2 and not result["pushes"]
+        return
     [story] = result["stories"]
     assert story["corroboration"] == "confirmed"
     [push] = result["pushes"]
@@ -688,7 +701,9 @@ async def test_price_in_title_matches_price_in_snippet(reverse, amount):
     symbols, active, passive = OFFER_PAIR
     pair = (symbols, active + f" for {amount}", passive)
     snippets = ("Shares rose 5%.", f"The offer is {amount.lower()}.")
-    result = await outcome(pair, reverse, snippets=snippets)
+    conflict = await outcome(pair, reverse, snippets=snippets)
+    assert len(conflict["stories"]) == 2 and not conflict["pushes"]
+    result = await outcome(pair, reverse, snippets=("Closes in 2027.", snippets[1]))
     [story] = result["stories"]
     assert story["corroboration"] == "confirmed"
     [push] = result["pushes"]
@@ -700,6 +715,9 @@ async def test_price_in_title_matches_price_in_snippet(reverse, amount):
 async def test_non_price_title_context(reverse, suffix):
     symbols, active, passive = OFFER_PAIR
     result = await outcome((symbols, active + suffix, passive), reverse)
+    if "%" in suffix:
+        assert len(result["stories"]) == 2 and not result["pushes"]
+        result = await outcome((symbols, active + suffix, passive + suffix), reverse)
     [story] = result["stories"]
     assert story["corroboration"] == "confirmed"
 
@@ -1035,7 +1053,7 @@ async def differential(record, compare):
                     (BUY, "Nvidia to be acquired by Microsoft"),
                 ), key
                 for snippet in snippets:
-                    if snippet and ("3 countries" in snippet or "USD" in snippet):
+                    if snippet and not snippet.startswith(("Expected to close", "Completion by")):
                         assert snippets[0] == snippets[1], key
     print(joins, "joins in 1200 deal sequences,", pushes, "baseline pushes retained")
     for pair in [*SINGLE, *EARNINGS_GRID]:
