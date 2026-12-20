@@ -56,6 +56,7 @@ from newsengine.market.quiet import QuietHours
 from newsengine.models import (
     Alert,
     AlertKind,
+    DealDigest,
     Direction,
     IngestState,
     ReasonStatus,
@@ -410,24 +411,21 @@ class AlertGates:
                 )
                 # A push for the other voice can hide this entry from the digest.
                 if row.id in hidden:
-                    row.deal_digest = (sid, levels[sid])
+                    row.deal_digest = DealDigest(sid, levels[sid])
             # A plain digest row may also stand for the other ordinary
             # report. Its own row takes precedence if the deal later split.
-            if shared:
-                peer, level = shared
-                if peer not in pushed and peer not in ordinary:
-                    row.deal_digest = (peer, level)
-                    levels[peer] = level
+            if shared and shared.story_id not in pushed and shared.story_id not in ordinary:
+                row.deal_digest = shared
+                levels[shared.story_id] = shared.level
         return levels
 
-    def note_delivered(
-        self, alert_id: str, key: str, at: datetime, deal_digest: tuple[str, int] | None = None
-    ) -> None:
-        """Keep the digest stamp on the gates' copy for subsequent updates."""
-        for a in (self.alerts.get(alert_id), self.story_alerts.get(alert_id)):
-            if a is not None and key not in a.delivered:
-                a.delivered = {**a.delivered, key: at}
-                a.deal_digest = deal_digest
+    def note_delivered(self, row: Alert) -> None:
+        """Keep the first stamp and clear obsolete peer levels on subsequent wakes."""
+        for a in (self.alerts.get(row.id), self.story_alerts.get(row.id)):
+            if a is not None:
+                a.delivered = {**row.delivered, **a.delivered}
+                a.deal_digest = row.deal_digest
+        self._record_shared_digest(row)
 
     # ------------------------------------------------------------ the gates
     def apply(self, candidate: AlertCandidate, now: datetime) -> GateResult:
@@ -634,7 +632,9 @@ class AlertGates:
                 # outbox operation on the shared row. Its first observed
                 # step must survive a restart before the next digest.
                 row = existing.model_copy(deep=True)
-                row.deal_digest = (c.story_id, self.rung_of(alert.move_pct))
+                row.deal_digest = DealDigest(
+                    c.story_id, self.rung_of(alert.move_pct), alert.deferred or alert.is_backfill
+                )
                 row.updated_at = now
                 return GateResult("update", row, [*trace, "digest:shared deal"], shared_digest=True)
             return GateResult("drop", None, [*trace, "dedupe:key exists"])
@@ -965,6 +965,18 @@ class AlertGates:
             )
         self.story_alerts[alert.id] = alert
 
+    def _record_shared_digest(self, alert: Alert) -> None:
+        # Only a delivered row covers the peer. If the deal splits before
+        # the wake, each report can still earn its own digest entry.
+        shared = alert.deal_digest
+        at = alert.delivered.get(DEAL_DELIVERED)
+        if shared is None or at is None:
+            return
+        peer = self.stories.setdefault(shared.story_id, _StoryState())
+        peer.rank = max(peer.rank, TIER_RANK[Tier.DIGEST])
+        if peer.digested_at is None or at > peer.digested_at:
+            self.mark_digested(shared.story_id, shared.level, at)
+
     def _record_rest(self, alert: Alert, *, today: bool = True) -> None:
         if alert.gate_story_id is not None:
             st = self.stories.setdefault(alert.gate_story_id, _StoryState())
@@ -994,12 +1006,7 @@ class AlertGates:
                 if st.deferred_until is None or until > st.deferred_until:
                     st.deferred_id, st.deferred_until = alert.id, until
             self.story_alerts[alert.id] = alert
-        if alert.deal_digest is not None:
-            sid, level = alert.deal_digest
-            at = alert.delivered.get(DEAL_DELIVERED)
-            peer = self.stories.setdefault(sid, _StoryState())
-            if at is not None and (peer.digested_at is None or at > peer.digested_at):
-                self.mark_digested(sid, level, at)
+        self._record_shared_digest(alert)
         if alert.tier is Tier.INTERRUPT and today:
             self.interrupts.append(alert.created_at)
             for tk in alert.tickers:

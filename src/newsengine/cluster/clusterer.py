@@ -58,6 +58,7 @@ from newsengine.models import (
     StoryStatus,
     ny_date,
     sha1_hex,
+    story_id_for,
 )
 from newsengine.news.outlets import ROUNDUP_FLAG, corroboration, count_outlets, is_primary
 from newsengine.store.base import Store
@@ -120,10 +121,6 @@ class _Touched:
     before: dict[str, Any] | None
     added: list[str] = field(default_factory=list)
     late_copy: bool = False
-
-
-def _story_id(ticker: str, seed_id: str) -> str:
-    return "st_" + sha1_hex(f"{ticker}|{seed_id}")[:20]
 
 
 def _cos(a: np.ndarray, b: np.ndarray) -> float:
@@ -219,7 +216,7 @@ class Clusterer:
         for lv in self._stories.values():
             if lv.joined_deal:
                 seed = next(mid for mid in lv.story.article_ids if mid in lv.relaxed_ids)
-                if _story_id(lv.story.ticker, seed) == story_id:
+                if story_id_for(lv.story.ticker, seed) == story_id:
                     return lv
         return None
 
@@ -725,7 +722,7 @@ class Clusterer:
             times = [self._articles[mid].published_at for mid in ids]
             story = s.model_copy(
                 update={
-                    "id": _story_id(s.ticker, ids[0]),
+                    "id": story_id_for(s.ticker, ids[0]),
                     "seed_article_id": ids[0],
                     "article_ids": ids,
                     "sources": [self._source(self._articles[mid]) for mid in ids],
@@ -747,7 +744,7 @@ class Clusterer:
         tc = self._touch(lv, touched)
         move = [self._articles[mid] for mid in s.article_ids if mid in lv.relaxed_ids]
         keep = [self._articles[mid] for mid in s.article_ids if mid not in lv.relaxed_ids]
-        other_id = _story_id(ticker, move[0].id)
+        other_id = story_id_for(ticker, move[0].id)
         other_price = s.deal_peer_price
         s.deal_peer_price = None
         s.article_ids = [m.id for m in keep]
@@ -789,7 +786,7 @@ class Clusterer:
         *,
         sid: str | None = None,
     ) -> None:
-        sid = sid or _story_id(ticker, a.id)
+        sid = sid or story_id_for(ticker, a.id)
         t = a.published_at
         s = Story(
             id=sid,

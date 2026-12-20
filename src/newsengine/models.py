@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 from datetime import UTC, date, datetime
 from enum import StrEnum
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 from zoneinfo import ZoneInfo
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
@@ -47,6 +47,10 @@ NEW_YORK = ZoneInfo("America/New_York")
 def ny_date(t: datetime) -> date:
     """Calendar date in New York (the market's day), not the UTC date."""
     return t.astimezone(NEW_YORK).date()
+
+
+def story_id_for(ticker: str, seed_id: str) -> str:
+    return "st_" + sha1_hex(f"{ticker}|{seed_id}")[:20]
 
 
 def provider_key(provider: str, provider_id: str) -> str:
@@ -379,6 +383,14 @@ class Story(_Mutable):
     tier: int = 0  # retention tier T0..T5
 
 
+class DealDigest(NamedTuple):
+    """Ordinary report represented by another report's digest row."""
+
+    story_id: str
+    level: int
+    deferred: bool = False
+
+
 class Alert(_Mutable):
     """One alert, or one digest entry: DIGEST and DIGEST_PRIORITY candidates are stored as Alert
     rows with that ``tier`` too, so the digest is built from stored alerts [consultant P1-F].
@@ -439,9 +451,7 @@ class Alert(_Mutable):
     gate_trace: list[str] = Field(default_factory=list)
     delivered: dict[str, UtcDatetime] = Field(default_factory=dict)
     # O-41 carry-over for an ordinary deal report sharing another report's digest key.
-    deal_digest: tuple[str, int] | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
+    deal_digest: DealDigest | None = Field(default=None, exclude_if=lambda value: value is None)
     created_at: UtcDatetime
     updated_at: UtcDatetime
     is_backfill: bool = False

@@ -573,6 +573,112 @@ async def test_restart_before_shared_deal_digest(tmp_path, first_wake, same_time
             assert passive.id not in engine.gates.stories
 
 
+def _deal_candidate(clock, story_id, deal_id=None, tier=Tier.DIGEST):
+    return cand(
+        at=clock.now(),
+        tier=tier,
+        kind=AlertKind.NEWS_AND_MOVE,
+        level=None,
+        origin="news",
+        story_id=story_id,
+        deal_id=deal_id,
+    )
+
+
+@pytest.mark.parametrize("hour", [10, 18])
+async def test_scheduled_wake_for_later_report(tmp_path, hour):
+    clock = FakeClock(et(*DAY, 10, 0))
+    fake = FakeMongo()
+    async with _restart(tmp_path, fake, clock, "initial") as (engine, store):
+        await engine.gates.submit(_deal_candidate(clock, "a"), clock.now(), store)
+        await engine.build_digest("wake")
+        clock.advance((hour - 10) * 3600 + 60)
+        result = await engine.gates.submit(_deal_candidate(clock, "b", "a"), clock.now(), store)
+        assert result.shared_digest
+    async with _restart(tmp_path, fake, clock, "scheduler") as (engine, _):
+        wake = await engine.digest_if_due(clock.now(), woke=True)
+        if hour == 18:
+            assert wake is not None and not wake.items
+            assert engine.gates.stories["b"].digested_at == clock.now()
+        else:
+            assert wake is None
+        assert await engine.digest_if_due(clock.now(), woke=True) is None
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("delivered", [False, True])
+async def test_split_preserves_undelivered_reports(tmp_path, restart, delivered):
+    clock = FakeClock(et(*DAY, 10, 0))
+    fake = FakeMongo()
+
+    async def check(engine, store):
+        await engine.gates.submit(_deal_candidate(clock, "b"), clock.now(), store)
+        digest = await engine.build_digest("wake")
+        assert sorted(item.story_id for item in digest.items) == ([] if delivered else ["a", "b"])
+
+    async with _restart(tmp_path, fake, clock, "initial") as (engine, store):
+        await engine.gates.submit(_deal_candidate(clock, "a"), clock.now(), store)
+        await engine.gates.submit(_deal_candidate(clock, "b", "a"), clock.now(), store)
+        if delivered:
+            assert len((await engine.build_digest("wake")).items) == 1
+        if not restart:
+            await check(engine, store)
+    if restart:
+        async with _restart(tmp_path, fake, clock, "split") as (engine, store):
+            await check(engine, store)
+
+
+async def test_split_selects_ordinary_headline(monkeypatch):
+    clock = FakeClock(et(*DAY, 10, 0))
+    engine = make_engine(clock, FakeMarket(clock))
+    await engine.start(run_children=False)
+    active = "Microsoft to acquire Nvidia"
+    passive = "Nvidia agrees to be acquired by Microsoft"
+    for title in (active, passive):
+        await engine.on_news([make_article(title, "NVDA", clock.now())])
+    parts, _ = engine.clusterer.scoring_stories("NVDA")
+    first, peer = sorted(parts, key=lambda part: part.headline)
+    await engine.build_digest("wake")
+    candidate = _deal_candidate(clock, peer.id, first.id, Tier.DIGEST_PRIORITY)
+    await engine.gates.submit(candidate, clock.now(), engine.store)
+    # Looking for an absent peer in the hot store would cause a remote
+    # lookup on every scheduler tick while the reports are still joined.
+    get_story = engine.store.get_story
+
+    async def joined_story(story_id):
+        assert story_id != peer.id
+        return await get_story(story_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine.store, "get_story", joined_story)
+        await engine.digest_builder.pending_count(None, clock.now())
+    await engine.store.upsert_story(first)
+    await engine.store.upsert_story(peer)
+    [item] = (await engine.build_digest("wake")).items
+    assert (item.story_id, item.headline) == (peer.id, passive)
+    await engine.stop()
+
+
+@pytest.mark.parametrize("first_wake", [False, True])
+async def test_mongo_clears_shared_digest(tmp_path, first_wake):
+    clock = FakeClock(et(*DAY, 10, 0))
+    fake = FakeMongo()
+    async with _restart(tmp_path, fake, clock, "initial") as (engine, store):
+        await engine.gates.submit(_deal_candidate(clock, "a"), clock.now(), store)
+        if first_wake:
+            await engine.build_digest("wake")
+        await engine.gates.submit(_deal_candidate(clock, "b", "a"), clock.now(), store)
+        await engine.gates.submit(
+            _deal_candidate(clock, "b", tier=Tier.DIGEST_PRIORITY), clock.now(), store
+        )
+        await engine.build_digest("wake")
+        assert all(row.deal_digest is None for row in engine.gates.story_alerts.values())
+    async with _restart(tmp_path, fake, clock, "reloaded") as (_, store):
+        rows = await store.alerts()
+        assert len(rows) == 2
+        assert all(row.deal_digest is None for row in rows)
+
+
 async def test_shared_deal_digest_restores_both_gate_histories(tmp_path):
     clock = FakeClock(et(*DAY, 10, 0))
     fake = FakeMongo()
