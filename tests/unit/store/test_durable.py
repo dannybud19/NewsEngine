@@ -746,6 +746,68 @@ async def test_periodic_eviction_prunes_old_sqlite_keys(tmp_path: Path) -> None:
     db.close()
 
 
+@pytest.mark.parametrize("during_copy", [False, True])
+async def test_shutdown_preserves_acknowledged_offline_copies(
+    tmp_path: Path, during_copy: bool
+) -> None:
+    from unittest.mock import patch
+
+    from newsengine.store.ingest import FUTURE_REJECTS_KEY, dump_rejects
+
+    fake = FakeMongo()
+    clock = FakeClock(NOW)
+    db = LocalDB(tmp_path / "l.sqlite3")
+    store, _ = durable(fake, db, clock)
+    await store.init()
+    state = IngestState(key=FUTURE_REJECTS_KEY, cursor=dump_rejects({"future": NOW}))
+    await store.set_ingest_state(state)
+    group = alert(
+        1,
+        kind=AlertKind.MARKET_WIDE,
+        members=["NVDA", "AAPL", "MSFT"],
+        direction="up",
+        window_start=NOW,
+    )
+    assert await store.add_alert(group)
+    await store.upsert_article(art(1))
+    if during_copy:
+        copying = asyncio.Event()
+        resume = asyncio.Event()
+        remember = store._remember
+
+        async def pause(row, *, local):
+            copying.set()
+            await resume.wait()
+            await remember(row, local=local)
+
+        with patch.object(store, "_remember", pause):
+            draining = asyncio.create_task(store.drain())
+            await asyncio.wait_for(copying.wait(), timeout=5)
+            draining.cancel()
+            resume.set()
+            with pytest.raises(asyncio.CancelledError):
+                await draining
+        assert store.outbox_depth() == 0
+    else:
+        with (
+            patch.object(store.remote, "upsert_article", side_effect=asyncio.CancelledError),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await store.drain()
+        assert store.outbox_depth() == 1
+    await store.close()
+    assert store.outbox_depth() == 0
+    fake.server.down = True
+    offline, _ = durable(fake, db, clock)
+    await offline.init()
+    recovered = await offline.get_ingest_state(FUTURE_REJECTS_KEY)
+    assert recovered is not None and recovered.cursor == state.cursor
+    assert await offline.alerts() == [group]
+    assert not await offline.add_alert(group.model_copy(update={"id": "repeat"}))
+    await offline.close()
+    db.close()
+
+
 async def test_future_rejects_seen_offline_merge_with_mongo_on_recovery(tmp_path: Path) -> None:
     """Review round 1, finding 3 (store side): a degraded start wrote its own reject row;
     the warm-up adds Mongo's entries to it and queues the merged row."""

@@ -572,12 +572,22 @@ class DurableStore:
         error about one document sends that row to ``outbox_dead``."""
         async with self._drain_lock:
             copies: list[Alert | IngestState] = []
-            moved = await self._drain(copies)
-            # The normal acknowledgements and outage transition are complete.
-            # Keep the copies ordered without blocking the publishing task.
-            for row in copies:
-                await self._remember(row, local=True)
-            return moved
+            try:
+                return await self._drain(copies)
+            finally:
+                # Shutdown can cancel a later Mongo request or the copying
+                # itself. Finish acknowledged rows before releasing the lock.
+                if copies:
+                    pending = asyncio.create_task(self._save_copies(copies))
+                    try:
+                        await asyncio.shield(pending)
+                    except asyncio.CancelledError:
+                        await pending
+                        raise
+
+    async def _save_copies(self, copies: list[Alert | IngestState]) -> None:
+        for row in copies:
+            await self._remember(row, local=True)
 
     async def _drain(self, copies: list[Alert | IngestState]) -> int:
         moved = 0

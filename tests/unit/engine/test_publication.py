@@ -561,6 +561,39 @@ async def test_reference_switch_needs_no_arm_write(tmp_path, restart, delay):
             assert await bus_events(engine, "alert") == [push]
 
 
+async def test_shutdown_during_news_delivery_retains_rejected_url(tmp_path):
+    from newsengine.store.ingest import FUTURE_REJECTS_KEY
+
+    clock = FakeClock(et(*DAY, 10, 0))
+    cfg = settings(("NVDA",), 4)
+    fake = FakeMongo()
+    path = tmp_path / "db"
+    item = NewsItem(
+        provider="massive_news",
+        url="https://reuters.com/future",
+        headline="Nvidia releases earnings",
+        published_at=clock.now() + timedelta(hours=5),
+        first_seen_at=clock.now(),
+        tickers=("NVDA",),
+    )
+    async with durable(path, fake, clock, cfg) as engine:
+        engine._catchup = None
+        poller = engine.news_poller
+        poller.primaries = []
+        with (
+            patch.object(poller, "_poll_media", return_value=[item]),
+            patch.object(engine, "on_news", side_effect=asyncio.CancelledError) as delivery,
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await engine._news_loop()
+        delivery.assert_awaited_once()
+    fake.server.down = True
+    async with durable(path, fake, clock, cfg) as engine:
+        assert await engine.store.get_ingest_state(FUTURE_REJECTS_KEY)
+        corrected = item.model_copy(update={"published_at": clock.now()})
+        assert not await engine.news_poller.ingest([corrected])
+
+
 async def shared_write_run(path, sign, order, restart, flatten, fail_at=None):
     """Fail a specific statement once at the crossing, then advance to the next poll."""
     clock = FakeClock(et(*DAY, 10, 0))

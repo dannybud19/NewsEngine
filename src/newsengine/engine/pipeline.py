@@ -762,16 +762,19 @@ class Engine:
             now = self.clock.now()
             if not self.netgate.offline:
                 rejects = None
-                async with self._lock:
-                    await self.process_catch_up()
-                    if not self.catch_up_blocking:  # gap news is backfill, never live
-                        now = self.clock.now()
-                        async with self.netgate.cycle():
-                            articles, rejects = await self.news_poller.poll(now)
-                        await self.on_news(articles, now)
-                if self.enrichment is not None:
-                    self.enrichment.schedule_rechecks(now)
-                await self.news_poller.save_rejects(rejects)
+                try:
+                    async with self._lock:
+                        await self.process_catch_up()
+                        if not self.catch_up_blocking:  # gap news is backfill, never live
+                            now = self.clock.now()
+                            async with self.netgate.cycle():
+                                articles, rejects = await self.news_poller.poll(now)
+                            await self.on_news(articles, now)
+                    if self.enrichment is not None:
+                        self.enrichment.schedule_rechecks(now)
+                finally:
+                    # Save outside the lock even if shutdown interrupted delivery.
+                    await self.news_poller.save_rejects(rejects)
             now = self.clock.now()
             if self.netgate.offline:
                 nxt = now + timedelta(seconds=NAP_CHUNK_S)  # the price loop probes
