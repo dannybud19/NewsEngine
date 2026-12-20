@@ -6,8 +6,9 @@ The pytest cases also check delivery without requiring git history.
 import argparse
 import asyncio
 import json
+import random
 from datetime import timedelta
-from itertools import permutations
+from itertools import combinations, permutations
 from pathlib import Path
 
 import pytest
@@ -422,6 +423,90 @@ SNIPPETS.extend(
     )
 )
 
+OFFER_PAIR = ("NVDA", "Microsoft to Buy Nvidia", "Nvidia to Be Acquired by Microsoft")
+for variants in (
+    ("U.S. $45 billion", "U.K. $45 billion", "$45 billion"),
+    ("45 dollars per share", "45 U.S. dollars per share", "45 Canadian dollars per share"),
+    (
+        "USD 45 billion",
+        "EUR 45 billion",
+        "US$45 billion",
+        "$45 billion",
+        "45 billion",
+        "C$45 billion",
+        "£45 billion",
+        "€45 billion",
+    ),
+    (
+        "$45 per share",
+        "45 cents per share",
+        "$45 a share",
+        "$45/share",
+        "$45 per unit",
+        "$45",
+        "$45 per ADS",
+        "$45 per preferred share",
+    ),
+    (
+        "45 dollars",
+        "45 cents",
+        "45 euros",
+        "45 pounds",
+        "45 pence",
+        "45 yen",
+        "45 shares",
+        "45 units",
+    ),
+    ("$45 billion", "$45bn", "$45B", "$45.0 billion", "$45 million", "$45 trillion"),
+    ("$45 a share", "$45 per share", "$45-a-share", "$45 per common share", "$45 each"),
+):
+    SNIPPETS.extend(
+        (OFFER_PAIR, (f"The offer is {left}.", f"The offer is {right}."))
+        for left, right in combinations(variants, 2)
+    )
+SNIPPETS.extend(
+    (OFFER_PAIR, ("Expected to close in 2027.", text))
+    for text in (
+        "Regulators in 3 countries.",
+        "Bid of 2027.",
+        "Offer is $2027.",
+        "Bid in 2027 dollars.",
+    )
+)
+
+
+def deal_sequence(seed):
+    """A separate generator using reviewer A's seed range and snippet examples."""
+    rng = random.Random(seed)
+    symbols, active, passive = rng.choice(
+        [
+            OFFER_PAIR,
+            ("MSFT", ACTIVISION, "Activision agrees to be acquired by Microsoft"),
+            ("NVDA", BUY, "Nvidia to be acquired by Microsoft"),
+            ("NVDA", BUY, "Microsoft agrees to buy Nvidia"),
+            ("NVDA", BUY, "Nvidia to be acquired by Apple"),
+            ("MSFT", "Microsoft to buy AMD GPUs", "Nvidia GPUs to be bought by Microsoft"),
+        ]
+    )
+    prices = ("", " for $69 billion", " for $69bn", " for $15 a share")
+    pair = (symbols, active + rng.choice(prices), passive + rng.choice(prices))
+    snippets = tuple(
+        rng.choice(
+            [
+                None,
+                "Shares rose 5%.",
+                "Shares rose 2.5 percent.",
+                "Expected to close in 2027.",
+                "Completion by 2028.",
+                "Regulators in 3 countries.",
+                "The bid is USD 45 billion.",
+            ]
+        )
+        for _ in range(2)
+    )
+    return pair, rng.choice([False, True]), snippets
+
+
 # Generated independently of the metric parser. Only the direct forms
 # with a matching direction are allowed to differ from the baseline.
 EPS_FORMS = {
@@ -573,6 +658,50 @@ async def test_distinct_offers(pair, snippets, reverse):
     result = await outcome(pair, reverse, snippets=snippets)
     assert len(result["stories"]) == 2 * len(pair[0].split())
     assert not result["pushes"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("price", ["", " for $69 billion", " for $15 a share"])
+@pytest.mark.parametrize(
+    "snippets",
+    [
+        ("Expected to close in 2027.", "Shares rose 5%."),
+        ("Closing by 2028.", "Shares rose 2.5 percent."),
+        ("Closes in 2027.", "Completion in 2028."),
+        ("Shares rose 7%.", "Shares fell 9%."),
+    ],
+)
+async def test_price_ignores_dates_and_percentages(reverse, price, snippets):
+    symbols, active, passive = OFFER_PAIR
+    result = await outcome((symbols, active + price, passive + price), reverse, snippets=snippets)
+    [story] = result["stories"]
+    assert story["corroboration"] == "confirmed"
+    [push] = result["pushes"]
+    assert push["kind"] == "critical_news"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "amount", ["USD 45 billion", "$45 per share", "45 cents per share", "$45bn"]
+)
+async def test_price_in_title_matches_price_in_snippet(reverse, amount):
+    symbols, active, passive = OFFER_PAIR
+    pair = (symbols, active + f" for {amount}", passive)
+    snippets = ("Shares rose 5%.", f"The offer is {amount.lower()}.")
+    result = await outcome(pair, reverse, snippets=snippets)
+    [story] = result["stories"]
+    assert story["corroboration"] == "confirmed"
+    [push] = result["pushes"]
+    assert push["kind"] == "critical_news"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("suffix", [", closes in 2027", "; shares rose 5%"])
+async def test_non_price_title_context(reverse, suffix):
+    symbols, active, passive = OFFER_PAIR
+    result = await outcome((symbols, active + suffix, passive), reverse)
+    [story] = result["stories"]
+    assert story["corroboration"] == "confirmed"
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -874,6 +1003,41 @@ async def differential(record, compare):
     baseline = json.loads(compare.read_text()) if compare else {}
     results = {}
     failures = []
+    joins = pushes = 0
+    for seed in range(910000, 911200):
+        key = f"deal-{seed}"
+        pair, reverse, snippets = deal_sequence(seed)
+        result = await outcome(pair, reverse, snippets=snippets)
+        results[key] = result
+        if compare:
+            before = baseline[key]
+            pushes += len(before["pushes"])
+            if before["pushes"]:
+                assert before["pushes"] == [
+                    {
+                        k: v
+                        for k, v in p.items()
+                        if k not in ("prev_close_price", "move_prev_close_pct")
+                    }
+                    for p in result["pushes"]
+                ], key
+            assert len(result["stories"]) <= len(before["stories"]), key
+            if len(result["stories"]) < len(before["stories"]):
+                joins += 1
+                [story] = result["stories"]
+                assert story["corroboration"] == "confirmed", key
+                # Validate the generated evidence independently of the matcher.
+                _, active, passive = pair
+                assert active.partition(" for ")[2] == passive.partition(" for ")[2], key
+                assert (active.partition(" for ")[0], passive.partition(" for ")[0]) in (
+                    OFFER_PAIR[1:],
+                    (ACTIVISION, "Activision agrees to be acquired by Microsoft"),
+                    (BUY, "Nvidia to be acquired by Microsoft"),
+                ), key
+                for snippet in snippets:
+                    if snippet and ("3 countries" in snippet or "USD" in snippet):
+                        assert snippets[0] == snippets[1], key
+    print(joins, "joins in 1200 deal sequences,", pushes, "baseline pushes retained")
     for pair in [*SINGLE, *EARNINGS_GRID]:
         for reverse in (False, True):
             key = json.dumps(["generated", pair, reverse])

@@ -711,7 +711,7 @@ async def test_pending_company_step_keeps_main_delivery(order, trigger, peer) ->
             assert pushes[0].payload == apple and apple["ladder_level"] == 4
             assert set(group["members"]) == {"MSFT", "NVDA"}
         else:
-            assert pushes[0].payload == group and set(group["members"]) == {"MSFT", "NVDA"}
+            assert pushes[0].payload == group and set(group["members"]) == set(order)
             assert apple["ladder_level"] == 4 and apple["move_pct"] == -5.5
     else:
         assert len(pushes) == 1 and set(group["members"]) == set(order)

@@ -184,7 +184,7 @@ class Engine:
         self.symbols = list(settings.symbols)
         self.quiet = QuietHours(settings.quiet_hours)
         self.bus = EventBus(event_log, clock)
-        self._poll_events: dict[asyncio.Task[Any], list[tuple[Alert, str]]] = {}
+
         self._bg: set[asyncio.Future[Any]] = set()
         if isinstance(store, DurableStore):
             # mongo -> mongo_degraded -> mongo flips become bus status events [O-25]
@@ -733,19 +733,8 @@ class Engine:
         self.observe_all(now)
         for sym in self.symbols:
             await self.gates.observe_persist(sym, self._states[sym], now, self.store)
-        # Preserve the exact evaluation order. A group may precede an
-        # individual interrupt, so render after this poll's last decision.
-        task = asyncio.current_task()
-        assert task is not None
-        self._poll_events[task] = []
-        try:
-            for sym in self.symbols:
-                await self.evaluate(sym, now)
-        finally:
-            pending = self._poll_events.pop(task)
-            pushes = [row for row, kind in pending if kind == "alert"]
-            for row, kind in pending:
-                await self._send(row, kind, pushes)
+        for sym in self.symbols:
+            await self.evaluate(sym, now)
 
     def observe_all(self, now: datetime) -> dict[str, PriceState]:
         self._states = {sym: self.book.state(sym, now) for sym in self.symbols}
@@ -904,32 +893,20 @@ class Engine:
         return composed
 
     async def _publish(self, alert: Alert, type_: str) -> None:
-        task = asyncio.current_task()
-        pending = self._poll_events.get(task) if task is not None else None
-        if pending is not None and (
-            pending or (alert.kind is AlertKind.MARKET_WIDE and type_ == "alert")
-        ):
-            # Only a group and the events following it need to wait.
-            pending.append((alert.model_copy(deep=True), type_))
-            return
-        await self._send(alert, type_, [])
-
-    async def _send(self, alert: Alert, type_: str, pushes: list[Alert]) -> None:
-        original = self.gates.alerts.get(alert.id, alert)
-        earlier = []
-        if alert.kind is AlertKind.MARKET_WIDE and alert.tier is Tier.INTERRUPT:
-            earlier = [
-                row
-                for row in self.gates.alerts.values()
-                if row.tier is Tier.INTERRUPT
-                and row.seq is not None
-                and row.created_at <= alert.created_at
-            ]
-        alert = present_event(alert, [*earlier, *pushes], self.settings)
-        ev = await self.bus.publish(type_, alert.model_dump(mode="json"))
-        if original.seq is None:
-            original.seq = ev.seq
-            await self._write(original)
+        # A later ticker may still be held, capped or fail to publish. Only
+        # earlier published interrupts can cover a peer at this point.
+        earlier = (
+            row
+            for row in self.gates.alerts.values()
+            if row.tier is Tier.INTERRUPT
+            and row.seq is not None
+            and row.created_at <= alert.created_at
+        )
+        shown = present_event(alert, earlier, self.settings)
+        ev = await self.bus.publish(type_, shown.model_dump(mode="json"))
+        if alert.seq is None:
+            alert.seq = ev.seq
+            await self._write(alert)
 
     async def _write(self, alert: Alert) -> None:
         try:

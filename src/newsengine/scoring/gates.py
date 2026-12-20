@@ -238,7 +238,13 @@ class AlertGates:
         """A session-close move starts its own ladder, including during group replay."""
         previous = lad.ref_type
         lad.ref_type = reference.value
-        if previous is None or previous == lad.ref_type:
+        # Losing the bell print on restart falls back to the previous
+        # close. That is not a second bell: retain the recovered ladder.
+        if (
+            previous is None
+            or previous == lad.ref_type
+            or reference is not ReferenceType.SESSION_CLOSE
+        ):
             return False
         rearm = bool(lad.digest_dirs or lad.ladder_dirs or any(f[2] == lad.arm for f in lad.fired))
         if rearm:
@@ -329,7 +335,14 @@ class AlertGates:
         bell (previous close) never takes in an after-hours move measured from today's
         close, and the other way round [O-76]."""
         alert = self.alerts.get(group.alert_id)
-        return alert is None or alert.reference_type is c.reference_type
+        if alert is None or alert.reference_type is c.reference_type:
+            return True
+        # On restart the stored group can outlive the closing print.
+        # Allow the usual previous-close join if its leader also fell back.
+        if alert.reference_type is ReferenceType.SESSION_CLOSE:
+            leader = self.peers().get(alert.tickers[0])
+            return leader is not None and leader.reference_type is c.reference_type
+        return False
 
     def _peers_with(
         self,
@@ -616,8 +629,9 @@ class AlertGates:
             row.gate_trace.append(OBSERVATION_CROSSING + crossing)
             # The price and its comparisons are one observation. Update the paired news
             # reference together, including when it first becomes available [O-35, O-76].
-            new_reference = (
-                row.reference_type != c.reference_type or row.session_day != c.session_day
+            new_reference = row.session_day != c.session_day or (
+                c.reference_type is ReferenceType.SESSION_CLOSE
+                and row.reference_type != c.reference_type
             )
             row = row.model_copy(
                 update={

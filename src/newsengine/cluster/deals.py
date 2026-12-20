@@ -12,26 +12,44 @@ _NAME = r"[A-Z][\w&-]*(?::\w+)?(?: [A-Z][\w&-]*){0,2}"
 _DEAL = re.compile(
     rf"(?P<left>{_NAME}) "
     r"(?i:(?:agrees? to |to )?(?:(?:acquire|buy)s?|(?P<passive>be (?:acquired|bought) by))) "
-    rf"(?P<right>{_NAME})(?i: for \$[\d,.]+(?: ?(?:million|billion|trillion|[mbt])| a share)?)?\.?"
+    rf"(?P<right>{_NAME})"
+    r"(?i: for (?:[a-z]{2,3} ?)?[$€£¥₹]?\s*\d+(?:,\d{3})*(?:\.\d+)?"
+    r"(?: ?(?:thousand|million|billion|trillion|mn|bn|tn|[kmbt]))?"
+    r"(?: (?:cents?|dollars?|euros?|pounds?|pence|yen|[a-z]{3}))?"
+    r"(?:(?: per | a |/)(?:share|unit|ads))?)?"
+    r"(?i:[,;] (?:closes? (?:in|by) (?:19|20|21)\d{2}|"
+    r"shares (?:rose|fell) \d+(?:\.\d+)? ?(?:%|percent)))?\.?"
 )
 
 
-# Price evidence may have any currency prefix or suffix, or none. Keep
-# digits even in an otherwise unrecognised format: a mismatch is enough
-# to decline an optional deal join.
-_NUMBER = re.compile(
-    r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*"
-    r"(?:(thousand|million|billion|trillion|mn|bn|tn|[kmbt])\b)?",
-    re.I,
+# Remove only unambiguous non-prices. In particular a four-digit
+# amount, even one in the range of modern years, is still a possible bid.
+_YEAR = re.compile(
+    r"\b(?:in|by|until|through|during|before|after|early|late|mid|"
+    r"january|february|march|april|may|june|july|august|september|october|"
+    r"november|december)\s+(?:19|20|21)\d{2}"
+    r"(?=$|[.,;:!?](?!\d)|\s+(?:and|or|if|pending|subject|following|after|before)\b)"
+)
+_PERCENT = re.compile(r"(?<![\w.,])\d+(?:,\d{3})*(?:\.\d+)?\s*(?:%|per\s*cent\b|pct\b)")
+
+# Keep unknown currency and unit words verbatim. Split at sentence and
+# offer boundaries, never between a number and its unit. Ambiguous extra
+# wording can decline a join but cannot equate two different units.
+_BOUNDARY = re.compile(
+    r"[;:!?]|(?<!\b[a-z])\.(?!\d)|,(?!\d)|\b(?:for|is|was|at|worth|offers?|bid|valued|"
+    r"and|or|after|before|with|from|to|of|on|will|would|premium|deal)\b"
 )
 
 
-def deal_numbers(title: str, snippet: str | None) -> set[tuple[str, str]]:
-    return {
-        (digits.replace(",", ""), magnitude.lower())
-        for text in (title, snippet or "")
-        for digits, magnitude in _NUMBER.findall(text)
-    }
+def deal_numbers(title: str, snippet: str | None) -> set[str]:
+    expressions = set()
+    for text in (title, snippet or ""):
+        normalized = " ".join(text.casefold().split())
+        prices = _YEAR.sub(";", _PERCENT.sub(";", normalized))
+        for phrase in _BOUNDARY.split(prices):
+            if re.search(r"\d", phrase):
+                expressions.add(phrase.strip())
+    return expressions
 
 
 def company_ids(aliases: dict[str, list[str]]) -> dict[str, str]:
@@ -51,7 +69,7 @@ def deal_side(
     title: str, ticker: str, role: EventType, names: dict[str, str]
 ) -> tuple[str, bool] | None:
     """Exact other party and voice, only when the watched party fits its existing role."""
-    match = _DEAL.fullmatch(title)
+    match = _DEAL.fullmatch(" ".join(title.split()))
     if not match:
         return None
     passive = bool(match["passive"])

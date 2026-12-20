@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from newsengine.cluster.deals import company_ids, deal_side
+from newsengine.cluster.deals import company_ids, deal_numbers, deal_side
 from newsengine.cluster.guards import (
     Features,
     counterparty,
@@ -121,6 +121,22 @@ def test_counterparty() -> None:
     assert counterparty("Alphabet agrees to be acquired by Apple's rival") == "apple"
     assert counterparty("Microsoft to buy gaming studio for $2 billion") is None
     assert counterparty("Microsoft cuts guidance") is None
+
+
+def test_literal_offer_expressions() -> None:
+    assert deal_numbers(
+        "Microsoft to buy Nvidia for $69 billion", "Closes in 2027."
+    ) == deal_numbers(
+        "Nvidia to be acquired by Microsoft", "The offer is $69   BILLION. Shares rose 5%."
+    )
+    assert deal_numbers("Expected to close by 2028", "Premium of 3.2 percent") == set()
+    assert deal_numbers("Closes in 2027", "Closing in June 2028") == set()
+    for amount in ("USD 45 billion", "$45 per share", "45 yen", "45 per preferred share"):
+        assert deal_numbers(f"Microsoft to buy Nvidia for {amount}", None) == deal_numbers(
+            "Nvidia to be acquired by Microsoft", f"The offer is {amount.upper()}."
+        )
+    for text in ("2027", "in 2027 dollars", "by 2027.50", "$2027", "3 countries", "5 shares"):
+        assert deal_numbers(text, None)
 
 
 def test_counterparty_seen_from_the_watched_company() -> None:

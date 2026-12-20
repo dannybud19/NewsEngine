@@ -18,6 +18,8 @@ from tests.fakes.prices import quote
 from tests.unit.cluster.helpers import make_article
 
 DAY = (2026, 12, 16)
+STARTS = [(9, 30), (10, 0), (12, 56), (14, 0), (16, 0)]
+RESTART_SEEDS = (*range(240000, 241600), *range(810000, 811600))
 TICKERS = ("AAPL", "MSFT", "NVDA")
 PRODUCT = "Apple unveils new iPhone lineup"
 CEO = "Apple CEO Tim Cook resigns"
@@ -202,12 +204,17 @@ async def send_news(engine, clock, ticker, headline):
     )
 
 
-async def random_headlines(seed, *, restart=False):
+async def random_headlines(seed, *, restart=False, missing_close=False, breakthrough=None):
     """Reproduce a poll and news schedule independently of hash or iteration order."""
     rng = random.Random(seed)
-    start = rng.choice([(9, 30), (10, 0), (12, 56), (14, 0), (16, 0)])
+    start = rng.choice(STARTS)
+    if missing_close:
+        start = (16, 0)
     clock = FakeClock(et(*DAY, *start))
-    cfg = engine_settings(price={"trigger_pct": rng.choice([3, 4])})
+    cfg = engine_settings(
+        price={"trigger_pct": rng.choice([3, 4])},
+        alerts={"quiet_breakthrough_pct": breakthrough},
+    )
     order = [*TICKERS, *rng.sample(["GOOGL", "AMZN"], rng.randrange(3))]
     rng.shuffle(order)
     by_symbol = {t.symbol: t for t in cfg.tickers}
@@ -229,7 +236,7 @@ async def random_headlines(seed, *, restart=False):
                 clock, FakeMarket(clock), cfg=cfg, store=engine.store, event_log=engine.event_log
             )
             await engine.start(run_children=False)
-            if start == (16, 0):
+            if start == (16, 0) and not missing_close:
                 # A memory-only restart loses the bell print. Supply the
                 # same recorded close so O-76 keeps its pre-restart reference.
                 for ticker in order:
@@ -252,6 +259,11 @@ async def random_headlines(seed, *, restart=False):
     fired = {tk: [list(step) for step in sorted(engine.gates.ladders[tk].fired)] for tk in order}
     result = await deliveries(engine)
     result["fired"] = fired
+    if missing_close:
+        restarted_at = et(*DAY, 16, 1) + timedelta(minutes=restart_poll)
+        for row in result["pushes"]:
+            if row["delivered_at"] >= restarted_at.isoformat():
+                assert row["reference_type"] == "prev_regular_close"
     result["trigger"] = cfg.price.trigger_pct
     return result
 
@@ -282,7 +294,9 @@ async def test_direct_four_and_first_rung_peers(order, quiet, sign, delay):
     assert group["kind"] == "market_wide" and group["move_pct"] == pytest.approx(sign * 3.5)
     if not quiet:
         assert rows[0] == (own if delay or order[0] == "AAPL" else group)
-    assert set(group["tickers"]) == {"MSFT", "NVDA"}
+    # A group published first cannot rely on a future interrupt.
+    expected = set(TICKERS) if not quiet and rows[0] == group else {"MSFT", "NVDA"}
+    assert set(group["tickers"]) == expected
 
 
 @pytest.mark.parametrize("order", list(permutations(TICKERS)))
@@ -681,6 +695,14 @@ async def test_deferred_reversal_keeps_original_arm_on_restart(sign):
     await engine.stop()
 
 
+async def test_missing_close_retains_product_at_wake():
+    result = await random_headlines(960036, restart=True, missing_close=True, breakthrough=4.5)
+    assert [row["kind"] for row in result["pushes"]] == ["price_only", "price_only"]
+    product, group = result["digest"]
+    assert product["headline"] == PRODUCT and product["move_pct"] == 4
+    assert group["stored_members"] == ["MSFT", "AAPL", "AMZN", "NVDA"]
+
+
 async def test_capped_apple_reversal_with_google():
     order = ("NVDA", "GOOGL", "AAPL")
     engine, clock = await signed_engine(3, 10, order)
@@ -689,7 +711,7 @@ async def test_capped_apple_reversal_with_google():
     await poll_group(engine, clock, {**prices, "AAPL": 94.5}, 5)
     result = await deliveries(engine)
     group, google = result["pushes"]
-    assert group["members"] == ["NVDA", "AAPL"] and "AAPL" in group["reason"]
+    assert group["members"] == ["NVDA", "AAPL", "GOOGL"] and "AAPL" in group["reason"]
     assert google["tickers"] == ["GOOGL"] and google["ladder_level"] == 4
     [apple] = result["digest"]
     assert apple["ticker"] == "AAPL" and apple["move_pct"] == -5.5
@@ -713,24 +735,32 @@ async def test_superseded_group_preserves_amazon_ceo_step():
 
 
 @pytest.mark.parametrize("hour", [10, 14])
-async def test_trimmed_group_explains_other_movers(hour):
-    engine, clock = await signed_engine(3, hour)
+@pytest.mark.parametrize("order", [("MSFT", "NVDA", "AAPL"), ("NVDA", "MSFT", "AAPL")])
+async def test_trimmed_group_explains_other_movers(hour, order):
+    engine, clock = await signed_engine(3, hour, order)
     await poll_group(engine, clock, {"MSFT": 103.5, "AAPL": 104.5, "NVDA": 104.5}, 5)
     result = await deliveries(engine)
     [group] = [r for r in result["pushes"] + result["digest"] if r["kind"] == "market_wide"]
     assert set(group["stored_members"]) == set(TICKERS)
-    count = 1 if hour == 10 else 2
+    count = 2 if hour == 14 else order.index("MSFT")
     assert len(group["tickers"]) == 3 - count
-    assert f"3 movers, {count} shown separately" in (group.get("reason") or group["headline"])
+    if count:
+        assert f"3 movers, {count} shown separately" in (group.get("reason") or group["headline"])
+    else:
+        assert "shown separately" not in group["reason"] and set(group["members"]) == set(order)
 
 
 @pytest.mark.parametrize("sign", [-1, 1])
-async def test_event_log_only_restart_recovers_full_membership(sign):
-    engine, clock = await signed_engine(3, 10)
+@pytest.mark.parametrize("order", [("MSFT", "NVDA", "AAPL"), ("AAPL", "MSFT", "NVDA")])
+async def test_event_log_only_restart_recovers_full_membership(sign, order):
+    engine, clock = await signed_engine(3, 10, order)
     prices = dict.fromkeys(TICKERS, 100 + sign * 3.5)
     await poll_group(engine, clock, {**prices, "AAPL": 100 + sign * 4.5}, 5)
-    group, apple = await bus_events(engine, "alert")
-    assert group.payload["members"] == ["MSFT", "NVDA"]
+    pushes = await bus_events(engine, "alert")
+    group, apple = sorted(pushes, key=lambda e: e.payload["kind"])
+    assert pushes[0] == (apple if order[0] == "AAPL" else group)
+    expected = ["MSFT", "NVDA"] if pushes[0] == apple else ["MSFT", "AAPL", "NVDA"]
+    assert group.payload["members"] == expected
     assert apple.payload["tickers"] == ["AAPL"]
     [original] = [a for a in await engine.store.alerts() if a.id == group.payload["id"]]
     assert set(original.members) == set(TICKERS)
@@ -746,8 +776,11 @@ async def test_event_log_only_restart_recovers_full_membership(sign):
     assert restored.reason == original.reason
     # The later NVDA join changes only the internal trace, so there is no update event.
     assert original.gate_trace == [*restored.gate_trace, "member joined NVDA"]
+    # The first delivered row owns the initial crossing, including
+    # when the 4% Apple push came first and the group was shortened.
     assert (
-        restarted.gates.ladders["AAPL"].alert_ids[(3, original.direction.value, 0)] == original.id
+        restarted.gates.ladders["AAPL"].alert_ids[(3, original.direction.value, 0)]
+        == pushes[0].payload["id"]
     )
     await restarted.stop()
 
@@ -863,6 +896,13 @@ def check_delivery(key, baseline, result, trigger):
         for old, new in zip(before, after, strict=True):
             if old == new:
                 continue
+            if channel == "pushes" and new["reference_type"] == "session_close":
+                # Before a restart, the bell print and previous close are
+                # both $100 here. Check which print was available at delivery.
+                assert new["ref_price"] == old["ref_price"] == 100
+                assert new["ref_time"] == "2026-12-16T21:00:00Z"
+                assert old["reference_type"] == "prev_regular_close"
+                old.update(reference_type=new["reference_type"], ref_time=new["ref_time"])
             if channel == "digest" and new["direction"] != old["direction"]:
                 # Main updates the amount without its direction on deferred reversals.
                 assert old["move_pct"] and new["direction"] == (
@@ -903,14 +943,32 @@ def check_delivery(key, baseline, result, trigger):
     assert baseline == result, (key, baseline, result)
 
 
+def missing_close_cases():
+    # Repeat every bell restart from round 9 plus fresh schedules that
+    # can interrupt after hours, with no snapshot or replacement bar.
+    for seed in RESTART_SEEDS:
+        if random.Random(seed).choice(STARTS) == (16, 0):
+            yield seed, None
+    for seed in range(960000, 961200):
+        yield seed, (4.5, 7)[seed % 2]
+
+
 async def differential(record, compare):
     baseline = json.loads(compare.read_text()) if compare else {}
     results = {}
-    for seed in (*range(3000), *range(240000, 241600), *range(810000, 811600)):
+    for seed in (*range(3000), *RESTART_SEEDS):
         key = f"random-{seed}"
         results[key] = await random_headlines(seed, restart=seed >= 240000)
         if compare:
             check_delivery(key, baseline[key], results[key], results[key]["trigger"])
+    for seed, breakthrough in missing_close_cases():
+        key = f"missing-{seed}"
+        result = await random_headlines(
+            seed, restart=True, missing_close=True, breakthrough=breakthrough
+        )
+        results[key] = result
+        if compare:
+            check_delivery(key, baseline[key], result, result["trigger"])
     for case in STEP_CASES:
         key = json.dumps(case)
         result = await steps(*case)
