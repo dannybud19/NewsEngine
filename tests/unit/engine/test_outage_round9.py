@@ -58,7 +58,10 @@ async def test_r9_1_group_row_of_an_earlier_version_with_a_late_join(
         await box.stop()
     await box.start()
     try:
-        await clock.run_until(day + 17 * MIN)
+        with monkeypatch.context() as round9:  # the join as the round 9 version wrote it:
+            # only the joiner is dated (later versions date the earlier members too)
+            round9.setattr(gates_mod.AlertGates, "_date_earlier_members", lambda *_: None)
+            await clock.run_until(day + 17 * MIN)
         assert await pushed() == first
         [row] = await remote_on(fake).alerts()
         assert row.members == [*GROUP, "GOOGL"]

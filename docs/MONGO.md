@@ -172,10 +172,17 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   The start loads only the hot window of the cache, so it stays quick with a large
   cache (D-02). The outbox is read the same way at the start: pending writes are
   replayed in pages, and old cached alerts on their way to Mongo are left in the outbox
-  to drain in their turn. While a ticker is held, every further price step of it is
-  held too (a higher step, or one on the other side reached without a quote under the
-  re-arm level): it is the same standing move, so it is not alerted under a new id, and
-  it shows in `/health` `held_moves` until a live reset or a matching Mongo row. The
+  to drain in their turn. A hold covers only steps whose history is unknown. While a
+  ticker is held and its history is still unknown (Mongo has not answered since the
+  start and the SQLite file cannot vouch), every further price step of it is held too
+  (a higher step, or one on the other side reached without a quote under the re-arm
+  level): it may be the same standing move, so it is not alerted under a new id, and
+  it shows in `/health` `held_moves` until a live reset or a matching Mongo row. Once
+  history is known, a live crossing of a higher step that no stored row has alerts as
+  usual, also while the lower step is still held. A member of a market-wide row made
+  before members were dated is dated when another member joins later, so a reset it
+  had before that join still counts after a restart; a recorded reset ends such a
+  member's step once, however many starts read it. The
   re-arm counters kept in Mongo carry the date of each ticker's last reset, so a
   restart that lost SQLite but kept a snapshot still knows the reset and alerts the
   next crossing. A market-wide row written before members were dated restores every

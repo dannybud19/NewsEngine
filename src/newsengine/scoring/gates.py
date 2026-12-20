@@ -124,6 +124,15 @@ def _joins(alert: Alert) -> dict[str, tuple[int, datetime]]:
     return out
 
 
+def _dated_from_the_start(alert: Alert, joins: dict[str, tuple[int, datetime]]) -> bool:
+    """True when a market-wide row has its maker's own join in it (dated at creation, to
+    Mongo's millisecond): this version made it, so every member that fired has a line."""
+    return any(
+        timedelta(0) <= at - alert.created_at < timedelta(milliseconds=1)
+        for _, at in joins.values()
+    )
+
+
 def _unused_floor(lad: _Ladder) -> bool:
     """A raised arm on which no alert was made (steps carried onto it do not count)."""
     return lad.arm >= UNRECONCILED_ARM_BASE and not any(
@@ -865,11 +874,27 @@ class AlertGates:
         # joining suppresses only the first step [review #18 item 1]
         self._fire_ladder(lad, self.first_rung, direction.value, group.alert_id)
         if alert is not None:
+            self._date_earlier_members(alert)
             alert.members = list(group.members)
             alert.tickers = list(group.members)
             alert.updated_at = now
             alert.gate_trace.append(_joined(ticker, lad.arm, now))
         return GateResult("update", alert, [*trace, f"market_wide:joined by {ticker}"])
+
+    def _date_earlier_members(self, alert: Alert) -> None:
+        """Before a row from an earlier version changes, write down what is still known
+        of its undated members: the arm each one's step is on and the latest time it can
+        have fired. The change moves ``updated_at``, the only bound on that time, so a
+        reset a member had before it would otherwise look older than the step [O-51]."""
+        joins = _joins(alert)
+        if _dated_from_the_start(alert, joins):
+            return
+        for tk in alert.members or alert.tickers:
+            if tk.upper() in joins:
+                continue
+            lad = self._lad(tk)
+            arm = next((s[2] for s, i in sorted(lad.alert_ids.items()) if i == alert.id), lad.arm)
+            alert.gate_trace.append(_joined(tk, arm, self._fired_at(tk, alert)))
 
     # ------------------------------------------------------------ build and record
     def _build(
@@ -956,14 +981,10 @@ class AlertGates:
                 self._fire_ladder(lad, self.first_rung, d, alert.id)
             else:  # rebuild: each member's step, on its own arm
                 joins = _joins(alert)
-                # A row dates its members from the start when its maker's own join is in
-                # it (dated at creation, to Mongo's millisecond). Then a member without a
-                # line fired no step. In a row an earlier version made, such a member may
-                # have: it counts as delivered, on today's arm, never as re-armed.
-                dated = any(
-                    timedelta(0) <= at - alert.created_at < timedelta(milliseconds=1)
-                    for _, at in joins.values()
-                )
+                # In a row that dates its members from the start, a member without a line
+                # fired no step. In a row an earlier version made, such a member may have:
+                # it counts as delivered (see ``rebuild_from_alerts``), never as re-armed.
+                dated = _dated_from_the_start(alert, joins)
                 for tk in dict.fromkeys([*members, *joins]):  # a group only holds first steps
                     if tk.upper() not in joins:
                         if not dated:
@@ -1122,9 +1143,17 @@ class AlertGates:
             lad.carried |= old.carried & lad.fired
             for step, alert_id in old.alert_ids.items():
                 lad.alert_ids.setdefault(step, alert_id)
-        for a, tk in self._group_rows:  # joined before joins were dated: on today's arm
+        for a, tk in self._group_rows:  # a member that joined before joins were dated
             assert a.direction is not None
-            self._fire_ladder(self._lad(tk), self.first_rung, a.direction.value, a.id)
+            lad = self._lad(tk)
+            # Its arm is not known. It is delivered and in force (today's arm) unless a
+            # recorded reset is dated after the latest time it can have fired: then the
+            # reset has ended it and moved the arm on, once, so the step goes on the arm
+            # before. Reading the same reset again changes nothing [O-51].
+            reset = self.resets.get(tk.upper())
+            ended = reset is not None and self._fired_at(tk, a) < reset
+            arm = max(lad.arm - 1, 0) if ended else lad.arm
+            self._fire_ladder(lad, self.first_rung, a.direction.value, a.id, arm)
         self._group_rows = []
         for tk in list(self.ladders):
             self.carry_live_steps(tk)
