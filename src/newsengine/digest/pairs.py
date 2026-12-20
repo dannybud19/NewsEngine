@@ -3,6 +3,7 @@
 from collections.abc import Callable
 
 from newsengine.cluster.deals import company_ids, deal_numbers, deal_side
+from newsengine.cluster.guards import fiscal_periods
 from newsengine.config import Settings
 from newsengine.digest.metrics import complementary, reported_metric
 from newsengine.models import Article, DigestItem, PairedDigestItem
@@ -20,7 +21,8 @@ def _pair_key(
         metric, direction, issuer = reported_metric(item.headline)
         if not metric or (issuer and names.get(issuer) != item.ticker):
             return None
-        return (item.ticker, role, direction), metric == "eps"
+        periods = sorted(fiscal_periods(item.headline))
+        return (item.ticker, role, direction, *periods), metric == "eps"
     if role not in (EventType.MA_ACQUIRER, EventType.TAKEOVER_TARGET) or not article_for_url:
         return None
     side = deal_side(item.headline, item.ticker, role, names)

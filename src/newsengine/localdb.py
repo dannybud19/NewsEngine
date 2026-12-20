@@ -96,14 +96,18 @@ class LocalDB:
     async def fetch(self, sql: str, params: Params = ()) -> list[tuple[Any, ...]]:
         return await asyncio.to_thread(self.fetch_sync, sql, params)
 
-    async def read_cache(self, sql: str, params: Params) -> list[tuple[Any, ...]]:
-        """Keep small reads local when idle. Never wait for a writer on the event loop."""
-        if not self._lock.acquire(blocking=False):
-            return await self.fetch(sql, params)
+    async def read_cache(self, sql: str, params: Params = ()) -> list[tuple[Any, ...]]:
+        """Keep idle reads local. Retry a transient recovery read once on a worker."""
         try:
-            return self._conn.execute(sql, tuple(params)).fetchall()
-        finally:
-            self._lock.release()
+            if not self._lock.acquire(blocking=False):
+                return await self.fetch(sql, params)
+            try:
+                return self._conn.execute(sql, tuple(params)).fetchall()
+            finally:
+                self._lock.release()
+        except sqlite3.Error as exc:
+            get_logger(__name__).warning("store.recovery_read_retry", error=type(exc).__name__)
+            return await self.fetch(sql, params)
 
     # ------------------------------------------------------------ kv helpers
     def kv_get(self, key: str) -> str | None:

@@ -301,13 +301,16 @@ async def test_refusal_never_becomes_a_restorable_alert(
 
 
 @pytest.mark.parametrize("restart", [False, True])
-async def test_failed_outbox_insert_can_retry(tmp_path: Path, restart: bool) -> None:
+async def test_failed_outbox_insert_keeps_attempt(tmp_path: Path, restart: bool) -> None:
     fake = FakeMongo()
     clock = FakeClock(uk(*DAY, 10, 0))
 
     async def retry(engine, store):
-        assert (await engine.submit(_critical(clock.now()), clock.now())).action == "new"
-        assert len(await bus_events(engine, "alert")) == 1
+        result = await engine.submit(_critical(clock.now()), clock.now())
+        assert result.action == "update"
+        assert not await bus_events(engine, "alert", "alert_deferred")
+        updates = await bus_events(engine, "alert_updated")
+        assert [e.payload["id"] for e in updates] == ([] if restart else [result.alert.id])
         assert await store.flush()
         assert len(await store.remote.alerts()) == 1
 
@@ -322,7 +325,9 @@ async def test_failed_outbox_insert_can_retry(tmp_path: Path, restart: bool) -> 
         db.execute_sync("DROP TRIGGER fail_alert")
         assert await bus_events(engine, "alert") == []
         assert store.recovery.kv_get("alertkey:critical_news|s1|interrupt") is None
-        assert await store.hot.alerts() == []
+        [attempt] = await store.hot.alerts()
+        assert attempt.seq is None and attempt.story_id == "s1"
+        assert engine.gates.interrupts == [clock.now()]
         assert store.outbox_depth() == 0
         if not restart:
             await retry(engine, store)
@@ -360,17 +365,21 @@ async def test_deferred_upgrade_survives_degraded_restart(tmp_path: Path, pendin
         with pytest.raises(sqlite3.IntegrityError, match="upgrade failed"):
             await engine.submit(step(7), clock.now())
         db.execute_sync("DROP TRIGGER fail_upgrade")
-        assert (await store.hot.alerts())[0].ladder_level == 4
-        assert engine.gates.alerts[first.alert.id].ladder_level == 4
+        assert (await store.hot.alerts())[0].ladder_level == 7
+        assert engine.gates.alerts[first.alert.id].ladder_level == 7
         assert len(store.recovery.fetch_sync("SELECT k FROM kv WHERE k LIKE 'alertkey:%'")) == 1
-        upgrade = await engine.submit(step(7), clock.now())
-        assert upgrade.action == "update" and upgrade.alert.ladder_level == 7
-        assert upgrade.alert.id == first.alert.id
+        assert (await engine.submit(step(7), clock.now())).action == "drop"
+        assert await bus_events(engine, "alert_updated", "alert") == []
+        # The failed step is covered in memory. A subsequent successful save
+        # still has to survive degraded recovery, including a legacy outbox.
+        upgrade = engine.gates.alerts[first.alert.id]
+        await store.update_alert(upgrade)
+        assert upgrade.id == first.alert.id
         assert await store.flush() is not pending
         if pending:
             # Simulate an outbox left by a version that only persisted the original key.
             store.recovery.execute_sync(
-                "DELETE FROM kv WHERE k = ?", ("alertkey:" + upgrade.alert.dedupe_key,)
+                "DELETE FROM kv WHERE k = ?", ("alertkey:" + upgrade.dedupe_key,)
             )
 
     fake.server.down = True
@@ -1037,7 +1046,7 @@ def _fail_updates(db: LocalDB) -> None:
 
 
 @pytest.mark.parametrize("hour,event", [(10, "alert"), (15, "alert_deferred")])
-async def test_accepted_insert_push_survives_update_failure(tmp_path: Path, hour, event) -> None:
+async def test_composition_failure_prevents_publication(tmp_path: Path, hour, event) -> None:
     clock = FakeClock(et(*DAY, hour, 0))
     fake = FakeMongo()
     async with _restart(tmp_path, fake, clock, "push") as (engine, store):
@@ -1045,10 +1054,10 @@ async def test_accepted_insert_push_survives_update_failure(tmp_path: Path, hour
         with pytest.raises(sqlite3.IntegrityError, match="update failed"):
             await engine.submit(_critical(clock.now()), clock.now())
         store.localdb.execute_sync("DROP TRIGGER fail_update")
-        [initial] = await bus_events(engine, event)
-        assert initial.payload["kind"] == "critical_news"
+        assert await bus_events(engine, event, "alert_updated") == []
         await engine.submit(_critical(clock.now()), clock.now())
-        assert await bus_events(engine, "alert", "alert_deferred", "alert_updated") == [initial]
+        [initial] = await bus_events(engine, "alert", "alert_deferred", "alert_updated")
+        assert initial.type == "alert_updated" and initial.payload["kind"] == "critical_news"
         assert await store.flush()
         [remote] = await store.remote.alerts()
         assert remote.id == initial.payload["id"] and remote.seq == initial.seq
@@ -1057,7 +1066,7 @@ async def test_accepted_insert_push_survives_update_failure(tmp_path: Path, hour
         assert await bus_events(engine, "alert", "alert_deferred", "alert_updated") == []
 
 
-async def test_transient_update_failure_still_persists_push_sequence(tmp_path: Path) -> None:
+async def test_transient_update_failure_keeps_sequence_unset(tmp_path: Path) -> None:
     clock = FakeClock(et(*DAY, 10, 0))
     async with _restart(tmp_path, FakeMongo(), clock, "transient") as (engine, store):
         store.localdb.execute_sync(
@@ -1065,11 +1074,12 @@ async def test_transient_update_failure_still_persists_push_sequence(tmp_path: P
             "WHEN NEW.op='update_alert' AND json_extract(NEW.doc, '$.seq') IS NULL "
             "BEGIN SELECT RAISE(ABORT, 'update failed'); END"
         )
-        await engine.submit(_critical(clock.now()), clock.now())
-        [initial] = await bus_events(engine, "alert")
+        with pytest.raises(sqlite3.IntegrityError, match="update failed"):
+            await engine.submit(_critical(clock.now()), clock.now())
+        assert await bus_events(engine, "alert", "alert_deferred", "alert_updated") == []
         assert await store.flush()
         [remote] = await store.remote.alerts()
-        assert remote.seq == initial.seq
+        assert remote.seq is None and remote.story_id == "s1"
 
 
 @pytest.mark.parametrize("pending", [False, True])
@@ -1097,7 +1107,7 @@ async def test_offline_group_without_snapshot_or_event_log(tmp_path: Path, pendi
         assert remote.id == original.id and remote.members == original.members
 
 
-async def test_failed_story_attachment_can_retry(tmp_path: Path) -> None:
+async def test_failed_story_attachment_keeps_story_in_gates(tmp_path: Path) -> None:
     clock = FakeClock(et(*DAY, 10, 0))
     async with _restart(tmp_path, FakeMongo(), clock, "attach") as (engine, store):
         await _poll_group(engine, clock, {"AAPL": 104.5}, 4)
@@ -1108,13 +1118,14 @@ async def test_failed_story_attachment_can_retry(tmp_path: Path) -> None:
                 [make_article("Apple plans new product line", "AAPL", clock.now())]
             )
         store.localdb.execute_sync("DROP TRIGGER fail_update")
-        assert engine.gates.alerts[initial.id].story_id is None
+        story = engine.gates.alerts[initial.id].story_id
+        assert story and (await store.hot.alerts())[0].story_id == story
         await _poll_group(engine, clock, {"AAPL": 104.5}, 2)
         assert await store.flush()
         [remote] = await store.remote.alerts()
-        assert remote.story_id and remote.id == initial.id
+        assert remote.story_id is None and remote.id == initial.id
         assert len(await bus_events(engine, "alert")) == 1
-        assert len(await bus_events(engine, "alert_updated")) == 1
+        assert await bus_events(engine, "alert_updated") == []
 
 
 async def test_later_peers_do_not_regroup_a_company_step(tmp_path: Path) -> None:
@@ -1133,7 +1144,7 @@ async def test_later_peers_do_not_regroup_a_company_step(tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize("sign", [-1, 1])
-async def test_group_join_retries_after_failed_update(tmp_path: Path, sign: int) -> None:
+async def test_group_join_is_covered_after_failed_update(tmp_path: Path, sign: int) -> None:
     clock = FakeClock(et(*DAY, 10, 0))
     async with _restart(tmp_path, FakeMongo(), clock, "group") as (engine, store):
         prices = dict.fromkeys(["AAPL", "MSFT", "GOOGL"], 100 + sign * 4.5)
@@ -1145,15 +1156,15 @@ async def test_group_join_retries_after_failed_update(tmp_path: Path, sign: int)
         with pytest.raises(sqlite3.IntegrityError, match="update failed"):
             await _poll_group(engine, clock, prices, 4)
         store.localdb.execute_sync("DROP TRIGGER fail_update")
-        assert engine.gates.alerts[initial.id].members == initial.members
-        assert engine.gates.groups[initial.direction.value].members == initial.members
+        assert engine.gates.alerts[initial.id].members == [*initial.members, "NVDA"]
+        assert engine.gates.groups[initial.direction.value].members == [*initial.members, "NVDA"]
         await _poll_group(engine, clock, prices, 5)
         assert await store.flush()
         [remote] = await store.remote.alerts()
-        assert remote.id == initial.id and set(remote.members) == set(prices)
-        assert engine.gates.alerts[initial.id].members == remote.members
+        assert remote.id == initial.id and remote.members == initial.members
+        assert set(engine.gates.alerts[initial.id].members) == set(prices)
         assert len(await bus_events(engine, "alert")) == 1
-        assert len(await bus_events(engine, "alert_updated")) == 1
+        assert await bus_events(engine, "alert_updated") == []
 
 
 @pytest.mark.parametrize("month,day", [(3, 18), (10, 28), (12, 16)])

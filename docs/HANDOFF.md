@@ -33,9 +33,13 @@ O-76 uses the previous close when no closing print is available. Losing the prin
 
 O-64(c,d) pairs reports only within the same rendered digest or wake list. The stored stories, alerts, delivery stamps and digest rows retain each report's own evidence, tier and move. A pair shows both links and their moves under one ticker. Microsoft remains the acquirer and Nvidia the target in both voices. A report on its own keeps its original entry, including after a wake or restart.
 
-Deal pairing requires clear buyer and target roles and matching numeric terms across title and snippet. Only date-context years are ignored. A second figure, even a repeat, or a one-sided numeric price keeps the rows separate. Missing article evidence also leaves both rows visible. Earnings pairing requires one directly labelled EPS figure and one revenue figure with compatible periods and direction.
+Deal pairing requires clear buyer and target roles and matching numeric terms across title and snippet. Only date-context years are ignored. A second figure, even a repeat, or a one-sided numeric price keeps the rows separate. Missing article evidence also leaves both rows visible. Earnings pairing requires one directly labelled EPS figure and one revenue figure with compatible periods and direction. The renderer checks each fiscal quarter independently, so a Q2 report can appear beside a combined Q3 entry.
 
 The SQLite file with suffix `.recovery` holds offline dedupe keys, group copies and future-URL rejects. Its writer runs independently of the alert outbox and event log. If the file cannot open, the engine logs the failure and keeps these copies in memory for that run. An abrupt stop after outbox deletion and before copying can require Mongo to rebuild the keys.
+
+The news poller remembers rejected URLs immediately. While SQLite is busy, the writer keeps the latest cumulative cursor for the next write. Orderly shutdown waits for that writer. A failed insert leaves the poller's sightings available for the next poll, but stopping before a successful save can lose them. A transient recovery read gets one retry on a worker. Cancellation still propagates when a write fails during shutdown.
+
+As on main, a SQLite outbox failure can leave an attempted alert or group update in memory. The ladder, story and hourly budget retain that attempt. A failed initial or composition write can therefore skip a push. Retrying that push can consume the slot needed for a later delivery after restart. A duplicate key refusal still drops the candidate before it enters the budget.
 
 ### Alert-quality follow-ups from baseline comparisons
 

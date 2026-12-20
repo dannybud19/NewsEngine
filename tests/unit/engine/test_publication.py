@@ -155,19 +155,16 @@ async def test_each_publication_write_can_fail_once(tmp_path, sign):
     for index in range(1, len(writes) + 1):
         attempted, actual = await fault_run(tmp_path / str(index), sign, index)
         assert attempted[:index] == writes[:index]
-        # A rejected first insert can change the group leader or put the
-        # individual move back through its hold. Neither can lose a push.
-        group, apple = actual
-        assert group[0] == "market_wide" and set(group[1]) == set(ORDER)
-        assert group[2] == normal[0][2]
-        assert apple[:2] == ("price_only", ["AAPL"])
-        failed_insert = next(w for w in writes[index - 1 :] if len(w) == 3) == (
-            "add_alert",
-            "price_only",
-            False,
-        )
-        assert apple[2] == (et(*DAY, 10, 4).isoformat() if failed_insert else normal[1][2])
-        assert apple[3:] == normal[1][3:] and group[3:] == normal[0][3:]
+        operation, kind, sequenced = writes[index - 1]
+        expected = normal.copy()
+        if not sequenced and kind == "market_wide":
+            expected = normal[1:]
+        elif not sequenced and operation == "add_alert":
+            # The unpersisted Apple attempt suppresses retries until restart.
+            expected[1] = (*normal[1][:2], et(*DAY, 10, 11).isoformat(), *normal[1][3:])
+        elif not sequenced:
+            expected = normal[:1]
+        assert actual == expected, (index, writes[index - 1])
     group, apple = normal
     assert group[:2] == ("market_wide", ["MSFT", "AAPL", "NVDA"])
     assert apple[:2] == ("price_only", ["AAPL"])
@@ -798,18 +795,7 @@ async def differential(record, compare):
     assert results.keys() == baseline.keys()
     for key, after in json.loads(json.dumps(results)).items():
         before = baseline[key]
-        if before == after:
-            continue
-        # H1-6 recovers an insert or a composition failure. Require
-        # every baseline push in order, with no delay or priority change.
-        assert key.startswith("fault-") and ("add_alert" in key or "False" in key)
-        assert len(after) == 2
-        for current in after:
-            if before and current[0] == before[0][0]:
-                old = before.pop(0)
-                assert current[:2] == old[:2] and current[3:] == old[3:]
-                assert current[2] <= old[2]
-        assert not before, key
+        assert after == before, (key, before, after)
     print(len(results), "publication cases")
 
 

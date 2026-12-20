@@ -319,6 +319,10 @@ class NewsPoller:
     async def save_rejects(self, state: IngestState | None) -> None:
         if state is None:
             return
+        queue = getattr(self.store, "queue_rejects", None)
+        if queue is not None:
+            queue(state)
+            return
         started = self.clock.mono()
         try:
             await self.store.set_ingest_state(state)

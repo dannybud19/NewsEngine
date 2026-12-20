@@ -201,18 +201,18 @@ class InMemoryStore:
         self, a: Alert, *, persist: Callable[[Alert], None] | None = None
     ) -> bool:
         """Put back a row that already exists (read from Mongo, the event log, a snapshot or
-        the outbox). Unlike ``add_alert`` it may take over its own retired key. Run the
-        durable write after validation but before changing any hot state."""
+        the outbox). Unlike ``add_alert`` it may take over its own retired key. Keep the
+        accepted hot row even if the outbox write fails, as on the live path."""
         key = a.dedupe_key
         if key in self._alert_keys or a.id in self._alerts:
             return False
         if self._retired_keys.get(key, a.id) != a.id:
             return False
-        if persist is not None:
-            persist(a)
         self._retired_keys.pop(key, None)
         self._alerts[a.id] = _copy(a)
         self._alert_keys[key] = a.id
+        if persist is not None:
+            persist(a)
         return True
 
     def retire_alert_key(self, key: str, alert_id: str) -> None:
@@ -239,14 +239,14 @@ class InMemoryStore:
         for k, t in old.delivered.items():
             merged[k] = min(t, merged[k])
         stored.delivered = merged
-        if persist is not None:
-            persist(stored)
         del self._alert_keys[old.dedupe_key]
         if old.dedupe_key != new_key:
             self.retire_alert_key(old.dedupe_key, a.id)
         self._retired_keys.pop(new_key, None)
         self._alerts[a.id] = stored
         self._alert_keys[new_key] = a.id
+        if persist is not None:
+            persist(stored)
 
     async def alerts(
         self,

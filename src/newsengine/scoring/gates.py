@@ -43,6 +43,7 @@ re-alert [O-38, O-41].
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -396,7 +397,6 @@ class AlertGates:
         return self._commit(candidate, self._apply(candidate, now))
 
     def _commit(self, c: AlertCandidate, res: GateResult) -> GateResult:
-        # Only accepted rows belong in the budget, ladders and restorable snapshot.
         if res.action == "new" and res.alert is not None:
             self._record(res.alert, c)
         elif res.group_join and res.alert is not None:
@@ -413,7 +413,7 @@ class AlertGates:
             self.alerts[res.alert.id] = res.alert
             self._record_rest_story(res.alert)
         elif res.deferred_update and res.alert is not None:
-            # Install the exact observation persisted by the store, only after acceptance.
+            # Keep the ladder and deferred observation together.
             row = res.alert
             self.keys.discard(self.story_alerts[row.id].dedupe_key)
             self.alerts[row.id] = self.story_alerts[row.id] = row
@@ -948,19 +948,26 @@ class AlertGates:
         """``apply`` plus the store backstop: a new alert is kept only if
         ``Store.add_alert`` accepts its dedupe key; an update is written back."""
         res = self._apply(candidate, now)
-        if res.action == "new" and res.alert is not None:
-            if not await store.add_alert(res.alert):
-                log.info("gates.dedupe_store", key=res.alert.dedupe_key)
-                return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
-        elif res.action == "update" and res.alert is not None:
-            try:
+        if res.alert is None:
+            return self._commit(candidate, res)
+        try:
+            if res.action == "new":
+                if not await store.add_alert(res.alert):
+                    log.info("gates.dedupe_store", key=res.alert.dedupe_key)
+                    return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
+            elif res.action == "update":
                 await store.update_alert(res.alert)
-            except AlertKeyConflict:
-                log.info("gates.dedupe_store", key=res.alert.dedupe_key)
-                return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
-            except KeyError:
-                log.warning("gates.update_missing", alert_id=res.alert.id)
-                return GateResult("drop", None, [*res.trace, "store:missing alert"])
+        except sqlite3.Error:
+            # Main already counted this attempt before enqueueing. Retrying a missed
+            # push here could displace a later interrupt, even across a restart.
+            self._commit(candidate, res)
+            raise
+        except AlertKeyConflict:
+            log.info("gates.dedupe_store", key=res.alert.dedupe_key)
+            return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
+        except KeyError:
+            log.warning("gates.update_missing", alert_id=res.alert.id)
+            return GateResult("drop", None, [*res.trace, "store:missing alert"])
         return self._commit(candidate, res)
 
     async def rebuild(self, store: Store, now: datetime) -> int:

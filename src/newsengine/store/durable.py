@@ -215,6 +215,8 @@ class DurableStore:
         self._drain_lock = asyncio.Lock()
         self.recovery = localdb.recovery
         self._reject_lock = asyncio.Lock()
+        self._reject_writer: asyncio.Task[None] | None = None
+        self._next_rejects: IngestState | None = None
         # Health reads must never wait on the recovery writer.
         self._pending_rejects = 0
 
@@ -223,6 +225,7 @@ class DurableStore:
         return (
             int(self.localdb.fetch_sync("SELECT COUNT(*) FROM outbox")[0][0])
             + self._pending_rejects
+            + int(self._next_rejects is not None)
         )
 
     def dead_letters(self) -> int:
@@ -289,7 +292,7 @@ class DurableStore:
         until the warm-up succeeds (O-25). Engine.start never fails because of Mongo."""
         await self.hot.init()
         await self._prune_alert_keys(load=True)
-        cached = self.recovery.kv_get(FUTURE_REJECTS_KEY)
+        cached = await self._cached(FUTURE_REJECTS_KEY)
         if cached:
             try:
                 state = IngestState.model_validate_json(cached)
@@ -485,7 +488,7 @@ class DurableStore:
     async def _replay_pending_into_hot(self) -> None:
         query = "SELECT id, op, doc FROM outbox ORDER BY id"
         rows = self.localdb.fetch_sync(query)
-        rejects = await self.recovery.fetch(query)
+        rejects = await self.recovery.read_cache(query)
         self._pending_rejects = len(rejects)
         rows.extend(rejects)
         for _, op, doc in rows:
@@ -505,6 +508,9 @@ class DurableStore:
             return
         self._closed = True
         try:
+            # Finish the local queue even if Mongo is unavailable during drain.
+            if self._reject_writer is not None:
+                await asyncio.shield(self._reject_writer)
             await self.drain()
         except Exception as exc:
             log.warning("store.final_drain_failed", error=type(exc).__name__)
@@ -592,7 +598,8 @@ class DurableStore:
         try:
             await asyncio.shield(pending)
         except asyncio.CancelledError:
-            await pending
+            # A concurrent SQLite error must not replace the caller's cancellation.
+            await asyncio.gather(pending, return_exceptions=True)
             raise
 
     async def drain(self) -> int:
@@ -672,6 +679,8 @@ class DurableStore:
                     self.drained += 1
             # A failed reject copy must leave acknowledged alert rows drained.
             try:
+                if self._reject_writer is not None:
+                    await asyncio.shield(self._reject_writer)
                 moved += await self._drain_rejects(copies)
             except Exception as exc:
                 raise _Pause(exc) from exc
@@ -889,7 +898,7 @@ class DurableStore:
         )
 
     async def update_alert(self, a: Alert) -> None:
-        """Merge delivered marks (O-67) and queue the resulting row before changing hot state."""
+        """Merge delivered marks (O-67) in hot state, then queue the resulting row."""
 
         def persist(row: Alert) -> None:
             self._queue_alert("update_alert", row)
@@ -954,6 +963,22 @@ class DurableStore:
             await self.hot.set_ingest_state(remote)  # cache, not a write
         return remote
 
+    def queue_rejects(self, state: IngestState) -> None:
+        """The poller's cursor includes all earlier sightings. Bound the backlog
+        to the latest snapshot while a slow write is running."""
+        self._next_rejects = state
+        if self._reject_writer is None or self._reject_writer.done():
+            self._reject_writer = asyncio.create_task(self._write_rejects())
+
+    async def _write_rejects(self) -> None:
+        while self._next_rejects is not None:
+            state = self._next_rejects
+            # The poller keeps the cursor in memory and retries on its next poll.
+            with self._recovery_write():
+                await self.set_ingest_state(state)
+            if self._next_rejects is state:
+                self._next_rejects = None
+
     async def _enqueue_reject(self, s: IngestState) -> None:
         payload = json.dumps(_enc(s.model_dump(mode="python")))
         async with self._reject_lock:
@@ -968,8 +993,7 @@ class DurableStore:
 
     async def set_ingest_state(self, s: IngestState) -> None:
         if s.key == FUTURE_REJECTS_KEY:
-            # The live loop has already published this batch. Merge after
-            # the asynchronous write in case Mongo recovered in the meantime.
+            # Merge after the asynchronous write in case Mongo recovered meanwhile.
             await self._finish_write(self._enqueue_reject(s))
             return
         await self.hot.set_ingest_state(s)

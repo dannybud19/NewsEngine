@@ -1,6 +1,7 @@
 """Durable poller reproductions for O-64, including work start and offline restart."""
 
 from datetime import UTC, datetime
+from itertools import permutations
 
 import httpx
 import pytest
@@ -19,6 +20,7 @@ PASSIVE = "Nvidia agrees to be acquired by Microsoft"
 THIRD = "Nvidia to be bought by Microsoft"
 EPS = "Nvidia Q3 earnings: EPS $0.62"
 REVENUE = "Nvidia Q3 earnings: revenue $35 billion"
+Q2 = ("Nvidia Q2 earnings: EPS $0.50", "Nvidia Q2 earnings: revenue $32 billion")
 
 
 def utc(hour, minute):
@@ -43,6 +45,49 @@ async def pushes(engine):
         (e.ts, e.payload["kind"], e.payload["sources"][0]["headline"], e.payload["corroboration"])
         for e in await bus_events(engine, "alert")
     ]
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize(
+    "titles",
+    [*permutations((EPS, REVENUE, Q2[0])), *permutations((EPS, REVENUE, *Q2))],
+)
+async def test_pair_each_quarter_in_one_list(tmp_path, titles, restart):
+    clock = FakeClock(utc(8, 40))
+    fake = FakeMongo()
+    cfg = settings(("NVDA",), 4)
+    path = tmp_path / "db"
+    by_quarter = {"Q2": set(), "Q3": set()}
+
+    async def check(engine):
+        preview = await engine.digest_builder.preview(None, clock.now())
+        wake = await engine.build_digest("wake")
+        assert not await pushes(engine)
+        stored = await engine.store.latest_digest()
+        assert len(stored.items) == len(titles)
+        moves = {item.url: item.move_pct for item in stored.items}
+        for digest in (preview, wake):
+            assert len(digest.items) == 2
+            for item in digest.items:
+                quarter = item.headline.split()[1]
+                urls = getattr(item, "urls", (item.url,))
+                assert set(urls) == by_quarter[quarter]
+                assert getattr(item, "moves_pct", (item.move_pct,)) == tuple(moves[u] for u in urls)
+                assert set(item.headline.split(" / ")) == {t for t in titles if quarter in t}
+            assert {i.headline.split()[1] for i in digest.items} == set(by_quarter)
+
+    async with durable(path, fake, clock, cfg, sql_log=True) as engine:
+        await poll_group(engine, clock, {"NVDA": 100}, 1)
+        for i, title in enumerate(titles):
+            outlet = ("reuters", "bloomberg", "wsj", "cnbc")[i]
+            by_quarter[title.split()[1]].add(f"https://{outlet}.com/084{1 + i}")
+            await ingest(engine, clock, title, outlet, utc(8, 41))
+            await poll_group(engine, clock, {"NVDA": 100}, 1)
+        if not restart:
+            await check(engine)
+    if restart:
+        async with durable(path, fake, clock, cfg, sql_log=True) as engine:
+            await check(engine)
 
 
 MORNING = {
