@@ -30,7 +30,7 @@ from tests.unit.store.test_durable import NOW, remote_on
         [None, 3.2],
         HOW_NAMES,
         [180, 490, 605, 840],
-        fast=6,
+        fast=2,
         keep={(3.2, "crash_wipe", 605), (3.2, "crash_wipe", 840)},
     ),
 )

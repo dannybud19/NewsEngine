@@ -73,6 +73,7 @@ WINDOW_SLACK: Final = timedelta(hours=1)  # reads this far past the window still
 EVICT_SLACK: Final = timedelta(hours=2)  # hot keeps this much more than the window
 EVICT_EVERY: Final = timedelta(minutes=15)
 WARM_LIMIT: Final[int] = 100_000
+QUEUE_PAGE: Final[int] = 500  # cached alerts handed to the outbox per step
 
 
 def is_systemic(exc: BaseException) -> bool:
@@ -280,28 +281,69 @@ class DurableStore:
         await self.hot.init()
         await self._replay_pending_into_hot()
         # Nothing is trimmed here: a cached alert may be the only copy Mongo has yet to
-        # get. ``_maybe_evict`` trims, once Mongo has every local alert.
-        for (doc,) in self.localdb.fetch_sync("SELECT doc FROM recent_alerts"):
+        # get. ``_maybe_evict`` trims, once Mongo has every local alert. Only the hot
+        # window is loaded, so the start stays quick whatever the cache holds [D-02]:
+        # older rows go from the cache to the outbox in pages (``_queue_cached_alerts``).
+        cutoff = self.clock.now() - self.hot_window - EVICT_SLACK
+        rows = self.localdb.fetch_sync(
+            "SELECT doc FROM recent_alerts WHERE created >= ?", (cutoff.isoformat(),)
+        )
+        for (doc,) in rows:
             await self.hot.restore_alert(Alert.model_validate_json(doc))
 
-    def _cache_alert(self, alert_id: str) -> None:
+    def _cache_alert(self, alert_id: str, *, queued: bool) -> None:
+        """``queued``: Mongo has this alert, or an outbox row carries it there. The mark
+        is never taken back, and only a marked row may be trimmed."""
         row = self.hot.alert_by_id(alert_id)
         if row is None:  # a different alert already owns the dedupe key
             return
         self.localdb.execute_sync(
-            "INSERT OR REPLACE INTO recent_alerts (id, created, doc) VALUES (?, ?, ?)",
-            (row.id, row.created_at.isoformat(), row.model_dump_json()),
+            "INSERT INTO recent_alerts (id, created, doc, queued) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET created = excluded.created, doc = excluded.doc, "
+            "queued = MAX(queued, excluded.queued)",
+            (row.id, row.created_at.isoformat(), row.model_dump_json(), int(queued)),
         )
 
     def cache_alerts(self, alert_ids: Iterable[str]) -> None:
-        """Keep alerts found in other local evidence (event log, snapshot) in the cache."""
+        """Keep alerts found in other local evidence (event log, snapshot) in the cache.
+        Nothing says Mongo has them, so they are queued for it at the next warm-up."""
         for alert_id in alert_ids:
-            self._cache_alert(alert_id)
+            self._cache_alert(alert_id, queued=False)
+
+    async def _queue_cached_alerts(self) -> int:
+        """Hand every cached alert that Mongo is not known to have to the outbox, however
+        many there are and however old: page by page until none is left [O-41].
+
+        The cache row is marked only after its outbox row is written, so a crash in
+        between queues it once more. Mongo's own rows are never touched: an id or dedupe
+        key it already has makes the insert a no-op."""
+        total = 0
+        while True:
+            rows = self.localdb.fetch_sync(
+                "SELECT id, doc FROM recent_alerts WHERE queued = 0 ORDER BY created, id LIMIT ?",
+                (QUEUE_PAGE,),
+            )
+            for alert_id, doc in rows:
+                alert = Alert.model_validate_json(doc)
+                self._enqueue("alerts", "add_alert", alert.model_dump(mode="python"))
+                self.localdb.execute_sync(
+                    "UPDATE recent_alerts SET queued = 1 WHERE id = ?", (alert_id,)
+                )
+            total += len(rows)
+            if len(rows) < QUEUE_PAGE:
+                break
+            await self.clock.sleep(0)  # a long backlog must not hold up the API
+        if total:
+            log.info("store.alerts_queued_for_mongo", alerts=total)
+        return total
+
+    def _unqueued_alerts(self) -> bool:
+        return bool(self.localdb.fetch_sync("SELECT 1 FROM recent_alerts WHERE queued = 0 LIMIT 1"))
 
     def _trim_alert_cache(self, now: datetime) -> None:
         cutoff = now - self.hot_window - EVICT_SLACK
         self.localdb.execute_sync(
-            "DELETE FROM recent_alerts WHERE created < ?", (cutoff.isoformat(),)
+            "DELETE FROM recent_alerts WHERE queued = 1 AND created < ?", (cutoff.isoformat(),)
         )
 
     async def connect(self) -> None:
@@ -366,13 +408,10 @@ class DurableStore:
         alerts = await r.alerts(since=cutoff, limit=WARM_LIMIT)
         for a in alerts:
             await self.hot.restore_alert(a)
-            self._cache_alert(a.id)
-        # Every local alert is compared, however old: one from before the hot window
-        # (a long outage, a weekend) must reach Mongo before eviction may drop it.
-        known = await self.hot.alerts(limit=WARM_LIMIT)
-        oldest = min((a.created_at for a in known), default=cutoff)
-        older = await r.alerts(since=oldest, limit=WARM_LIMIT) if oldest < cutoff else []
-        self._queue_missing_alerts([*alerts, *older], known)
+            self._cache_alert(a.id, queued=True)
+        # Every other local alert goes to Mongo, however old: one from before the hot
+        # window (a long outage, a weekend) must be there before eviction may drop it.
+        await self._queue_cached_alerts()
         stories = await r.stories(cutoff, limit=WARM_LIMIT)
         for s in stories:
             if await self.hot.get_story(s.id) is None:
@@ -386,21 +425,6 @@ class DurableStore:
             await self.hot.add_ticks(await r.ticks(t, cutoff, now))
         self._warmed = list_states is not None
         log.info("store.warmed", alerts=len(alerts), stories=len(stories), tickers=len(tickers))
-
-    def _queue_missing_alerts(self, stored: list[Alert], local: list[Alert]) -> None:
-        """An alert that local evidence knows and Mongo lacks is queued, whatever became
-        of its outbox row (a lost SQLite file takes the row with it). Mongo's own rows
-        are never touched: an id or dedupe key it already has is left alone [O-41]."""
-        have = {a.id for a in stored} | {a.dedupe_key for a in stored}
-        rows = self.localdb.fetch_sync(
-            "SELECT doc FROM outbox WHERE op IN ('add_alert', 'update_alert')"
-        )
-        have |= {json.loads(doc).get("id") for (doc,) in rows}
-        missing = [a for a in local if a.id not in have and a.dedupe_key not in have]
-        for a in sorted(missing, key=lambda a: (a.created_at, a.id)):
-            self._enqueue("alerts", "add_alert", a.model_dump(mode="python"))
-        if missing:
-            log.info("store.alerts_queued_for_mongo", alerts=len(missing))
 
     async def _replay_pending_into_hot(self) -> None:
         rows = self.localdb.fetch_sync("SELECT id, op, doc FROM outbox ORDER BY id")
@@ -579,6 +603,8 @@ class DurableStore:
                     await self.clock.sleep(self._backoff)
                     self._backoff = min(self._backoff * 2, self.backoff_max_s)
                     continue
+            if self._remote_ready and self._unqueued_alerts():
+                await self._queue_cached_alerts()
             self._maybe_evict()
             try:
                 await self.clock.wait_for(self._wake.wait(), self.idle_s)
@@ -590,8 +616,8 @@ class DurableStore:
         now = self.clock.now()
         if self._last_evict is not None and now - self._last_evict < EVICT_EVERY:
             return
-        if not self._remote_ready or self.outbox_depth() > 0:
-            return  # only rows Mongo already has may leave the hot store
+        if not self._remote_ready or self.outbox_depth() > 0 or self._unqueued_alerts():
+            return  # only rows Mongo already has may leave the hot store or the cache
         self._last_evict = now
         self._trim_alert_cache(now)
         removed = self.hot.evict_before(now - self.hot_window - EVICT_SLACK)
@@ -749,7 +775,7 @@ class DurableStore:
         if not await self.hot.add_alert(a):
             return False
         self._enqueue("alerts", "add_alert", a.model_dump(mode="python"))
-        self._cache_alert(a.id)
+        self._cache_alert(a.id, queued=True)
         return True
 
     async def update_alert(self, a: Alert) -> None:
@@ -768,7 +794,7 @@ class DurableStore:
             if known is not None:
                 await self.hot.update_alert(a)
         self._enqueue("alerts", "update_alert", a.model_dump(mode="python"))
-        self._cache_alert(a.id)
+        self._cache_alert(a.id, queued=True)
 
     async def alerts(
         self,

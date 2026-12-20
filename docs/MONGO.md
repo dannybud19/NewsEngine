@@ -158,9 +158,19 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   lowers one. A reset saved in SQLite still ends an older copy of a hold. History is
   known when Mongo answers or the SQLite file has seen Mongo history; a missing
   snapshot alone changes nothing, and a step above every delivered one alerts as usual.
-  The local alert cache is trimmed and the hot window evicted only after Mongo has been
-  compared with every local alert, however old, so an alert Mongo lacks is written
-  before it can be dropped. Two more
+  Every alert kind (price steps, market-wide groups, news) goes through that one place.
+  A market-wide alert records, for each member, the re-arm counter and the time that
+  member joined, so a restart or a recovery restores each member's step exactly and the
+  group is not alerted again. Once Mongo has answered, history is known for every
+  ticker, even before the first quote, so a move that starts afterwards alerts as usual.
+  A reset counts only when its quote is dated strictly after the alert. An alert row in
+  Mongo is updated only by the alert that made it (same id and creation time); an
+  alert made again under the same id by a run that lost its history leaves the row as
+  it is. Each row of the local alert cache is marked once Mongo has it or an outbox row
+  carries it there. Unmarked rows are handed to the outbox in pages until none is left,
+  however many and however old, and nothing is trimmed or evicted while one is unmarked.
+  The start loads only the hot window of the cache, so it stays quick with a large
+  cache (D-02). Two more
   starts are treated the same way on purpose, because the file cannot prove what was
   sent: the first start after upgrading from a version without the history mark, if
   Mongo is down at that moment, and a restart during an outage after the session day

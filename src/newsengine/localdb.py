@@ -35,11 +35,13 @@ SCHEMA = (
         ts      TEXT NOT NULL,
         payload TEXT NOT NULL
     )""",
-    # Keep recent gate evidence after successful drain, even between snapshots.
+    # Keep recent gate evidence after successful drain, even between snapshots. ``queued``
+    # is 1 once Mongo has the alert or an outbox row carries it: only then may it be trimmed.
     """CREATE TABLE IF NOT EXISTS recent_alerts (
         id      TEXT PRIMARY KEY,
         created TEXT NOT NULL,
-        doc     TEXT NOT NULL
+        doc     TEXT NOT NULL,
+        queued  INTEGER NOT NULL DEFAULT 0
     )""",
     """CREATE TABLE IF NOT EXISTS outbox (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -79,6 +81,14 @@ class LocalDB:
         self._conn.execute("PRAGMA synchronous=NORMAL")
         for stmt in SCHEMA:
             self._conn.execute(stmt)
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(recent_alerts)")}
+        if "queued" not in columns:  # a file from before the column: nothing is vouched for
+            self._conn.execute(
+                "ALTER TABLE recent_alerts ADD COLUMN queued INTEGER NOT NULL DEFAULT 0"
+            )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS recent_alerts_created ON recent_alerts (created)"
+        )
 
     # ------------------------------------------------------------ sync API
     def execute_sync(self, sql: str, params: Params = ()) -> int:

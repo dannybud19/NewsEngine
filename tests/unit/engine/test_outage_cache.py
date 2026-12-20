@@ -48,7 +48,8 @@ def lose(box: Box, *, snapshot: bool, sqlite: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    ("snapshot", "sqlite", "how", "recover_min"), spread(KEPT, HOW_NAMES, [8, 12, 30], fast=6)
+    ("snapshot", "sqlite", "how", "recover_min"),
+    spread(KEPT, HOW_NAMES, [8, 12, 30], fast=2, keep={(True, False, "none", 30)}),
 )
 async def test_locally_known_step_stays_fired_without_a_reset(
     tmp_path: Path, snapshot: bool, sqlite: bool, how: str, recover_min: int
@@ -97,8 +98,9 @@ async def test_reviewer_probe_cached_seven_percent_alert(tmp_path: Path) -> None
         lad = box.eng.gates.ladders["NVDA"]
         assert lad.arm == 0 and (7, "up", 0) in lad.fired
         # Round 7: this file has seen Mongo history, so the history is known and no raised
-        # counter waits for the next reset (until then the test expected one here).
-        assert lad.floor is None and "NVDA" not in box.eng._unreconciled
+        # counter is in use (until then the test expected one waiting here). Round 8: a
+        # raised counter no longer waits anywhere, so ``arm == 0`` above says it all.
+        assert "NVDA" not in box.eng._unreconciled
         assert new_alerts(await box.events()) == [first]
     finally:
         await box.stop()

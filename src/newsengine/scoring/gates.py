@@ -40,6 +40,7 @@ re-alert [O-38, O-41].
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -101,9 +102,32 @@ class GateResult:
     trace: list[str]
 
 
+_JOINED = re.compile(r"member joined (\S+) arm=(\d+) at=(\S+)")
+
+
+def _joined(ticker: str, arm: int, at: datetime) -> str:
+    """Trace line of a market-wide alert: ``ticker``'s first step fired with it, on
+    ``arm`` at ``at``. Read back by ``_joins`` when the gates are rebuilt."""
+    return f"member joined {ticker.upper()} arm={arm} at={at.isoformat()}"
+
+
+def _joins(alert: Alert) -> dict[str, tuple[int, datetime]]:
+    out: dict[str, tuple[int, datetime]] = {}
+    for line in alert.gate_trace:
+        m = _JOINED.fullmatch(line)
+        if m is None:
+            continue
+        try:
+            out[m[1]] = (int(m[2]), datetime.fromisoformat(m[3]))
+        except ValueError:
+            continue
+    return out
+
+
 def _unused_floor(lad: _Ladder) -> bool:
+    """A raised arm on which no alert was made (steps carried onto it do not count)."""
     return lad.arm >= UNRECONCILED_ARM_BASE and not any(
-        f[2] >= UNRECONCILED_ARM_BASE for f in lad.fired
+        f[2] >= UNRECONCILED_ARM_BASE for f in lad.fired - lad.carried
     )
 
 
@@ -114,7 +138,10 @@ class _Ladder:
     digest_dirs: set[str] = field(default_factory=set)  # 2.5% row fired today, per direction
     ladder_dirs: set[str] = field(default_factory=set)  # any ladder step fired today
     alert_ids: dict[tuple[int, str, int], str] = field(default_factory=dict)
-    floor: int | None = None  # arm to jump to on the next reset (stored history unknown)
+    # Steps of an earlier arm that no reset has ended, kept in force on the current arm
+    # (a subset of ``fired``): the arm went up without a reset, or a stored row could
+    # not say which arm a group member was on.
+    carried: set[tuple[int, str, int]] = field(default_factory=set)
 
 
 @dataclass
@@ -211,6 +238,7 @@ class AlertGates:
         self.peer_cross: dict[str, tuple[int, datetime]] = {}
         self.keys: set[str] = set()
         self.alerts: dict[str, Alert] = {}
+        self._group_rows: list[Alert] = []  # market-wide rows of a rebuild in progress
 
     def _roll(self, now: datetime) -> None:
         day = self.calendar.session_day(now)
@@ -275,7 +303,8 @@ class AlertGates:
         """The one place where a fired step or a standing hold ends [O-51, D-24].
 
         ``at`` is the date of a live quote under the re-arm level. It ends only what is
-        dated before it: a step whose alert was made earlier, a hold made earlier. A price
+        dated strictly before it (a quote dated exactly at an alert is the one that made it,
+        or an older one): a step whose alert was made earlier, a hold made earlier. A price
         left over from before (a stale snapshot, a quote that stopped updating) is
         therefore not a reset, and neither is a change of sign without such a quote.
         Returns True when the ladder re-armed (the caller persists the arm record)."""
@@ -291,10 +320,9 @@ class AlertGates:
             self.standing.pop(ticker, None)
         lad = self._lad(ticker)
         current = [f for f in lad.fired if f[2] == lad.arm and f[0] >= self.first_rung]
-        if not current or self._live_before(lad, at):
+        if not current or any(not self._ended(ticker, f, at) for f in current):
             return False
-        lad.arm = max(lad.arm + 1, lad.floor or 0)
-        lad.floor = None
+        lad.arm += 1
         return True
 
     def merge_history(
@@ -347,43 +375,63 @@ class AlertGates:
         move = self._adjusted_move(ticker.upper(), state)
         return move is not None and abs(move) < self.rearm
 
-    def _live_before(self, lad: _Ladder, at: datetime | None) -> list[tuple[int, str, int]]:
-        """Ladder steps fired on the current arm, minus those a reset seen at ``at``
-        (later than their alert) has already ended."""
-        out = []
-        for f in lad.fired:
-            if f[2] != lad.arm or f[0] < self.first_rung:
-                continue
-            alert = self.alerts.get(lad.alert_ids.get(f, ""))
-            if at is not None and (alert is None or alert.created_at <= at):
-                continue
-            out.append(f)
-        return out
+    def _fired_at(self, ticker: str, alert: Alert) -> datetime:
+        """When ``ticker``'s step fired in ``alert``: when the alert was made, or for a
+        market-wide alert when that member joined it. A row from before joins were
+        dated gets the latest time it can have been: its last change within the window."""
+        if alert.kind is not AlertKind.MARKET_WIDE or alert.window_start is None:
+            return alert.created_at
+        joined = _joins(alert).get(ticker.upper())
+        if joined is not None:
+            return joined[1]
+        return max(alert.created_at, min(alert.updated_at, alert.window_start + self.mw_window))
 
-    def raise_arm(
-        self,
-        ticker: str,
-        floor: int,
-        now: datetime,
-        reset_at: datetime | None = None,
-        *,
-        renew: bool = False,
-    ) -> None:
-        """Start a ticker with unknown stored history on an arm no stored alert can hold.
+    def _ended(self, ticker: str, step: tuple[int, str, int], at: datetime | None) -> bool:
+        """True when a live quote under the re-arm level dated ``at`` ends ``step``: only
+        when it is dated strictly after the step fired [O-51]."""
+        alert = self.alerts.get(self._lad(ticker).alert_ids.get(step, ""))
+        return at is not None and (alert is None or self._fired_at(ticker, alert) < at)
 
-        Steps that local evidence proves fired stay in force until a real reset: with
-        any of those on the current arm, the jump to ``floor`` waits for that reset
-        (``reset_at`` is one already seen while the history was unknown). ``renew``
-        replaces an arm raised earlier: the record of what fired on it is lost
-        [O-41, O-51]."""
+    def carry_live_steps(self, ticker: str) -> None:
+        """Keep in force, on the current arm, every step of another arm that no known
+        reset has ended [O-41, O-51].
+
+        Liveness is a matter of dates, not of arm numbers: a step is delivered and
+        standing until a live quote under the re-arm level dated after it. The arm only
+        makes alert ids distinct. It goes up without a reset when a ticker starts with
+        unknown history, so the steps are carried then. Between two ordinary arms nothing
+        is carried: only a reset moves from one to the next."""
+        lad = self._lad(ticker)
+        for f in lad.carried:
+            lad.fired.discard(f)
+            lad.alert_ids.pop(f, None)
+        lad.carried = set()
+        reset = self.resets.get(ticker.upper())
+        for step in sorted(lad.fired):
+            level, d, arm = step
+            alert = self.alerts.get(lad.alert_ids.get(step, ""))
+            here = (level, d, lad.arm)
+            if arm == lad.arm or alert is None or here in lad.fired:
+                continue
+            if lad.arm < UNRECONCILED_ARM_BASE or self._ended(ticker, step, reset):
+                continue
+            lad.fired.add(here)
+            lad.carried.add(here)
+            lad.alert_ids[here] = alert.id
+
+    def raise_arm(self, ticker: str, floor: int, now: datetime, *, renew: bool = False) -> None:
+        """Start a ticker with unknown stored history on an arm no stored alert can hold,
+        so whatever it alerts next has its own id.
+
+        Steps that local evidence proves fired stay in force on the raised arm until a
+        real reset (``carry_live_steps``). ``renew`` replaces an arm raised earlier: the
+        record of what fired on it is lost [O-41, O-51]."""
         self._roll(now)
         lad = self._lad(ticker)
         if lad.arm >= UNRECONCILED_ARM_BASE and not renew:
             return  # an arm raised earlier in this outage stays
-        if self._live_before(lad, reset_at):
-            lad.floor = floor
-        else:
-            lad.arm = floor
+        lad.arm = max(lad.arm, floor)
+        self.carry_live_steps(ticker)
 
     def drop_unused_floors(self, keep: Collection[str] = ()) -> None:
         """Stored history is known again: a raised arm that never fired goes back, so the
@@ -391,9 +439,9 @@ class AlertGates:
         for tk, lad in self.ladders.items():
             if tk in keep:
                 continue
-            lad.floor = None
             if _unused_floor(lad):
-                lad.arm = max((f[2] for f in lad.fired), default=0)
+                lad.arm = max((f[2] for f in lad.fired - lad.carried), default=0)
+                self.carry_live_steps(tk)
 
     async def observe_persist(
         self, ticker: str, state: PriceState, now: datetime, store: Store
@@ -433,7 +481,14 @@ class AlertGates:
         sign = 1 if move > 0 else -1
         prev = self.peer_cross.get(ticker)
         if prev is None or prev[0] != sign:
-            self.peer_cross[ticker] = (sign, at)
+            # A crossing this engine did not see (it restarted without its snapshot) is
+            # no later than the alert already delivered for it: a standing move is not a
+            # new member of a later group.
+            lad = self._lad(ticker)
+            step = (self.first_rung, "up" if sign > 0 else "down", lad.arm)
+            sent = self.alerts.get(lad.alert_ids.get(step, "")) if step in lad.fired else None
+            when = at if sent is None else min(at, self._fired_at(ticker, sent))
+            self.peer_cross[ticker] = (sign, when)
 
     def _peers_with(self, ticker: str, direction: Direction, now: datetime) -> list[str]:
         """Other watched tickers past ``0.75 x trigger`` in ``direction`` that crossed that
@@ -788,7 +843,7 @@ class AlertGates:
             alert.members = list(group.members)
             alert.tickers = list(group.members)
             alert.updated_at = now
-            alert.gate_trace.append(f"member joined {ticker}")
+            alert.gate_trace.append(_joined(ticker, lad.arm, now))
         return GateResult("update", alert, [*trace, f"market_wide:joined by {ticker}"])
 
     # ------------------------------------------------------------ build and record
@@ -871,10 +926,16 @@ class AlertGates:
             members = list(alert.members or alert.tickers)
             self.groups[d] = _Group(d, alert.window_start, alert.id, members)
             if c is not None:
-                self._fire_ladder(self._lad(c.ticker), self.first_rung, d, alert.id)
-            else:  # rebuild: the leader (listed first) at its move, the others at step one
-                for tk in members:  # a group only ever holds first steps
-                    self._fire_ladder(self._lad(tk), self.first_rung, d, alert.id)
+                lad = self._lad(c.ticker)
+                alert.gate_trace.append(_joined(c.ticker, lad.arm, alert.created_at))
+                self._fire_ladder(lad, self.first_rung, d, alert.id)
+            elif joins := _joins(alert):  # rebuild: each member's step, on its own arm
+                for tk, (arm, _) in joins.items():  # a group only ever holds first steps
+                    lad = self._lad(tk)
+                    lad.arm = max(lad.arm, arm)
+                    self._fire_ladder(lad, self.first_rung, d, alert.id, arm)
+            else:
+                self._group_rows.append(alert)
         elif alert.ladder_level is not None and d is not None:
             lad = self._lad(alert.tickers[0])
             # rebuild from stored rows: the arm comes from the row [O-51]. Not from the
@@ -973,15 +1034,29 @@ class AlertGates:
         *,
         arms: dict[str, int] | None = None,
     ) -> None:
-        """Restore ladder levels, arms, one-per-story, budgets and groups from stored alerts
-        of ``session_day`` (ARCH 3.2 step 2) [O-38, O-41]."""
+        """Join stored alerts of ``session_day`` with what the gates already hold for that
+        day (a running engine, or a restored snapshot): ladder steps, arms, one-per-story,
+        budgets and groups (ARCH 3.2 step 2) [O-38, O-41].
+
+        Every alert kind goes through here, at start and at each Mongo recovery. It is a
+        union: a step, hold or peer crossing the gates knew before stays known, whatever
+        the stored rows say. A market-wide row dates each member's step and names its arm
+        (``member joined`` in its trace), so its steps are restored like single ones."""
         # arm counters are the max of: state already held for this day (restored snapshot),
         # the persisted ``gates:arms`` record, and the stored alerts [review #18 item 3]
         keep = dict(arms or {})
-        if self.day == session_day:
+        before: dict[str, _Ladder] = {}
+        waiting, split_holds, peer_cross = self.holds, self.split_holds, self.peer_cross
+        same_day = self.day == session_day
+        if same_day:
+            before = self.ladders
             for tk, lad in self.ladders.items():
                 keep[tk] = max(keep.get(tk, 0), lad.arm)
         self._reset_day(session_day)
+        if same_day:  # known only to the engine that saw them: stored rows cannot say
+            self.holds, self.split_holds, self.peer_cross = waiting, split_holds, peer_cross
+        if self.history_day != session_day:
+            self.history_day, self.standing, self.resets = session_day, {}, {}
         for a in self.story_alerts.values():
             self.alerts[a.id] = a
             self.keys.add(a.dedupe_key)
@@ -999,6 +1074,19 @@ class AlertGates:
         for tk, arm in keep.items():
             lad = self._lad(tk)
             lad.arm = max(lad.arm, arm)
+        for tk, old in before.items():
+            lad = self._lad(tk)
+            lad.fired |= old.fired
+            lad.carried |= old.carried & lad.fired
+            for step, alert_id in old.alert_ids.items():
+                lad.alert_ids.setdefault(step, alert_id)
+        for a in self._group_rows:  # made before joins were dated: all on today's arm
+            for tk in a.members or a.tickers:
+                assert a.direction is not None
+                self._fire_ladder(self._lad(tk), self.first_rung, a.direction.value, a.id)
+        self._group_rows = []
+        for tk in list(self.ladders):
+            self.carry_live_steps(tk)
         log.info("gates.rebuilt", session_day=session_day.isoformat(), alerts=len(self.keys))
 
     # ------------------------------------------------------------ snapshot
@@ -1013,6 +1101,7 @@ class AlertGates:
                     "digest_dirs": sorted(lad.digest_dirs),
                     "ladder_dirs": sorted(lad.ladder_dirs),
                     "alert_ids": [[lvl, d, arm, i] for (lvl, d, arm), i in lad.alert_ids.items()],
+                    "carried": sorted([lvl, d, arm] for lvl, d, arm in lad.carried),
                 }
                 for tk, lad in self.ladders.items()
             },
@@ -1064,6 +1153,8 @@ class AlertGates:
             lad.alert_ids = {
                 (int(lv), str(d), int(arm)): str(i) for lv, d, arm, i in raw["alert_ids"]
             }
+            carried = {(int(lv), str(d), int(arm)) for lv, d, arm in raw.get("carried") or []}
+            lad.carried = carried & lad.fired
         for tk, (lvl, d, obs, polls) in (data.get("holds") or {}).items():
             self.holds[tk] = _Held(int(lvl), str(d), _dt(obs), int(polls))
         self.split_holds = set(data.get("split_holds") or [])

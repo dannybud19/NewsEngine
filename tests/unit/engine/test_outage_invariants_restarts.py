@@ -33,7 +33,7 @@ from tests.unit.store.test_durable import remote_on
         [1, 2],
         [3.5, -3.5],
         HOW_NAMES,
-        fast=2,
+        fast=1,
         keep={
             (DAYS[1], NOTHING_LEFT, 2, 3.5, "crash"),  # reviewer finding 1
             (DAYS[2], NOTHING_LEFT, 2, -3.5, "none"),  # reviewer finding 2

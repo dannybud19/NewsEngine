@@ -493,6 +493,9 @@ class Engine:
         snap = self._read_history(self._snapshot_history, day)
         self._pending |= set(local.get("pending", ())) & set(self.symbols)
         if mongo:
+            # Mongo has answered: history is known for every ticker, so a first quote
+            # still to come is an ordinary quote. Holds already made stay [D-24].
+            self._pending.clear()
             self._unreconciled.clear()
             self._mark_history_known()
         elif self.localdb.kv_get(HISTORY_KNOWN_KEY) == "1" or saved:
@@ -503,13 +506,13 @@ class Engine:
             self._pending = set(self.symbols)
             self._unreconciled = set(self.symbols)
             self._refloor = set(self.symbols)
-        self.gates.drop_unused_floors(keep=self._unreconciled)
-        await self._reconcile(store)
         self.gates.merge_history(
             day,
             holds=[*_holds_of(local), *_holds_of(snap)],
             resets=[*_resets_of(resets), *_resets_of(snap)],
         )
+        self.gates.drop_unused_floors(keep=self._unreconciled)
+        await self._reconcile(store)
         self._floor_unknown_arms()
         if not self._unreconciled and self.gates.settle_history():
             await self.store.set_ingest_state(self.gates.arm_record(self.clock.now()))
@@ -584,8 +587,7 @@ class Engine:
         midnight = datetime.combine(self._history_day, time.min, tzinfo=UTC)
         floor = UNRECONCILED_ARM_BASE + max(0, int((now - midnight).total_seconds()))
         for sym in self._unreconciled:
-            reset_at = self.gates.resets.get(sym)
-            self.gates.raise_arm(sym, floor, now, reset_at, renew=sym in self._refloor)
+            self.gates.raise_arm(sym, floor, now, renew=sym in self._refloor)
         self._refloor.clear()
 
     @property

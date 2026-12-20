@@ -35,7 +35,7 @@ FRIDAY = datetime(2026, 3, 13, 14, 0, tzinfo=DAYS[0].tzinfo)
         [75, 70, 100],
         HOW_NAMES,
         LOSSES,
-        fast=3,
+        fast=1,
         keep={(75, "none", "wipe"), (75, "wipe", "crash")},
     ),
 )
@@ -81,7 +81,7 @@ async def test_an_alert_mongo_lacks_outlives_the_retention_window(
 
 @pytest.mark.parametrize(
     ("day", "first", "second"),
-    spread(DAYS[1:], LOSSES, HOW_NAMES, fast=3, keep={(DAYS[1], "crash", "none")}),
+    spread(DAYS[1:], LOSSES, HOW_NAMES, fast=1, keep={(DAYS[1], "crash", "none")}),
 )
 async def test_a_higher_step_alerts_when_one_source_knows_the_history(
     tmp_path: Path, day: datetime, first: str, second: str

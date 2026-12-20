@@ -655,13 +655,22 @@ class MongoStore:
         return update
 
     async def update_alert(self, a: Alert) -> None:
+        """Update the stored row of this very alert. An alert's creation time never
+        changes, so a row with the same id and another creation time is an alert that was
+        delivered before and made again by an engine that had lost its history: that row
+        stays exactly as it is [O-38, O-41]."""
+        coll = self._coll("alerts")
+        made = a.created_at  # compared as Mongo keeps it: to the millisecond
+        made = made.replace(microsecond=made.microsecond // 1000 * 1000)
         try:
-            res = await self._coll("alerts").update_one({"_id": a.id}, self.update_alert_ops(a))
+            res = await coll.update_one({"_id": a.id, "created_at": made}, self.update_alert_ops(a))
         except DuplicateKeyError as exc:
             msg = f"dedupe key {a.dedupe_key!r} already belongs to another alert"
             raise ValueError(msg) from exc
         if res.matched_count == 0:
-            raise KeyError(f"unknown alert {a.id!r}")
+            if await coll.find_one({"_id": a.id}) is None:
+                raise KeyError(f"unknown alert {a.id!r}")
+            log.warning("mongo.alert_kept", alert_id=a.id, reason="made again after delivery")
 
     @staticmethod
     def alerts_query(
