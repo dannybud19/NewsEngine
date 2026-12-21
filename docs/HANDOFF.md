@@ -2,8 +2,8 @@
 
 **Status (21 Dec 2026): core MVP and hardening are both merged into main.** main is verified on a clean clone: `make check` 4,034 passed, 43 skipped (40 need real Mongo, 3 need MiniLM), about 1.5 min on 2 cores; replay recall and precision 1.00. Deferred edge cases and follow-ups: issue #27. No open PRs.
 
-## Still waiting on Danny (yes/no)
-The 8 defaults below, plus **O-77** (made by the Devin run, not confirmed by Danny): a price-only move already present on the very first quote, when the engine starts with no history and Mongo is down, is held rather than alerted. See docs/DECISIONS.md.
+## Danny's decisions
+All 8 defaults and O-77 confirmed by Danny on 21 Dec 2026 ("all yes"; D-25, D-26 in docs/DECISIONS.md). Nothing is waiting on him except the go-live steps on his laptop.
 
 ---
 
