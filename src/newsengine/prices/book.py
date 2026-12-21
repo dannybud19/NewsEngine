@@ -16,7 +16,13 @@ The reference close (O-39) is pinned once per ``session_day`` (the NY day that s
    ``disagreement_pp`` percent is logged and marks the day ``confidence="low"``. The pinned
    value stays.
 
-``move_day`` = (price - ref) / ref * 100, extended hours included. A ladder level is
+``move_day`` = (price - ref) / ref * 100, extended hours included. After today's regular close
+(POST, and the quiet hours up to the 04:00 ET day boundary) the reference is TODAY's regular
+close, our own last regular print (``reference_type="session_close"``), so a stock up 3% in the
+day that drops 5% after earnings shows about -5% and climbs its own ladder [O-76]. Pre-market
+keeps the previous close. ``prev_close_price``/``move_prev_close`` always carry the previous
+close and the move against it. Without our own close for today the previous close stays (logged
+once per day). A ladder level is
 *confirmed* after ``confirm_polls`` consecutive polls past it; in PRE/POST those polls must
 also span at least 3 minutes (thin liquidity, research 08 row 10). ``price_at``/``move_since``
 serve the early bar (O-35) from a 72 h history.
@@ -102,6 +108,9 @@ class PriceState:
     age_s: float | None
     disagreement: bool
     ref_mismatch: bool
+    # the previous regular close and the move against it, whatever ``reference_type`` [O-76]
+    prev_close_price: float | None = None
+    move_prev_close: float | None = None
 
 
 @dataclass
@@ -124,6 +133,8 @@ class _Ticker:
     disagreement: bool = False
     ref_mismatch: bool = False
     own_closes: dict[date, tuple[float, datetime, str]] = field(default_factory=dict)
+    ref_kind: ReferenceType | None = None  # what the confirm counters are measured against
+    no_close_warned: date | None = None
 
 
 def pct(price: float, ref: float) -> float:
@@ -331,11 +342,50 @@ class PriceBook:
         if newer or (st.last is not None and quote.observed_at == st.last.observed_at):
             st.last = quote
             self._remember(st, quote.observed_at, quote.price)
-        ref = self.pin_reference(quote.ticker, day, self.candidates_from(quote))
+        prev = self.pin_reference(quote.ticker, day, self.candidates_from(quote))
+        ref, kind = self._effective(st, quote.ticker, now, prev)
+        if ref is not None and st.ref_kind is not None and kind is not st.ref_kind:
+            # the reference moved to today's close (or back): every count restarts [O-76]
+            st.streaks.clear()
+            st.confirmed.clear()
+            st.high_water = 0.0
+        if ref is not None:
+            st.ref_kind = kind
         if ref is not None and st.last is not None and newer:
             extended = is_extended(self.calendar.session_at(now))
             self._confirm(st, pct(st.last.price, ref.price), quote.observed_at, extended)
         return self.state(quote.ticker, now)
+
+    def session_close(self, ticker: str, now: datetime) -> PinnedRef | None:
+        """Today's regular close (our own last regular print) once ``now`` is past it, on the
+        same session day; None before the close or when we have no print near the bell."""
+        st = self._get(ticker)
+        day = self.calendar.session_day(now)
+        hours = self.calendar.regular_hours(day)
+        if hours is None or now <= hours[1]:  # the closing print itself is regular
+            return None
+        own = st.own_closes.get(day)
+        if own is None:
+            if st.no_close_warned != day:
+                st.no_close_warned = day
+                log.warning(
+                    "price.no_session_close",
+                    ticker=ticker.upper(),
+                    session_day=day.isoformat(),
+                    note="after-hours moves stay measured from the previous close",
+                )
+            return None
+        price, _, source = own
+        return PinnedRef(price, hours[1], source, False, day)
+
+    def _effective(
+        self, st: _Ticker, ticker: str, now: datetime, prev: PinnedRef | None
+    ) -> tuple[PinnedRef | None, ReferenceType]:
+        """The reference moves are measured against at ``now`` [O-24, O-76]."""
+        today = self.session_close(ticker, now)
+        if today is not None:
+            return today, ReferenceType.SESSION_CLOSE
+        return prev, ReferenceType.PREV_REGULAR_CLOSE
 
     def _remember(self, st: _Ticker, t: datetime, price: float) -> None:
         if st.times and t <= st.times[-1]:
@@ -427,9 +477,11 @@ class PriceBook:
         session = self.calendar.session_at(now)
         extended = is_extended(session)
         last = st.last
-        ref = self.current_ref(ticker, now)
+        prev = self.current_ref(ticker, now)
+        ref, kind = self._effective(st, ticker, now, prev)
         age = None if last is None else max(0.0, (now - last.observed_at).total_seconds())
         move = None if last is None or ref is None else pct(last.price, ref.price)
+        move_prev = None if last is None or prev is None else pct(last.price, prev.price)
         low = (
             extended
             or (ref is not None and ref.provisional)
@@ -446,7 +498,7 @@ class PriceBook:
             ref_time=None if ref is None else ref.time,
             ref_source=None if ref is None else ref.source,
             ref_provisional=bool(ref and ref.provisional),
-            reference_type=ReferenceType.PREV_REGULAR_CLOSE,
+            reference_type=kind,
             move_day=move,
             high_water=st.high_water,
             confirmed_levels=tuple(sorted(st.confirmed)),
@@ -458,6 +510,8 @@ class PriceBook:
             age_s=age,
             disagreement=st.disagreement,
             ref_mismatch=st.ref_mismatch,
+            prev_close_price=None if prev is None else prev.price,
+            move_prev_close=move_prev,
         )
 
     def price_at(self, ticker: str, t: datetime) -> float | None:
@@ -483,21 +537,24 @@ class PriceBook:
         return best
 
     def latest_view(self, ticker: str, now: datetime | None = None) -> LatestPrice | None:
+        """The API view keeps the day move against the previous close at every hour; alerts
+        after the close use today's close (``state``) [O-76]."""
         st = self._get(ticker)
         if st.last is None:
             return None
         s = self.state(ticker, now)
+        prev = self.current_ref(ticker, self._now(now, st))
         assert s.price is not None and s.observed_at is not None and s.provider is not None
         return LatestPrice(
             symbol=s.ticker,
             price=s.price,
             as_of=s.observed_at,
             source=s.provider,
-            prev_close=s.ref_price,
-            prev_close_time=s.ref_time,
-            ref_source=s.ref_source,
-            ref_provisional=s.ref_provisional,
-            move_day_pct=s.move_day,
+            prev_close=None if prev is None else prev.price,
+            prev_close_time=None if prev is None else prev.time,
+            ref_source=None if prev is None else prev.source,
+            ref_provisional=bool(prev and prev.provisional),
+            move_day_pct=s.move_prev_close,
             session=s.session,
             extended=s.extended,
             stale=s.freshness is not Freshness.FRESH,
@@ -534,6 +591,7 @@ class PriceBook:
                 "high_water": st.high_water,
                 "disagreement": st.disagreement,
                 "ref_mismatch": st.ref_mismatch,
+                "ref_kind": None if st.ref_kind is None else st.ref_kind.value,
                 "own_closes": [
                     [d.isoformat(), p, t.isoformat(), src]
                     for d, (p, t, src) in sorted(st.own_closes.items())
@@ -577,6 +635,8 @@ class PriceBook:
             st.high_water = float(raw.get("high_water") or 0.0)
             st.disagreement = bool(raw.get("disagreement"))
             st.ref_mismatch = bool(raw.get("ref_mismatch"))
+            if raw.get("ref_kind"):
+                st.ref_kind = ReferenceType(raw["ref_kind"])
             for d, p, t, src in raw.get("own_closes") or []:
                 st.own_closes[date.fromisoformat(d)] = (
                     float(p),

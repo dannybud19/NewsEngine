@@ -130,6 +130,12 @@ def _digest(d: dict[str, Any], tz: tzinfo | None) -> str:
         tag = "  [magenta]unconfirmed[/]" if i.get("unconfirmed") else ""
         mv = "" if i.get("move_pct") is None else f"  {_move(i['move_pct'])}"
         text = escape(str(i.get("one_line") or i.get("headline") or ""))
+        if i.get("urls"):
+            mv = ""
+            for url, move in zip(i["urls"], i["moves_pct"], strict=True):
+                text += f"  {escape(url)}"
+                if move is not None:
+                    text += f" {_move(move)}"
         lines.append(
             f"          - [bold]{escape(str(i.get('ticker', '?'))):<5}[/]{mv}  {text}{tag}"
         )

@@ -8,8 +8,10 @@
 - 8-K items map through ``taxonomy.EIGHT_K_ITEM_MAP`` (the most severe item wins) into
   ``NewsItem.extra["event_type"]``; Form 4 is ``INSIDER``. ``source_kind="filing"``.
 - SEC requires a declared ``User-Agent`` (name and email) and asks for
-  ``Accept-Encoding: gzip, deflate``; the limit is 10 requests/s (the poller's limiter is set
-  well under it, ``providers.news.limits.edgar``). Amendments (8-K/A, 4/A) are kept with
+  ``Accept-Encoding: gzip, deflate``; the limit is 10 requests/s. The adapter acquires its
+  limiter (``providers.news.limits.edgar``, set well under that) once per HTTP request: one
+  poll is two ``getcurrent`` calls plus a ``submissions`` call per filing without item codes,
+  so counting per poll would undercount [O-60(b)]. Amendments (8-K/A, 4/A) are kept with
   their base form's event type and ``extra["amendment"] = True``. Without ``SEC_USER_AGENT``
   the adapter is disabled (logged once) and never sends a request. The recorder scrubs the
   header [O-45].
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from typing import Any
 
@@ -82,8 +85,14 @@ class EdgarFilings:
         *,
         clock: Clock,
         forms: Sequence[str] = FORMS,
+        limiter: AbstractAsyncContextManager[Any] | None = None,
     ) -> None:
         self._client = client
+        # One token per outbound HTTP request, never per poll [O-60(b)]. A request hook, not
+        # a wrapper around fetch(): httpx runs it for every hop of a redirect as well.
+        self.limiter = limiter
+        if limiter is not None:
+            client.event_hooks["request"] = [*client.event_hooks["request"], self._take_token]
         self._ua = (user_agent or "").strip() or None
         self._clock = clock
         self.forms = tuple(forms)
@@ -104,6 +113,12 @@ class EdgarFilings:
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+    async def _take_token(self, request: httpx.Request) -> None:
+        del request
+        assert self.limiter is not None
+        async with self.limiter:
+            pass
 
     def _headers(self) -> dict[str, str]:
         assert self._ua is not None

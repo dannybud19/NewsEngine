@@ -17,7 +17,9 @@ candidate is labelled extended with low confidence [D-16, O-21].
 Confirmation is counted here, per level, on distinct provider observations, with the same rule
 as the PriceBook (2 polls; in PRE/POST also 3 minutes apart). It is counted on the move
 against the corporate-action adjusted reference, so a configured split never confirms a fake
-crash. A new reference (re-pin or new session day) restarts every count [O-39, O-59].
+crash. A new reference (re-pin, new session day, or today's close after the bell) restarts every
+count [O-39, O-59, O-76]. After today's regular close the ladder measures from that close, so
+an after-hours earnings drop climbs its own ladder [O-76].
 
 News rows (P6b) [D-07, D-08, O-13, O-14, O-16, O-33, O-35, O-38]. For every open story of
 the ticker the news score N is computed (``scoring.score``) and the best row is proposed:
@@ -59,6 +61,7 @@ from newsengine.models import (
     AlertKind,
     Confidence,
     Freshness,
+    ReferenceType,
     Story,
     StoryStatus,
     Tier,
@@ -140,6 +143,14 @@ class Decider:
         self._early: dict[str, _Early] = {}
 
     # ------------------------------------------------------------ helpers
+    def _ref(self, ticker: str, ps: PriceState) -> float:
+        """The reference the ladder measures from. A corporate action adjusts only the
+        previous close: today's close (after hours, O-76) is already post-action."""
+        assert ps.ref_price is not None
+        if ps.reference_type is ReferenceType.SESSION_CLOSE:
+            return ps.ref_price
+        return self.split.adjusted_ref(ticker, ps.session_day, ps.ref_price)
+
     def _threshold(self, level: float, extended: bool) -> float:
         return level * (self.ext_mult if extended else 1.0)
 
@@ -212,8 +223,13 @@ class Decider:
         if ps.freshness is Freshness.DEAD:
             return []
         ticker = ticker.upper()
-        ref = self.split.adjusted_ref(ticker, ps.session_day, ps.ref_price)
+        ref = self._ref(ticker, ps)
         move = (ps.price - ref) / ref * 100.0
+        prev = (
+            None
+            if ps.prev_close_price is None
+            else self.split.adjusted_ref(ticker, ps.session_day, ps.prev_close_price)
+        )
         tr = self._t.setdefault(ticker, _Track())
         key = (ps.session_day, ref)
         if tr.key != key:  # new day or re-pinned reference: every count restarts
@@ -255,6 +271,8 @@ class Decider:
             observed_at=ps.observed_at,
             ref_provisional=ps.ref_provisional,
             tickers=(ticker,),
+            prev_close_price=prev,
+            move_prev_close=None if prev is None else (ps.price - prev) / prev * 100.0,
         )
         out: list[AlertCandidate] = []
         if hit:

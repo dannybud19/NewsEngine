@@ -12,7 +12,8 @@ Order (each gate can stop the candidate or lower its tier)::
     price hold     a confirmed price_only candidate waits ``price_only_hold_polls`` more poll
                    [O-40]; then the peer check: 2+ other watched tickers past 0.75 x trigger,
                    same direction, crossed within 10 min -> one market_wide alert (later
-                   members update it) [O-24, O-50]
+                   members update it) [O-24, O-50]. Groups cover the first rung only.
+                   A later step can still push per ticker [O-40, O-49, O-71(f)]
     one per story  a story alerts once per tier; one DIGEST -> INTERRUPT upgrade; a ladder
                    step above the story's last pushed step may push again; a digested story
                    needs one more ladder step [O-41]
@@ -29,7 +30,9 @@ Order (each gate can stop the candidate or lower its tier)::
 
 Re-arming (O-51): ``observe(ticker, state, now)`` must be called on every poll. When
 abs(move_day) falls below ``rearm_below_pct`` (3%) after a ladder step fired, the ticker's arm
-counter goes up, so the next 4% is a new alert with a new dedupe key.
+counter goes up, so the next 4% is a new alert with a new dedupe key. The arm also goes up
+when the reference switches to today's close after the bell, so after-hours steps are new
+alerts measured from that close [O-76].
 
 Gate state is per session day (04:00 ET reset); story state survives the reset (O-52). It is
 snapshotted with ``state_snapshot``/``restore`` and rebuilt on start from today's stored alerts
@@ -39,6 +42,7 @@ re-alert [O-38, O-41].
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -56,6 +60,7 @@ from newsengine.models import (
     Direction,
     IngestState,
     ReasonStatus,
+    ReferenceType,
     Tier,
     sha1_hex,
 )
@@ -69,7 +74,7 @@ from newsengine.scoring.candidates import (
 )
 from newsengine.scoring.decide import effective_ladder, rearm_below
 from newsengine.scoring.split_guard import SplitGuard
-from newsengine.store.base import Store
+from newsengine.store.base import AlertKeyConflict, Store
 
 log = get_logger(__name__)
 
@@ -85,6 +90,7 @@ TIER_RANK: dict[Tier, int] = {
 }
 HOLD_MAX_GAP = timedelta(minutes=10)  # a held poll older than this does not count as "previous"
 SNAPSHOT_VERSION = 1
+OBSERVATION_CROSSING = "observation:crossing="
 ARMS_KEY = "gates:arms"  # IngestState row holding today's arm counters
 STORY_REBUILD_LOOKBACK = timedelta(hours=24)
 NEWS_CONDITIONS = frozenset({AlertKind.EARLY_MOVE, AlertKind.CRITICAL_NEWS})  # O-66
@@ -96,6 +102,26 @@ class GateResult:
     action: GateAction
     alert: Alert | None
     trace: list[str]
+    deferred_update: bool = False
+    group_join: bool = False
+    story_attachment: bool = False
+
+
+_JOIN_ARM = "group:join_arm="
+_PEER_ARMS = "presentation:peer_arms="
+
+
+def original_peer_arms(group: Alert) -> dict[str, int]:
+    # A later join has already passed the fired-step check, so it cannot
+    # duplicate a previous individual crossing. The original trace already
+    # identifies the founding members when all their arms are zero.
+    for tag in reversed(group.gate_trace):
+        if tag.startswith(_PEER_ARMS):
+            arms: dict[str, int] = json.loads(tag.removeprefix(_PEER_ARMS))
+            return arms
+        if tag.startswith("market_wide:"):
+            return dict.fromkeys(tag.removeprefix("market_wide:").split("+"), 0)
+    return dict.fromkeys(group.members, 0)
 
 
 @dataclass
@@ -105,6 +131,7 @@ class _Ladder:
     digest_dirs: set[str] = field(default_factory=set)  # 2.5% row fired today, per direction
     ladder_dirs: set[str] = field(default_factory=set)  # any ladder step fired today
     alert_ids: dict[tuple[int, str, int], str] = field(default_factory=dict)
+    ref_type: str | None = None  # reference the fired steps were measured against [O-76]
 
 
 @dataclass
@@ -193,7 +220,7 @@ class AlertGates:
         self.interrupts: list[datetime] = []
         self.last_interrupt: dict[str, tuple[datetime, int]] = {}
         self.groups: dict[str, _Group] = {}
-        self.peer_cross: dict[str, tuple[int, datetime]] = {}
+        self.peer_cross: dict[str, tuple[int, datetime, ReferenceType]] = {}
         self.keys: set[str] = set()
         self.alerts: dict[str, Alert] = {}
 
@@ -212,6 +239,8 @@ class AlertGates:
     def _adjusted_move(self, ticker: str, st: PriceState) -> float | None:
         if st.price is None or st.ref_price is None:
             return st.move_day
+        if st.reference_type is ReferenceType.SESSION_CLOSE:  # already post-action [O-76]
+            return st.move_day
         ref = self.split.adjusted_ref(ticker, st.session_day, st.ref_price)
         return (st.price - ref) / ref * 100.0
 
@@ -223,6 +252,28 @@ class AlertGates:
         return max(hit) if hit else 0
 
     # ------------------------------------------------------------ per-poll observation
+    def _set_reference(self, ticker: str, lad: _Ladder, reference: ReferenceType) -> bool:
+        """A session-close move starts its own ladder, including during group replay."""
+        previous = lad.ref_type
+        lad.ref_type = reference.value
+        # Losing the bell print on restart falls back to the previous
+        # close. That is not a second bell: retain the recovered ladder.
+        if (
+            previous is None
+            or previous == lad.ref_type
+            or reference is not ReferenceType.SESSION_CLOSE
+        ):
+            return False
+        rearm = bool(lad.digest_dirs or lad.ladder_dirs or any(f[2] == lad.arm for f in lad.fired))
+        if rearm:
+            lad.arm += 1
+            log.info("gates.rearm_reference", ticker=ticker, arm=lad.arm, reference=lad.ref_type)
+        lad.digest_dirs.clear()
+        lad.ladder_dirs.clear()
+        self.holds.pop(ticker, None)
+        self.split_holds.discard(ticker)
+        return rearm
+
     def observe(self, ticker: str, state: PriceState, now: datetime) -> bool:
         """Call on every price poll for every watched ticker: re-arms ladders [O-51], drops
         stale holds and tracks when each ticker crossed the market-wide peer level.
@@ -234,10 +285,12 @@ class AlertGates:
         ticker = ticker.upper()
         rearmed = False
         move = self._adjusted_move(ticker, state)
-        self._track_peer(ticker, move, state.observed_at or now)
+        self._track_peer(ticker, move, state.observed_at or now, state.reference_type)
         if move is None:
             return False
         lad = self._lad(ticker)
+        if state.ref_price is not None:
+            rearmed = self._set_reference(ticker, lad, state.reference_type)
         if abs(move) < self.rearm:
             current = [f for f in lad.fired if f[2] == lad.arm and f[0] >= self.first_rung]
             if current:
@@ -258,9 +311,14 @@ class AlertGates:
     async def observe_persist(
         self, ticker: str, state: PriceState, now: datetime, store: Store
     ) -> bool:
-        """``observe`` plus a write of the arm counters when the ticker re-armed."""
+        """Persist price resets. A bell switch is reconstructed from the
+        alert reference or snapshot, so needs no extra arm write."""
+        switching = (
+            state.reference_type is ReferenceType.SESSION_CLOSE
+            and self._lad(ticker).ref_type != ReferenceType.SESSION_CLOSE.value
+        )
         rearmed = self.observe(ticker, state, now)
-        if rearmed:
+        if rearmed and not switching:
             await store.set_ingest_state(self.arm_record(now))
         return rearmed
 
@@ -284,24 +342,52 @@ class AlertGates:
             return {}
         return {str(k): int(v) for k, v in (data.get("arms") or {}).items()}
 
-    def _track_peer(self, ticker: str, move: float | None, at: datetime) -> None:
+    def _track_peer(
+        self, ticker: str, move: float | None, at: datetime, reference: ReferenceType
+    ) -> None:
         if move is None or abs(move) < self.peer_pct:
             self.peer_cross.pop(ticker, None)
             return
         sign = 1 if move > 0 else -1
         prev = self.peer_cross.get(ticker)
-        if prev is None or prev[0] != sign:
-            self.peer_cross[ticker] = (sign, at)
+        if prev is None or prev[0] != sign or prev[2] is not reference:
+            self.peer_cross[ticker] = (sign, at, reference)
 
-    def _peers_with(self, ticker: str, direction: Direction, now: datetime) -> list[str]:
+    def _same_reference(self, group: _Group, c: AlertCandidate) -> bool:
+        """A market-wide group is one move against one reference. A group formed before the
+        bell (previous close) never takes in an after-hours move measured from today's
+        close, and the other way round [O-76]."""
+        alert = self.alerts.get(group.alert_id)
+        if alert is None or alert.reference_type is c.reference_type:
+            return True
+        # On restart the stored group can outlive the closing print.
+        # Allow the usual previous-close join if its leader also fell back.
+        if alert.reference_type is ReferenceType.SESSION_CLOSE:
+            leader = self.peers().get(alert.tickers[0])
+            return leader is not None and leader.reference_type is c.reference_type
+        return False
+
+    def _peers_with(
+        self,
+        ticker: str,
+        direction: Direction,
+        now: datetime,
+        reference: ReferenceType | None = None,
+    ) -> list[str]:
         """Other watched tickers past ``0.75 x trigger`` in ``direction`` that crossed that
-        level within the market-wide window [O-50]."""
+        level within the market-wide window [O-50]. With ``reference``, only peers whose
+        move is measured from the same kind of reference count [O-76]."""
         sign = 1 if direction is Direction.UP else -1
-        for tk, st in self.peers().items():
-            self._track_peer(tk.upper(), self._adjusted_move(tk.upper(), st), now)
+        states = {tk.upper(): st for tk, st in self.peers().items()}
+        for tk, st in states.items():
+            self._track_peer(
+                tk, self._adjusted_move(tk, st), st.observed_at or now, st.reference_type
+            )
         out = []
-        for tk, (s, at) in self.peer_cross.items():
+        for tk, (s, at, crossed_from) in self.peer_cross.items():
             if tk == ticker or s != sign:
+                continue
+            if reference is not None and crossed_from is not reference:
                 continue
             if now - at <= self.mw_window:
                 out.append(tk)
@@ -325,8 +411,32 @@ class AlertGates:
 
     # ------------------------------------------------------------ the gates
     def apply(self, candidate: AlertCandidate, now: datetime) -> GateResult:
-        res = self._apply(candidate, now)
-        c = candidate
+        return self._commit(candidate, self._apply(candidate, now))
+
+    def _commit(self, c: AlertCandidate, res: GateResult) -> GateResult:
+        if res.action == "new" and res.alert is not None:
+            self._record(res.alert, c)
+        elif res.group_join and res.alert is not None:
+            staged = res.alert
+            assert staged.direction is not None
+            direction = staged.direction.value
+            self.groups[direction].members = list(staged.members)
+            row = self.alerts[staged.id]
+            row.members, row.tickers = staged.members, staged.tickers
+            row.updated_at, row.gate_trace = staged.updated_at, staged.gate_trace
+            self._fire_ladder(self._lad(c.ticker), self.first_rung, direction, row.id)
+            res.alert = row
+        elif res.story_attachment and res.alert is not None:
+            self.alerts[res.alert.id] = res.alert
+            self._record_rest_story(res.alert)
+        elif res.deferred_update and res.alert is not None:
+            # Keep the ladder and deferred observation together.
+            row = res.alert
+            self.keys.discard(self.story_alerts[row.id].dedupe_key)
+            self.alerts[row.id] = self.story_alerts[row.id] = row
+            self.keys.add(row.dedupe_key)
+            if c.origin == "ladder" and c.ladder_level is not None and c.direction is not None:
+                self._fire_ladder(self._lad(c.ticker), c.ladder_level, c.direction.value, row.id)
         if c.story_id is not None and c.tier is Tier.INTERRUPT and c.kind in NEWS_CONDITIONS:
             # remembered whatever the outcome, so a condition true before the digest is never
             # treated as new information after it [O-66]
@@ -353,14 +463,17 @@ class AlertGates:
                 existing_id = lad.alert_ids.get((c.ladder_level, d, lad.arm))
                 existing = self.alerts.get(existing_id) if existing_id else None
                 if c.story_id and existing is not None and existing.story_id is None:
+                    existing = existing.model_copy(deep=True)
                     existing.story_id = c.story_id
                     existing.updated_at = now
                     existing.gate_trace.append(f"story attached {c.story_id}")
                     # the story now owns this alert: its news rows update it, no second push
                     # for the same move [O-15, P6b]
-                    self._record_rest_story(existing)
                     return GateResult(
-                        "update", existing, [*trace, "ladder:level fired, story attached"]
+                        "update",
+                        existing,
+                        [*trace, "ladder:level fired, story attached"],
+                        story_attachment=True,
                     )
                 return GateResult(
                     "drop", None, [*trace, f"ladder:{c.ladder_level} arm {lad.arm} fired"]
@@ -404,9 +517,13 @@ class AlertGates:
                 trace.append("peers:skipped, step above the first")
             else:
                 group = self.groups.get(direction.value)
-                if group is not None and now - group.window_start <= self.mw_window:
-                    return self._join_group(group, c, direction, now, trace)
-                peers = self._peers_with(ticker, direction, now)
+                if (
+                    group is not None
+                    and now - group.window_start <= self.mw_window
+                    and self._same_reference(group, c)
+                ):
+                    return self._join_group(group, c, now, trace)
+                peers = self._peers_with(ticker, direction, now, c.reference_type)
                 if len(peers) + 1 >= self.mw_min:
                     c = self._market_wide(c, direction, peers, now)
                     trace.append(f"market_wide:{'+'.join(c.members)}")
@@ -482,7 +599,6 @@ class AlertGates:
         if alert.dedupe_key in self.keys:
             return GateResult("drop", None, [*trace, "dedupe:key exists"])
 
-        self._record(alert, c)
         return GateResult("new", alert, alert.gate_trace)
 
     def _hold(
@@ -523,23 +639,63 @@ class AlertGates:
         row = self.alerts.get(st.deferred_id) or self.story_alerts.get(st.deferred_id)
         if row is None:
             return None
-        if c.move_day is not None and abs(c.move_day) > abs(row.move_pct or 0.0):
-            row.move_pct = c.move_day
-            row.price = c.price
+        row = row.model_copy(deep=True)
+        # Compare observations on the same basis. Once the bell print
+        # is unavailable a larger move against that print cannot win.
+        fallback = (
+            row.reference_type is ReferenceType.SESSION_CLOSE
+            and c.reference_type is ReferenceType.PREV_REGULAR_CLOSE
+            and row.session_day == c.session_day
+            and row.ref_price != c.ref_price
+        )
+        if c.move_day and (fallback or abs(c.move_day) > abs(row.move_pct or 0.0)):
+            # Capture the observation before commit fires the new rung. A
+            # deferred row's original key and timestamp can predate a re-arm.
+            ladder = self._lad(c.ticker)
+            direction = direction_of(c.move_day)
+            assert direction is not None
+            prior = (self.first_rung, direction.value, ladder.arm) in ladder.fired
+            crossing = json.dumps([ladder.arm, now.isoformat(), prior])
+            row.gate_trace.append(OBSERVATION_CROSSING + crossing)
+            # The price and its comparisons are one observation. Update the paired news
+            # reference together, including when it first becomes available [O-35, O-76].
+            new_reference = row.session_day != c.session_day or (
+                c.reference_type is ReferenceType.SESSION_CLOSE
+                and row.reference_type != c.reference_type
+            )
+            row = row.model_copy(
+                update={
+                    "price": c.price,
+                    "move_pct": c.move_day,
+                    "ref_price": c.ref_price,
+                    "ref_time": c.ref_time,
+                    "reference_type": c.reference_type,
+                    "prev_close_price": c.prev_close_price,
+                    "move_prev_close_pct": c.move_prev_close,
+                    "move_since_news_pct": c.move_since_news,
+                    "news_ref_price": c.news_ref_price,
+                    "news_ref_time": c.news_ref_time,
+                    "session_day": c.session_day,
+                    "session": c.session,
+                    "extended": c.extended,
+                    "confidence": c.confidence,
+                    # Within a reference the original crossing remains the
+                    # dedupe key and the step recovered by a restart.
+                    "direction": direction_of(c.move_day) if new_reference else row.direction,
+                    "arm": c.arm if new_reference and c.origin == "ladder" else row.arm,
+                }
+            )
         if (
             row.ladder_level is not None
             and c.ladder_level is not None
             and c.ladder_level > row.ladder_level
         ):
-            self.keys.discard(row.dedupe_key)
             row.ladder_level = c.ladder_level
-            self.keys.add(row.dedupe_key)
-        if c.origin == "ladder" and c.ladder_level is not None and c.direction is not None:
-            # this step is covered by the row: do not propose it again every poll
-            self._fire_ladder(self._lad(c.ticker), c.ladder_level, c.direction.value, row.id)
         row.updated_at = now
         row.gate_trace.append(f"deferred update step {c.ladder_level} move {c.move_day}")
-        return GateResult("update", row, [*trace, "window:story already has a deferred row"])
+        return GateResult(
+            "update", row, [*trace, "window:story already has a deferred row"], deferred_update=True
+        )
 
     def _top_step(self, c: AlertCandidate) -> int:
         """Highest ladder step among the alert's moves (all members for market_wide), so a
@@ -631,23 +787,23 @@ class AlertGates:
         self,
         group: _Group,
         c: AlertCandidate,
-        direction: Direction,
         now: datetime,
         trace: list[str],
     ) -> GateResult:
-        alert = self.alerts.get(group.alert_id)
+        # Stage both the membership and the covered steps until the store accepts the row.
+        alert = self.alerts[group.alert_id].model_copy(deep=True)
         ticker = c.ticker.upper()
-        if ticker not in group.members:
-            group.members.append(ticker)
-        lad = self._lad(ticker)
-        # joining suppresses only the first step [review #18 item 1]
-        self._fire_ladder(lad, self.first_rung, direction.value, group.alert_id)
-        if alert is not None:
-            alert.members = list(group.members)
-            alert.tickers = list(group.members)
-            alert.updated_at = now
-            alert.gate_trace.append(f"member joined {ticker}")
-        return GateResult("update", alert, [*trace, f"market_wide:joined by {ticker}"])
+        if ticker not in alert.members:
+            alert.members.append(ticker)
+        alert.tickers = list(alert.members)
+        alert.updated_at = now
+        # Late joiners can be on a different cycle from the founding peers.
+        if c.arm:
+            alert.gate_trace.append(_JOIN_ARM + json.dumps([ticker, c.arm]))
+        alert.gate_trace.append(f"member joined {ticker}")
+        return GateResult(
+            "update", alert, [*trace, f"market_wide:joined by {ticker}"], group_join=True
+        )
 
     # ------------------------------------------------------------ build and record
     def _build(
@@ -698,11 +854,19 @@ class AlertGates:
             members=list(c.members),
             deferred=deferred,
             hourly_cap_exempt=exempt,
+            prev_close_price=c.prev_close_price,
+            move_prev_close_pct=c.move_prev_close,
             gate_trace=[*trace, f"tier:{tier.value}"],
             created_at=now,
             updated_at=now,
             is_backfill=c.is_backfill,
         )
+        if alert.kind is AlertKind.MARKET_WIDE:
+            # The first insert can be the only durable copy. Capture the
+            # founding crossings before composition or any further polls.
+            arms = {t: self.ladders[t].arm if t in self.ladders else 0 for t in alert.members}
+            if any(arms.values()):
+                alert.gate_trace.append(_PEER_ARMS + json.dumps(arms, sort_keys=True))
         alert.id = "al_" + sha1_hex(alert.dedupe_key)[:20]
         return alert
 
@@ -719,7 +883,43 @@ class AlertGates:
                 lad.fired.add((r, d, arm))
                 lad.alert_ids.setdefault((r, d, arm), alert_id)
 
-    def _record(self, alert: Alert, c: AlertCandidate | None = None) -> None:
+    def recover_group(self, group: Alert) -> None:
+        """Import a late offline group only if live gates have not superseded it."""
+        if group.session_day != self.day or group.id in self.alerts:
+            return
+        members = set(group.members)
+        if any(
+            a.created_at >= group.created_at and members.intersection(a.tickers)
+            for a in self.alerts.values()
+        ):
+            return
+        self._record(group, late_group=True)
+
+    def _recover_crossings(self, group: Alert, members: list[str], direction: str) -> None:
+        arms = original_peer_arms(group)
+        for tag in group.gate_trace:
+            if tag.startswith(_JOIN_ARM):
+                ticker, arm = json.loads(tag.removeprefix(_JOIN_ARM))
+                arms[ticker] = arm
+        for tk in members:
+            # Seed missing state only. A drained reset may be unavailable
+            # offline, so never reserve a future arm on a live ladder.
+            arm = arms.get(tk, 0)
+            lad = self.ladders.setdefault(tk, _Ladder(arm=arm))
+            if arm > lad.arm:
+                continue
+            if lad.ref_type is None:
+                lad.ref_type = group.reference_type.value
+            if lad.ref_type == group.reference_type.value:
+                self._fire_ladder(lad, self.first_rung, direction, group.id, arm)
+
+    def _record(
+        self,
+        alert: Alert,
+        c: AlertCandidate | None = None,
+        *,
+        late_group: bool = False,
+    ) -> None:
         """Remember a new (or stored, on rebuild) alert in every piece of gate state."""
         self.keys.add(alert.dedupe_key)
         self.alerts[alert.id] = alert
@@ -730,13 +930,28 @@ class AlertGates:
             self.groups[d] = _Group(d, alert.window_start, alert.id, members)
             if c is not None:
                 self._fire_ladder(self._lad(c.ticker), self.first_rung, d, alert.id)
-            else:  # rebuild: the leader (listed first) at its move, the others at step one
-                for tk in members:  # a group only ever holds first steps
-                    self._fire_ladder(self._lad(tk), self.first_rung, d, alert.id)
+            elif late_group:
+                self._recover_crossings(alert, members, d)
+            else:  # rebuild: a group only covers the first step
+                for tk in members:
+                    lad = self._lad(tk)
+                    # Replaying a group is not a live bell crossing. A
+                    # post-bell individual row can already have fallen
+                    # back to the previous close on an earlier restart.
+                    if alert.reference_type is ReferenceType.SESSION_CLOSE and any(
+                        self.alerts[aid].created_at
+                        > self.calendar.previous_regular_close(alert.created_at)
+                        for aid in lad.alert_ids.values()
+                    ):
+                        lad.ref_type = alert.reference_type.value
+                    else:
+                        self._set_reference(tk, lad, alert.reference_type)
+                    self._fire_ladder(lad, self.first_rung, d, alert.id)
         elif alert.ladder_level is not None and d is not None:
             lad = self._lad(alert.tickers[0])
             if c is None:  # rebuild from stored rows: the arm comes from the row [O-51]
                 lad.arm = max(lad.arm, alert.arm)
+                lad.ref_type = alert.reference_type.value
             self._fire_ladder(lad, alert.ladder_level, d, alert.id, alert.arm)
         self._record_rest(alert)
 
@@ -796,17 +1011,30 @@ class AlertGates:
     async def submit(self, candidate: AlertCandidate, now: datetime, store: Store) -> GateResult:
         """``apply`` plus the store backstop: a new alert is kept only if
         ``Store.add_alert`` accepts its dedupe key; an update is written back."""
-        res = self.apply(candidate, now)
-        if res.action == "new" and res.alert is not None:
-            if not await store.add_alert(res.alert):
-                log.info("gates.dedupe_store", key=res.alert.dedupe_key)
-                return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
-        elif res.action == "update" and res.alert is not None:
-            try:
-                await store.update_alert(res.alert)
-            except KeyError:
-                log.warning("gates.update_missing", alert_id=res.alert.id)
-        return res
+        res = self._apply(candidate, now)
+        if res.alert is None:
+            return self._commit(candidate, res)
+        try:
+            if res.action == "new":
+                if not await store.add_alert(res.alert):
+                    log.info("gates.dedupe_store", key=res.alert.dedupe_key)
+                    return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
+            elif res.action == "update":
+                try:
+                    await store.update_alert(res.alert)
+                except KeyError:
+                    # An interrupted insert can leave only the gate row. The
+                    # update still attaches the story and seeds event-log replay.
+                    log.warning("gates.update_missing", alert_id=res.alert.id)
+        except AlertKeyConflict:
+            log.info("gates.dedupe_store", key=res.alert.dedupe_key)
+            return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
+        except (asyncio.CancelledError, Exception):
+            # Main counted this attempt before awaiting the store. Keep that
+            # gate history on interruption without recording a delivery.
+            self._commit(candidate, res)
+            raise
+        return self._commit(candidate, res)
 
     async def rebuild(self, store: Store, now: datetime) -> int:
         """Rebuild from today's stored alerts plus the last 24 h of story alerts, so an
@@ -833,9 +1061,12 @@ class AlertGates:
         # arm counters are the max of: state already held for this day (restored snapshot),
         # the persisted ``gates:arms`` record, and the stored alerts [review #18 item 3]
         keep = dict(arms or {})
+        switched: set[str] = set()
         if self.day == session_day:
             for tk, lad in self.ladders.items():
                 keep[tk] = max(keep.get(tk, 0), lad.arm)
+                if lad.ref_type == ReferenceType.SESSION_CLOSE.value:
+                    switched.add(tk)
         self._reset_day(session_day)
         for a in self.story_alerts.values():
             self.alerts[a.id] = a
@@ -853,6 +1084,10 @@ class AlertGates:
             self._record(a)
         for tk, arm in keep.items():
             lad = self._lad(tk)
+            if tk in switched and lad.arm < arm:
+                # The snapshot can be after the bell but before the first post-market
+                # alert. Do not count the switch a second time on the next live poll.
+                self._set_reference(tk, lad, ReferenceType.SESSION_CLOSE)
             lad.arm = max(lad.arm, arm)
         log.info("gates.rebuilt", session_day=session_day.isoformat(), alerts=len(self.keys))
 
@@ -868,6 +1103,7 @@ class AlertGates:
                     "digest_dirs": sorted(lad.digest_dirs),
                     "ladder_dirs": sorted(lad.ladder_dirs),
                     "alert_ids": [[lvl, d, arm, i] for (lvl, d, arm), i in lad.alert_ids.items()],
+                    "ref_type": lad.ref_type,
                 }
                 for tk, lad in self.ladders.items()
             },
@@ -884,7 +1120,9 @@ class AlertGates:
                 d: [g.window_start.isoformat(), g.alert_id, g.members]
                 for d, g in self.groups.items()
             },
-            "peer_cross": {tk: [s, t.isoformat()] for tk, (s, t) in self.peer_cross.items()},
+            "peer_cross": {
+                tk: [s, t.isoformat(), ref.value] for tk, (s, t, ref) in self.peer_cross.items()
+            },
             "keys": sorted(self.keys),
             "alerts": [a.model_dump(mode="json") for a in self.alerts.values()],
             "stories": {
@@ -919,6 +1157,7 @@ class AlertGates:
             lad.alert_ids = {
                 (int(lv), str(d), int(arm)): str(i) for lv, d, arm, i in raw["alert_ids"]
             }
+            lad.ref_type = raw.get("ref_type")
         for tk, (lvl, d, obs, polls) in (data.get("holds") or {}).items():
             self.holds[tk] = _Held(int(lvl), str(d), _dt(obs), int(polls))
         self.split_holds = set(data.get("split_holds") or [])
@@ -931,10 +1170,15 @@ class AlertGates:
             d: _Group(d, datetime.fromisoformat(ws), str(aid), list(members))
             for d, (ws, aid, members) in (data.get("groups") or {}).items()
         }
-        self.peer_cross = {
-            tk: (int(s), datetime.fromisoformat(t))
-            for tk, (s, t) in (data.get("peer_cross") or {}).items()
-        }
+        for tk, raw in (data.get("peer_cross") or {}).items():
+            # Older snapshots stored the reference only on the ticker's ladder.
+            ref = raw[2] if len(raw) > 2 else self._lad(tk).ref_type
+            if ref is not None:
+                self.peer_cross[tk] = (
+                    int(raw[0]),
+                    datetime.fromisoformat(raw[1]),
+                    ReferenceType(ref),
+                )
         self.keys = set(data.get("keys") or [])
         self.alerts = {}
         for raw in data.get("alerts") or []:

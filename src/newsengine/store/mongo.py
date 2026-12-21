@@ -30,6 +30,7 @@ Dedupe keys are enforced by a unique index, so ``add_alert`` is one ``insert_one
 
 from __future__ import annotations
 
+import asyncio
 import enum
 import math
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -56,7 +57,14 @@ from newsengine.models import (
     Tier,
     check_provider_key,
 )
-from newsengine.store.base import AGE_FIELD, TICK_TTL_DAYS, TIER_FIELD, check_compact
+from newsengine.store.base import (
+    AGE_FIELD,
+    TICK_TTL_DAYS,
+    TIER_FIELD,
+    AlertKeyConflict,
+    check_compact,
+)
+from newsengine.store.ingest import FUTURE_REJECTS_KEY, RejectWriter, combine_rejects
 from newsengine.store.vectors import check_query, rank_by_cosine
 
 VECTOR_INDEX: Final[str] = "articles_embedding"
@@ -322,7 +330,7 @@ def mongo_field(kind: str, name: str) -> str:
 
 
 # ---------------------------------------------------------------- the store
-class MongoStore:
+class MongoStore(RejectWriter):
     """``Store`` on MongoDB. ``client_factory`` is ``AsyncMongoClient`` in production and a
     fake in tests; it is called once, lazily, inside the running loop (the async client is
     not thread safe and belongs to one loop)."""
@@ -359,6 +367,8 @@ class MongoStore:
         self._vector_checked: float | None = None
         self._vector_calls = 0
         self.setup_actions: list[str] = []  # what the last setup() did (for `db init`)
+        self._reject_load: asyncio.Task[None] | None = None
+        self._reject_cache: IngestState | None = None
         self.missing: list[str] = []  # what init() found missing (needs `db init`)
 
     # ------------------------------------------------------------ plumbing
@@ -437,7 +447,38 @@ class MongoStore:
         self.missing = []
         self._vector_ready = None
 
+    def start_reject_load(self) -> None:
+        """Only a direct poller needs this. DurableStore already reads all watermarks."""
+        if self._reject_load is None:
+            self._reject_load = asyncio.create_task(self._load_rejects())
+
+    async def _load_rejects(self) -> None:
+        try:
+            self._reject_cache = await self.get_ingest_state(FUTURE_REJECTS_KEY)
+        except Exception as exc:
+            self._reject_load = None
+            log.warning("store.reject_load_failed", error=type(exc).__name__)
+
+    def cached_rejects(self) -> IngestState | None:
+        return self._reject_cache
+
+    async def _save_rejects(self, state: IngestState) -> None:
+        # A slow startup read must not let a new sighting overwrite earlier ones.
+        if self._reject_load is not None:
+            await asyncio.shield(self._reject_load)
+        if self._reject_load is None:
+            return
+        assert state.last_success is not None
+        merged = combine_rejects(self._reject_cache, state, state.last_success)
+        await self.set_ingest_state(merged)
+        self._reject_cache = merged
+
     async def close(self) -> None:
+        if self._reject_load is not None:
+            self._reject_load.cancel()
+            self._reject_load = None
+        if self._reject_writer is not None:
+            self._reject_writer.cancel()
         if self._client is not None:
             client, self._client = self._client, None
             await client.close()
@@ -639,6 +680,10 @@ class MongoStore:
             return False
         return True
 
+    async def restore_alert(self, a: Alert) -> bool:
+        """Same insert: the unique indexes already keep an existing row as it is."""
+        return await self.add_alert(a)
+
     @staticmethod
     def update_alert_ops(a: Alert) -> dict[str, Any]:
         """``$set`` every field but ``delivered``; ``$min`` each delivered mark, so a mark is
@@ -659,7 +704,7 @@ class MongoStore:
             res = await self._coll("alerts").update_one({"_id": a.id}, self.update_alert_ops(a))
         except DuplicateKeyError as exc:
             msg = f"dedupe key {a.dedupe_key!r} already belongs to another alert"
-            raise ValueError(msg) from exc
+            raise AlertKeyConflict(msg) from exc
         if res.matched_count == 0:
             raise KeyError(f"unknown alert {a.id!r}")
 
@@ -693,6 +738,17 @@ class MongoStore:
             return []
         cursor = self._coll("alerts").find(
             self.alerts_query(since, symbol, after_seq, tiers), sort=ALERT_SORT, limit=limit
+        )
+        return [alert_from_doc(d) for d in await self._to_list(cursor)]
+
+    async def alerts_for_stories(self, story_ids: Collection[str], before: datetime) -> list[Alert]:
+        """Alert rows of these stories created before ``before``: the rows a restart's
+        warm-up window misses although their stories are still live (DurableStore)."""
+        if not story_ids:
+            return []
+        cursor = self._coll("alerts").find(
+            {"story_id": {"$in": sorted(story_ids)}, "created_at": {"$lt": before}},
+            sort=ALERT_SORT,
         )
         return [alert_from_doc(d) for d in await self._to_list(cursor)]
 
@@ -747,12 +803,34 @@ class MongoStore:
         to_tier: int,
         older_than: datetime,
         unset_fields: Sequence[str],
+        *,
+        skip_alerted: bool = False,
+        non_alerted_fields: Sequence[str] = (),
     ) -> int:
         """Unset ``unset_fields`` and move the tier, for rows at ``from_tier`` older than
         ``older_than``. The validators refuse any update that would drop a forever field."""
+        check_compact(kind, unset_fields, skip_alerted=skip_alerted)
         query, update = self.compact_ops(kind, from_tier, to_tier, older_than, unset_fields)
+        plain = 0
+        if non_alerted_fields:
+            plain = await self.compact(
+                kind,
+                from_tier,
+                to_tier,
+                older_than,
+                [*unset_fields, *non_alerted_fields],
+                skip_alerted=True,
+            )
+        if skip_alerted:
+            # "alerted" comes from the alert rows (Story.alerted_tier is never set) [O-74]
+            due = [d["_id"] for d in await self._to_list(self._coll(kind).find(query))]
+            if not due:
+                return 0
+            rows = await self._to_list(self._coll("alerts").find({"story_id": {"$in": due}}))
+            alerted = {r.get("story_id") for r in rows}
+            query = {**query, "_id": {"$in": [i for i in due if i not in alerted]}}
         res = await self._coll(kind).update_many(query, update)
-        return int(res.matched_count)
+        return plain + int(res.matched_count)
 
     async def expire(self, now: datetime) -> int:
         """Server TTL indexes do the deleting (every 60 s, per bucket for ticks). This also

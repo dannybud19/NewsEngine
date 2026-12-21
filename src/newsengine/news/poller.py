@@ -18,6 +18,11 @@ Each ``tick(now)``:
    ``watermark - overlap`` (30 min, Massive 75 min) so late-indexed items are still caught.
    Polls are open-ended (``until=None``): future-dated items reach ``to_article``, which
    keeps them within 5 min and rejects them with a warning beyond that [O-32].
+5. A URL rejected for a future timestamp is remembered (``ingest_state`` key
+   ``poller:future_rejects``, so it survives a restart). When the same URL comes back later
+   with a timestamp that now passes (a provider timezone bug: the "future" time has simply
+   arrived, or the provider fixed it), it is dropped instead of surfacing as fresh breaking
+   news [O-60(a)].
 
 Returns the new relevant articles, oldest first.
 """
@@ -31,8 +36,8 @@ from typing import Any
 
 from newsengine.clock import Clock
 from newsengine.logging import get_logger
-from newsengine.models import Article, IngestState, NewsItem, Session
-from newsengine.news.normalise import to_article
+from newsengine.models import Article, IngestState, NewsItem, Session, url_key_for
+from newsengine.news.normalise import MAX_FUTURE, canonical_url, to_article
 from newsengine.news.outlets import ROUNDUP_FLAG
 from newsengine.news.relevance import RelevanceGate
 from newsengine.providers.base import Capability, NewsProvider
@@ -41,6 +46,14 @@ from newsengine.reliability.errors import AllProvidersFailed, Offline, classify_
 from newsengine.reliability.limiter import ProviderLimiter
 from newsengine.scheduling import Cadence
 from newsengine.store.base import Store
+from newsengine.store.ingest import (
+    FUTURE_REJECTS_KEY,
+    dump_rejects,
+    merge_rejects,
+    parse_rejects,
+    prune_rejects,
+)
+from newsengine.store.mongo import MongoStore
 
 log = get_logger(__name__)
 
@@ -88,6 +101,7 @@ class NewsPoller:
         self.primaries = list(primaries)
         self.media_chain = media_chain
         self.store = store
+        self._future_rejects: dict[str, datetime] = {}
         self.relevance = relevance
         self.clock = clock
         self.cadences = dict(DEFAULT_CADENCES if cadences is None else cadences)
@@ -214,6 +228,12 @@ class NewsPoller:
         return out
 
     async def tick(self, now: datetime | None = None) -> list[Article]:
+        articles, rejects = await self.poll(now)
+        await self.save_rejects(rejects)
+        return articles
+
+    async def poll(self, now: datetime | None = None) -> tuple[list[Article], IngestState | None]:
+        """Live callers publish the articles before saving the optional reject cursor."""
         now = now or self.clock.now()
         tickers = self.relevance.symbols
         items: list[NewsItem] = []
@@ -223,15 +243,36 @@ class NewsPoller:
                 self._schedule(p.name, now)
         if any(self._is_due(p.name, now) for p in self.media_chain.providers):
             items.extend(await self._poll_media(tickers, now))
-        return await self.ingest(items)
+        return await self._ingest(items)
 
     # ------------------------------------------------------------ ingest
     async def ingest(self, items: Sequence[NewsItem]) -> list[Article]:
         """Normalise, gate and exact-dedupe ``items``; return the new relevant articles."""
+        articles, rejects = await self._ingest(items)
+        await self.save_rejects(rejects)
+        return articles
+
+    async def _ingest(self, items: Sequence[NewsItem]) -> tuple[list[Article], IngestState | None]:
         new: list[Article] = []
+        self.start_reject_load()
+        now = self.clock.now()
+        rejects, stored = self._load_future_rejects(now)
         for item in sorted(items, key=lambda i: (i.published_at, i.provider, i.url)):
+            try:
+                url_key = url_key_for(canonical_url(item.url)) if item.url.strip() else None
+            except ValueError:
+                # An invalid host or port must not strand earlier articles before clustering.
+                log.warning("news.malformed_url", provider=item.provider)
+                continue
+            if url_key is not None and url_key in rejects:
+                rejects[url_key] = now  # still being served: keep remembering it
+                if item.published_at <= now + MAX_FUTURE:
+                    log.info("news.future_reject_suppressed", provider=item.provider, url=item.url)
+                continue
             article = to_article(item, self.clock)
             if article is None:
+                if url_key is not None and item.published_at > now + MAX_FUTURE:
+                    rejects[url_key] = now
                 continue
             scores = self.relevance.score(item)
             roundup = self.relevance.is_roundup(item)
@@ -250,7 +291,55 @@ class NewsPoller:
                 continue
             if await self.store.upsert_article(article) and not roundup:
                 new.append(article)
-        return new
+        prune_rejects(rejects, now)
+        if rejects == stored:
+            return new, None
+        return new, IngestState(
+            key=FUTURE_REJECTS_KEY, last_success=now, watermark=now, cursor=dump_rejects(rejects)
+        )
+
+    async def restore_rejects(self, state: IngestState) -> None:
+        """Use a snapshot immediately, even while its storage copy is pending."""
+        try:
+            self._future_rejects = parse_rejects(state.cursor)
+        except ValueError:
+            log.warning("news.future_rejects_unreadable")
+            return
+        await self.save_rejects(state)
+
+    def start_reject_load(self) -> None:
+        if isinstance(self.store, MongoStore):
+            self.store.start_reject_load()
+
+    def reject_snapshot(self) -> IngestState | None:
+        now = self.clock.now()
+        rejects, _ = self._load_future_rejects(now)
+        if not rejects:
+            return None
+        return IngestState(
+            key=FUTURE_REJECTS_KEY, last_success=now, watermark=now, cursor=dump_rejects(rejects)
+        )
+
+    def _load_future_rejects(
+        self, now: datetime
+    ) -> tuple[dict[str, datetime], dict[str, datetime]]:
+        """Merge only memory. The first live batch never waits for storage."""
+        stored: dict[str, datetime] = {}
+        st = self.store.cached_rejects()
+        try:
+            stored = parse_rejects(st.cursor if st is not None else None)
+        except ValueError:
+            log.warning("news.future_rejects_unreadable")
+        rejects = merge_rejects(stored, self._future_rejects)
+        prune_rejects(rejects, now)
+        self._future_rejects = rejects
+        return rejects, stored
+
+    async def save_rejects(self, state: IngestState | None) -> None:
+        if state is None:
+            return
+        self.start_reject_load()
+        self.store.queue_rejects(state)
 
 
 def _merge(existing: Article, dup: Article) -> Article:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 
@@ -60,7 +61,7 @@ class FakeEnricher:
 def gnews(outlet: str, url: str, headline: str, at: datetime, now: datetime) -> NewsItem:
     return NewsItem(
         provider="google_news",
-        url=f"https://news.google.com/rss/articles/{abs(hash(url))}",
+        url=f"https://news.google.com/rss/articles/{hashlib.sha256(url.encode()).hexdigest()}",
         headline=headline,
         outlet_label=outlet,
         published_at=at,
