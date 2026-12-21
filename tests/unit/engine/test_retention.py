@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -169,6 +170,7 @@ def ticks_for(day: datetime, minutes: int) -> list[PriceTick]:
     ]
 
 
+@pytest.mark.slow
 async def test_rollups_before_expiry() -> None:
     """1m bars exist for every tick before ticks expire (14 d); 5m before 1m expire; 1h before
     5m expire; 1d is kept forever."""
@@ -286,6 +288,66 @@ async def test_watermark_waits_for_mongo() -> None:
     assert st is not None and st.watermark == clock.now()
     assert len([d for d in fake.db()["price_bars"].docs.values() if d["res"] == "1m"]) == 10
     db.close()
+
+
+@pytest.mark.parametrize("age", [14, 3])
+@pytest.mark.parametrize("record", [True, False])
+async def test_engine_prunes_only_expired_raw_recordings(
+    tmp_path: Path, age: int, record: bool
+) -> None:
+    from tests.fakes.market import FakeMarket, engine_settings, make_engine
+
+    clock = FakeClock(T0)
+    root = tmp_path / "recordings"
+    cutoff = T0.date() - timedelta(days=age)
+    expired = root / (cutoff - timedelta(days=1)).isoformat()
+    keep = root / cutoff.isoformat()
+    for folder in (expired, keep, root / "fixture-day"):
+        folder.mkdir(parents=True)
+        (folder / "edgar.jsonl").touch()
+    (expired / "alpaca.jsonl.gz").touch()
+    (expired / "summaries.jsonl").touch()
+    old = root / (T0.date() - TIER_AGES[4] - timedelta(days=1)).isoformat()
+    old.mkdir()
+    (old / "summaries.jsonl").touch()
+    (expired / "notes.txt").touch()
+    (root / "2020-01-01").symlink_to(keep, target_is_directory=True)
+    cfg = engine_settings(
+        app={"record": record, "recordings_dir": str(root)},
+        retention={} if age == 14 else {"recordings_days": age},
+    )
+    eng = make_engine(clock, FakeMarket(clock), cfg=cfg, state_dir=tmp_path / "state")
+    await eng.start()
+    await clock.run_until(T0 + timedelta(minutes=1))
+    assert sorted(p.name for p in expired.iterdir()) == ["notes.txt", "summaries.jsonl"]
+    assert (root / "fixture-day" / "edgar.jsonl").exists()
+    assert (keep / "edgar.jsonl").exists()
+    assert not old.exists()
+    await eng.stop()
+
+
+async def test_state_dir_does_not_prune_repository_recordings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.fakes.market import FakeMarket, make_engine
+
+    # Reproduce the repository layout entirely under tmp_path.
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "data" / "recordings"
+    files = []
+    for day in ("2025-03-01", "2026-06-01", "2026-11-20", "2026-12-10", "2026-12-18"):
+        folder = root / day
+        folder.mkdir(parents=True)
+        for name in ("finnhub.jsonl.gz", "summaries.jsonl"):
+            path = folder / name
+            path.write_bytes(b"owner recording")
+            files.append(path)
+    clock = FakeClock(datetime(2026, 12, 17, 15, tzinfo=UTC))
+    eng = make_engine(clock, FakeMarket(clock), state_dir=tmp_path / "state")
+    await eng.start()
+    await clock.run_until(clock.now() + timedelta(minutes=1))
+    await eng.stop()
+    assert all(path.is_file() and path.read_bytes() == b"owner recording" for path in files)
 
 
 # ------------------------------------------------------------ O-74: the T3 rule

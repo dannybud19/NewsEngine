@@ -8,7 +8,7 @@ __pycache__/
 .ruff_cache/
 .coverage
 htmlcov/
-state/
+/state/
 data/recordings/
 dist/
 build/

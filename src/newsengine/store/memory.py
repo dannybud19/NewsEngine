@@ -36,6 +36,8 @@ from newsengine.store.base import (
 from newsengine.store.ingest import FUTURE_REJECTS_KEY
 from newsengine.store.vectors import rank_by_cosine
 
+MEMBER_JOINED = "member joined "  # trace line of a market-wide alert (scoring.gates)
+
 
 def _copy[M: BaseModel](m: M) -> M:
     return m.model_copy(deep=True)
@@ -196,25 +198,90 @@ class InMemoryStore:
         derive the id from the key, so a retired key is refused whatever the id."""
         if a.dedupe_key in self._retired_keys:
             return False
-        return await self.restore_alert(a, persist=persist)
+        return self._add_alert(a, own=False, persist=persist)
 
-    async def restore_alert(
-        self, a: Alert, *, persist: Callable[[Alert], None] | None = None
+    def _add_alert(
+        self, a: Alert, *, own: bool, persist: Callable[[Alert], None] | None = None
     ) -> bool:
-        """Put back a row that already exists (read from Mongo, the event log, a snapshot or
-        the outbox). Unlike ``add_alert`` it may take over its own retired key. Keep the
-        accepted hot row even if the outbox write fails, as on the live path."""
+        """``own``: the caller made ``a`` for this store and keeps no reference to it, so
+        it is stored as it is (the copy is most of the cost of loading a large cache).
+        Keep the accepted hot row even if the outbox write (``persist``) fails, as on the
+        live path. A row coming back may take over its own retired key."""
         key = a.dedupe_key
         if key in self._alert_keys or a.id in self._alerts:
             return False
         if self._retired_keys.get(key, a.id) != a.id:
             return False
         self._retired_keys.pop(key, None)
-        self._alerts[a.id] = _copy(a)
+        self._alerts[a.id] = a if own else _copy(a)
         self._alert_keys[key] = a.id
         if persist is not None:
             persist(a)
         return True
+
+    def alert_by_id(self, alert_id: str) -> Alert | None:
+        """Return a copy including the merged delivery marks [O-67]."""
+        row = self._alerts.get(alert_id)
+        return _copy(row) if row is not None else None
+
+    async def restore_alert(
+        self, a: Alert, *, own: bool = False, persist: Callable[[Alert], None] | None = None
+    ) -> bool:
+        """Combine restart copies by ID. Keep the newest content and earliest delivery
+        per channel, including marks missing from a subsequent reason patch [O-67].
+
+        Copies of one alert can disagree without one being newer (an outbox row written
+        before members joined in the same poll, the cache row after). What any copy says
+        was delivered stays: the members and their dated joins are the union [O-77].
+
+        A row put back (read from Mongo, the event log, a snapshot or the outbox) may take
+        over its own retired key, unlike ``add_alert``. ``persist`` runs only when the row
+        is new here."""
+        current = self._alerts.get(a.id)
+        if current is None:
+            return self._add_alert(a, own=own, persist=persist)
+        # Mongo keeps milliseconds: a copy newer by less than that is the same version, and
+        # the copy already held stays (its precision included).
+        later = a.updated_at - current.updated_at >= timedelta(milliseconds=1)
+        newer, older = (a, current) if later else (current, a)
+        joined = self._join_copies(newer, older)
+        if joined is not None:
+            self._merge_delivery(joined, a)
+            await self.update_alert(joined)
+        elif newer is a:
+            await self.update_alert(a)
+        else:
+            self._merge_delivery(current, a)
+        return False
+
+    @staticmethod
+    def _join_copies(newer: Alert, older: Alert) -> Alert | None:
+        """``newer`` with the members and ``member joined`` lines only ``older`` has; None
+        when it lacks nothing, or when the two are not copies of one alert."""
+        if abs(newer.created_at - older.created_at) >= timedelta(milliseconds=1):
+            return None  # the id was made again: another alert (fix round 8)
+        tickers = list(dict.fromkeys([*newer.tickers, *older.tickers]))
+        members = list(dict.fromkeys([*newer.members, *older.members]))
+        lines = [
+            ln
+            for ln in older.gate_trace
+            if ln.startswith(MEMBER_JOINED) and ln not in newer.gate_trace
+        ]
+        if tickers == newer.tickers and members == newer.members and not lines:
+            return None
+        return newer.model_copy(
+            deep=True,
+            update={
+                "tickers": tickers,
+                "members": members,
+                "gate_trace": [*newer.gate_trace, *lines],
+            },
+        )
+
+    @staticmethod
+    def _merge_delivery(target: Alert, other: Alert) -> None:
+        for channel, stamp in other.delivered.items():
+            target.delivered[channel] = min(stamp, target.delivered.get(channel, stamp))
 
     def retire_alert_key(self, key: str, alert_id: str) -> None:
         """Remember the dedupe key of an alert row that is not kept here (older than the hot
@@ -234,12 +301,7 @@ class InMemoryStore:
         if owner is not None and owner != a.id:
             raise AlertKeyConflict(f"dedupe key {new_key!r} already belongs to alert {owner!r}")
         stored = _copy(a)
-        # delivery stamps are monotonic: an update from a stale copy never clears one
-        # (digest stamps survive the gates' next update, PR #19 review)
-        merged = {**old.delivered, **stored.delivered}
-        for k, t in old.delivered.items():
-            merged[k] = min(t, merged[k])
-        stored.delivered = merged
+        self._merge_delivery(stored, old)
         del self._alert_keys[old.dedupe_key]
         if old.dedupe_key != new_key:
             self.retire_alert_key(old.dedupe_key, a.id)

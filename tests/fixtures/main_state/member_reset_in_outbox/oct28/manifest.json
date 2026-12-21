@@ -1,0 +1,83 @@
+{
+  "day": "2026-10-28T15:00:00+00:00",
+  "end_minute": 34,
+  "generated_by": "scripts/gen_main_state_fixtures.py",
+  "main_after_restart": [
+    {
+      "arm": 1,
+      "id": "al_8ed8b049ab9736e16137",
+      "kind": "price_only",
+      "level": 4,
+      "tickers": [
+        "NVDA"
+      ],
+      "type": "alert_deferred"
+    }
+  ],
+  "main_alert_rows_at_end": [
+    "al_8ed8b049ab9736e16137",
+    "al_dd00d1954a78a66a89e5"
+  ],
+  "main_before_stop": [
+    {
+      "arm": 0,
+      "id": "al_dd00d1954a78a66a89e5",
+      "kind": "market_wide",
+      "level": null,
+      "tickers": [
+        "AAPL",
+        "MSFT",
+        "NVDA"
+      ],
+      "type": "alert"
+    }
+  ],
+  "main_commit": "ce0badf",
+  "mongo_down_on_main_from_minute": 5,
+  "moves_after_restart": [
+    [
+      24,
+      "NVDA",
+      4.5
+    ]
+  ],
+  "moves_on_main": [
+    [
+      0,
+      "NVDA",
+      4.5
+    ],
+    [
+      0,
+      "AAPL",
+      4.5
+    ],
+    [
+      0,
+      "MSFT",
+      4.5
+    ],
+    [
+      6,
+      "NVDA",
+      0.0
+    ],
+    [
+      8,
+      "NVDA",
+      3.5
+    ],
+    [
+      9,
+      "AAPL",
+      0.0
+    ],
+    [
+      9,
+      "MSFT",
+      0.0
+    ]
+  ],
+  "restart_minute": 20,
+  "stop_minute": 17
+}

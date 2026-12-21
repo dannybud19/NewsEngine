@@ -1,0 +1,11 @@
+# Coverage for `make check`: line coverage through sys.monitoring, which costs a few
+# percent of the run. Branch coverage (pyproject.toml) costs about as much as the tests
+# themselves on Python 3.12 and stays in `make check-all`.
+[tool.coverage.run]
+source = ["newsengine"]
+branch = false
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "\\.\\.\\.$"]

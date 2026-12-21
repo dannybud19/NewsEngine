@@ -74,6 +74,15 @@ def event_type_for_items(items: Sequence[str]) -> EventType:
     return max(mapped, key=lambda t: SPEC[t].severity)
 
 
+def disabled_reason(user_agent: str | None) -> str | None:
+    contact = (user_agent or "").strip().lower()
+    if not contact:
+        return "SEC_USER_AGENT is not set. Supply a name and email."
+    if "your-email@example.com" in contact or "your-name" in contact.split():
+        return "Replace the SEC_USER_AGENT placeholder with a name and email."
+    return None
+
+
 class EdgarFilings:
     name = "edgar"
 
@@ -93,7 +102,8 @@ class EdgarFilings:
         self.limiter = limiter
         if limiter is not None:
             client.event_hooks["request"] = [*client.event_hooks["request"], self._take_token]
-        self._ua = (user_agent or "").strip() or None
+        self.disabled_reason = disabled_reason(user_agent)
+        self._ua = None if self.disabled_reason else (user_agent or "").strip()
         self._clock = clock
         self.forms = tuple(forms)
         self._ticker_by_cik = {pad_cik(c): t.upper() for t, c in ciks.items() if c}
@@ -101,7 +111,7 @@ class EdgarFilings:
         if self._ua is None:
             log.warning(
                 "edgar.disabled",
-                reason="SEC_USER_AGENT is not set; SEC requires a declared User-Agent",
+                reason=self.disabled_reason,
             )
             self.capabilities: frozenset[Capability] = frozenset()
         else:
@@ -223,7 +233,7 @@ class EdgarFilings:
         self, tickers: Sequence[str], since: datetime, until: datetime | None = None
     ) -> list[NewsItem]:
         if self._ua is None:
-            log.warning("edgar.skipped", reason="disabled: no SEC_USER_AGENT")
+            log.warning("edgar.skipped", reason=self.disabled_reason)
             return []
         wanted = {t.upper() for t in tickers}
         out: list[NewsItem] = []

@@ -47,7 +47,9 @@ async def _fetch_digest(
     params = {"since": since.isoformat()} if since else None
     r = await client.get(digest_url(url), params=params)
     r.raise_for_status()
-    body: dict[str, Any] = r.json()
+    body = r.json()
+    if not isinstance(body, dict):
+        raise ValueError("expected a JSON object")
     return body
 
 
@@ -96,13 +98,20 @@ async def run(
                             last_id = sse.id
                         if not sse.data:
                             continue
-                        data = sse.json()
+                        try:
+                            data = sse.json()
+                        except ValueError:
+                            out("[yellow]skipping stream event with invalid JSON[/]")
+                            continue
+                        if not isinstance(data, dict):
+                            out("[yellow]skipping stream event without a JSON object[/]")
+                            continue
                         if sse.event == "resync":
                             out(render(sse.event, data, tz=tz))
                             try:
                                 digest = await _fetch_digest(client, url, last_rx)
                                 out(render("digest", digest, tz=tz))
-                            except httpx.HTTPError as exc:
+                            except (httpx.HTTPError, ValueError) as exc:
                                 out(f"[yellow]could not fetch the digest: {exc!r}[/]")
                         else:
                             out(render(sse.event, data, tz=tz))

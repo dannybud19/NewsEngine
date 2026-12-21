@@ -10,9 +10,12 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pytest
+
 from tests.replay.shared import GOLDEN, fixture_run
 
 
+@pytest.mark.slow
 async def test_replay_deterministic_and_matches_golden(tmp_path: Path) -> None:
     first = await fixture_run()
     second = await fixture_run(tmp_path / "again", fresh=True)

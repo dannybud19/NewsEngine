@@ -203,6 +203,99 @@ def test_market_wide_not_exempt_when_members_small() -> None:
     assert res.alert.tier is Tier.DIGEST_PRIORITY
 
 
+def test_rebuild_dates_each_member_and_keeps_its_arm() -> None:
+    """A stored group row says which members fired, on which arm and when (fix round 8).
+    A row from before that was recorded puts every member on today's arm."""
+    from newsengine.scoring.gates import AlertGates
+    from tests.fakes.scenarios import CAL, DAY
+
+    paths = {"NVDA": [-4.2] * 6, "AAPL": [-3.6, -3.6, -3.6, -4.4, -4.4, -4.4], "MSFT": [-3.4] * 6}
+    rig = run_scenario(paths, T)
+    [group] = [r.alert for r in rig.new() if r.alert and r.alert.kind is AlertKind.MARKET_WIDE]
+    joined = [line for line in group.gate_trace if line.startswith("member joined")]
+    assert [line.split()[2:4] for line in joined] == [["NVDA", "arm=0"], ["AAPL", "arm=0"]]
+    assert joined[0].endswith(f"at={group.created_at.isoformat()}")
+    assert joined[1].split("at=")[1] > joined[0].split("at=")[1]
+
+    def rebuilt(row: object) -> AlertGates:
+        gates = AlertGates(rig.cfg, rig.gates.quiet, CAL, rig.clock)
+        gates.rebuild_from_alerts([row], DAY, arms={"NVDA": 2, "AAPL": 2, "MSFT": 2})  # type: ignore[list-item]
+        return gates
+
+    fired = {tk: lad.fired for tk, lad in rebuilt(group).ladders.items()}
+    # O-78 / H1 #26: a founding member without a line keeps the group's first step (H1 rebuild).
+    assert fired == {"NVDA": {(4, "down", 0)}, "AAPL": {(4, "down", 0)}, "MSFT": {(4, "down", 0)}}
+    older = group.model_copy(
+        update={"gate_trace": [t for t in group.gate_trace if not t.startswith("member joined")]}
+    )
+    fired = {tk: lad.fired for tk, lad in rebuilt(older).ladders.items()}
+    assert fired == {tk: {(4, "down", 2)} for tk in ("NVDA", "AAPL", "MSFT")}
+
+
+def test_rebuild_puts_a_member_step_on_the_arm_its_row_names() -> None:
+    """A member's step goes on the arm its ``member joined`` line names, not on the arm
+    the ladder has reached when the row is read. Rows are read by creation time, so this
+    takes a row read after one that names a later arm (fix round 9, full reviewer)."""
+    from datetime import timedelta
+
+    from newsengine.scoring.gates import AlertGates
+    from tests.fakes.scenarios import CAL, DAY
+
+    paths = {"NVDA": [-4.2] * 6, "AAPL": [-3.6, -3.6, -3.6, -4.4, -4.4, -4.4], "MSFT": [-3.4] * 6}
+    rig = run_scenario(paths, T)
+    [group] = [r.alert for r in rig.new() if r.alert and r.alert.kind is AlertKind.MARKET_WIDE]
+    assert group.window_start is not None
+    later_arm = group.model_copy(
+        update={
+            "id": "al_other",
+            "created_at": group.created_at - timedelta(milliseconds=5),
+            "window_start": group.window_start - timedelta(minutes=30),
+            "gate_trace": [t.replace("NVDA arm=0", "NVDA arm=3") for t in group.gate_trace],
+        }
+    )
+    gates = AlertGates(rig.cfg, rig.gates.quiet, CAL, rig.clock)
+    gates.rebuild_from_alerts([later_arm, group], DAY)
+    lad = gates.ladders["NVDA"]
+    assert lad.arm == 3
+    assert lad.fired == {(4, "down", 0), (4, "down", 3)}
+    assert lad.alert_ids == {(4, "down", 0): group.id, (4, "down", 3): "al_other"}
+
+
+def test_rebuild_is_a_union_with_what_the_gates_hold() -> None:
+    """A rebuild on the same day (Mongo recovery) never forgets a step the running gates
+    fired, even when the stored rows given to it do not have it (fix round 8)."""
+    from tests.fakes.scenarios import DAY
+
+    rig = run_scenario({"NVDA": [-4.6] * 4, "AAPL": [-7.5] * 4, "MSFT": [0.0] * 4}, T)
+    before = {tk: set(lad.fired) for tk, lad in rig.gates.ladders.items()}
+    assert before["NVDA"] == {(4, "down", 0)} and (7, "down", 0) in before["AAPL"]
+    ids = {tk: dict(lad.alert_ids) for tk, lad in rig.gates.ladders.items()}
+    rig.gates.rebuild_from_alerts([], DAY)
+    assert {tk: lad.fired for tk, lad in rig.gates.ladders.items()} == before
+    assert {tk: lad.alert_ids for tk, lad in rig.gates.ladders.items()} == ids
+
+
+def test_rebuild_keeps_a_stored_step_in_force_on_a_raised_arm() -> None:
+    """A ticker that started with unknown history is on a raised arm. A stored alert
+    found for it later, with no reset after it, is still in force on that arm: the same
+    move must not alert again under a new id (fix round 8)."""
+    from newsengine.scoring.gates import UNRECONCILED_ARM_BASE
+    from tests.fakes.scenarios import DAY
+
+    rig = run_scenario({"NVDA": [-4.6] * 4, "AAPL": [0.0] * 4, "MSFT": [0.0] * 4}, T)
+    [stored] = [r.alert for r in rig.new() if r.alert]
+    for restart in (1, 2):
+        rig = run_scenario({"NVDA": [0.0], "AAPL": [0.0], "MSFT": [0.0]}, T, rig=None)
+        rig.gates.resets.clear()  # nothing is known to have ended the stored step
+        rig.gates.raise_arm("NVDA", UNRECONCILED_ARM_BASE * restart, T)
+        rig.gates.rebuild_from_alerts([stored], DAY)
+        lad = rig.gates.ladders["NVDA"]
+        assert lad.arm == UNRECONCILED_ARM_BASE * restart
+        assert (4, "down", lad.arm) in lad.fired and lad.alert_ids[
+            (4, "down", lad.arm)
+        ] == stored.id
+
+
 def test_three_percent_trigger_same_poll_keeps_both_pushes() -> None:
     """The 4% alert already covers AAPL's first crossing. Only its peers need listing."""
     from tests.fakes.scenarios import settings

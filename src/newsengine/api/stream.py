@@ -15,7 +15,7 @@ Contract
 - ``retry: 3000`` on the first frame. Keep-alive ``: ping`` comments every 15 s come from
   FastAPI's built-in SSE support (sse-starlette pings the same way in the fallback).
 - ``types=alert,digest`` (comma separated or repeated) filters events; ``resync`` is always
-  sent, a client must hear about a gap. ``limit=N`` closes the stream after N events
+  sent, a client must hear about a gap. In test mode ``limit=N`` closes after N events
   (test hook: ``httpx.ASGITransport`` cannot read an endless stream).
 - A subscriber dropped for lagging (queue full) ends its stream; the client reconnects with
   its last id and catches up from the backlog, so a slow client never blocks the engine.
@@ -169,7 +169,10 @@ async def stream_frames(
         return limit is not None and sent >= limit
 
     try:
-        yield Frame(comment="newsengine stream", retry=RETRY_MS)
+        # A filtered client may disconnect before its first matching event. Never
+        # advance the resume point on a reconnect until its backlog has been sent.
+        resume = str(start) if last_event_id is None and not wanted("snapshot") else None
+        yield Frame(comment="newsengine stream", retry=RETRY_MS, id=resume)
         last = start
         backlog: list[BusEvent] | None = []
         if last_event_id is not None:
@@ -265,7 +268,7 @@ class StreamParams:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         self.views = views
         self.last_event_id = parse_last_event_id(last_event_id)
-        self.limit = limit
+        self.limit = limit if request.app.state.test_mode else None
         self.is_disconnected = request.is_disconnected
 
     def frames(self) -> AsyncIterator[Frame]:

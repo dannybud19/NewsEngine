@@ -79,7 +79,9 @@ class ReplayTransport(httpx.AsyncBaseTransport):
         self.provider = provider
         self._index: dict[Key, tuple[list[datetime], list[dict[str, Any]]]] = {}
         lines = [
-            ln for ln in load_lines(recordings) if provider is None or ln["provider"] == provider
+            ln
+            for ln in load_lines(recordings)
+            if "req" in ln and (provider is None or ln["provider"] == provider)
         ]
         lines.sort(key=lambda ln: datetime.fromisoformat(ln["ts"]))
         for ln in lines:

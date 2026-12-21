@@ -106,6 +106,7 @@ async def test_wake_with_persisting_move_no_refire() -> None:
     await eng.stop()
 
 
+@pytest.mark.slow
 async def test_earnings_after_hours_into_premarket() -> None:
     """Fixture day MSFT: ``alert_deferred`` at 21:3x UK, one digest item at 09:00 UK, no
     interrupt at 04:00 ET with +6% pre-market against the pre-earnings close [O-41]."""
@@ -1113,11 +1114,12 @@ async def test_offline_group_without_snapshot_or_event_log(tmp_path: Path, pendi
         assert remote.id == original.id and remote.members == original.members
 
 
+@pytest.mark.parametrize("cache", ["cache_empty", "cache_loaded"])
 @pytest.mark.parametrize("sign", [-1, 1])
 @pytest.mark.parametrize("original_arm", [0, 1])
 @pytest.mark.parametrize("late_join", [False, True])
 async def test_late_offline_group_preserves_new_price_cycle(
-    tmp_path, sign, original_arm, late_join
+    tmp_path, sign, original_arm, late_join, cache
 ):
     clock = FakeClock(et(*DAY, 10))
     fake = FakeMongo()
@@ -1141,13 +1143,20 @@ async def test_late_offline_group_preserves_new_price_cycle(
         # recovery file, with no event log or snapshot in the next process.
         await _poll_group(engine, clock, {"AAPL": 100}, 1)
         assert engine.gates.ladders["AAPL"].arm == original_arm + 1
+        # O-79: H1's recovery-file path alone, or with PR #25's local alert cache.
+        if cache == "cache_empty":
+            store.localdb.execute_sync("DELETE FROM recent_alerts")
 
     clock.advance(3600)
     async with _restart(tmp_path, fake, clock, "fresh") as (engine, store):
         ladder = engine.gates.ladders["AAPL"]
         assert ladder.arm == original_arm + 1
-        assert group.id not in engine.gates.alerts
-        assert [a.id for a in store.recovered_groups] == [group.id]
+        if cache == "cache_empty":  # the late recovery copy brings the group
+            assert group.id not in engine.gates.alerts
+            assert [a.id for a in store.recovered_groups] == [group.id]
+        else:  # the cache restored it at start; the recovery copy adds nothing
+            assert group.id in engine.gates.alerts
+            assert store.recovered_groups == []
         await _poll_group(engine, clock, {"AAPL": price}, 5)
         [event] = await bus_events(engine, "alert", "alert_deferred")
         assert event.type == "alert" and event.payload["tickers"] == ["AAPL"]

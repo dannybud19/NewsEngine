@@ -22,9 +22,8 @@ services:
         required: false
     environment:
       NE_API__HOST: 0.0.0.0  # inside the container only; see ports below [O-29]
-      NE_API__PORT: "8787"
     ports:
-      - "127.0.0.1:8787:8787"
+      - "127.0.0.1:${NE_API__PORT:-8787}:${NE_API__PORT:-8787}"
     volumes:
       - ./config.toml:/app/config.toml:ro
       - ./state:/app/state
@@ -34,7 +33,7 @@ services:
         - CMD
         - python
         - -c
-        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=4).status == 200 else 1)"
+        - "import sys, urllib.request; from newsengine.config import load_settings; sys.exit(0 if urllib.request.urlopen(f'http://127.0.0.1:{load_settings().api.port}/healthz', timeout=4).status == 200 else 1)"
       interval: 30s
       timeout: 5s
       start_period: 40s

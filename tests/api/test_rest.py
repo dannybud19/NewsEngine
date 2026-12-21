@@ -11,6 +11,7 @@ import httpx
 import pytest
 import respx
 from asgi_lifespan import LifespanManager
+from httpx_sse import aconnect_sse
 
 from newsengine.api.app import create_app
 from newsengine.clock import FakeClock
@@ -285,7 +286,48 @@ async def test_events_endpoint_lists_bus_events(news_engine: Engine) -> None:
     assert gap.status_code == 410
 
 
-async def test_lifespan_builds_and_stops_engine(clean_env: Path) -> None:
+ALERT_TYPES = ("alert", "alert_deferred", "alert_updated")
+
+
+async def test_alert_payloads_carry_their_seq(news_engine: Engine) -> None:
+    """O-72(n): an alert's ``seq`` is the bus seq of its first event, on the REST row and
+    on every SSE alert frame (an ``alert_updated`` keeps the original cursor)."""
+    app = create_app(news_engine.settings, engine=news_engine, test_mode=True)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ne") as c:
+        events = (await c.get("/events")).json()
+        rows = (await c.get("/alerts")).json()["items"]
+        async with aconnect_sse(
+            c, "GET", f"/stream?limit={len(events)}", headers={"Last-Event-ID": "0"}
+        ) as es:
+            frames = [e async for e in es.aiter_sse() if e.data]
+    first: dict[str, int] = {}
+    for e in events:
+        if e["type"] in ALERT_TYPES:
+            first.setdefault(e["payload"]["id"], e["seq"])
+    assert first, "the scenario must publish at least one alert"
+
+    # REST: every alert that went on the bus carries that first seq
+    by_id = {r["id"]: r for r in rows}
+    assert set(first) <= set(by_id)
+    for alert_id, seq in first.items():
+        assert by_id[alert_id]["seq"] == seq
+
+    # SSE: every alert frame's payload carries the same seq, and the first frame of an
+    # alert has it as its event id
+    sse = [f for f in frames if f.event in ALERT_TYPES]
+    assert {f.json()["id"] for f in sse} == set(first)
+    for f in sse:
+        body = f.json()
+        assert body["seq"] == first[body["id"]]
+        if f.event == "alert":
+            assert int(f.id) == body["seq"]
+
+
+async def test_lifespan_builds_and_stops_engine(
+    clean_env: Path, respx_mock: respx.MockRouter
+) -> None:
+    # Keyless RSS polls can start as soon as the lifespan yields. Keep them offline.
+    respx_mock.route().mock(side_effect=httpx.ConnectError("offline"))
     cfg = Settings(_env_file=None, app={"state_dir": str(clean_env / "state")})  # type: ignore[call-arg]
     app = create_app(cfg, clock=FakeClock(START), store=InMemoryStore())
     async with LifespanManager(app):
@@ -318,3 +360,60 @@ async def test_empty_digest_says_why() -> None:
     body = d.json()
     assert body["items"] == [] and "already pushed" in body["note"]
     await eng.stop()
+
+
+async def test_health_tracks_summary_fallbacks_and_active_embedder() -> None:
+    from newsengine.cluster.embedder import MiniLMEmbedder
+    from newsengine.summarise.base import SummaryRequest
+
+    clock, _, eng = await _running(minutes=1)
+    svc = eng.summary_service
+    async with _client(eng) as client:
+        before = (await client.get("/health")).json()
+        assert before["embedder"] == "hashing"
+        assert before["summariser"]["unsummarised_fallbacks"] == 0
+        eng.clusterer.embedder = MiniLMEmbedder()
+        svc.breaker.trip(retry_after=60)
+        req = SummaryRequest(
+            ticker="NVDA",
+            company="Nvidia",
+            session=Session.REGULAR,
+            as_of=clock.now(),
+            story_id="test",
+            story_version="one",
+        )
+        await svc.summarise(req)
+        after = (await client.get("/health")).json()
+        assert after["embedder"] == "minilm"
+        summary = after["summariser"]
+        assert summary["unsummarised_fallbacks"] == 1
+        assert summary["breaker"] == "open"
+        assert summary["spend_today_usd"] == 0
+    await eng.stop()
+
+
+async def test_placeholder_edgar_contact_blocks_polling_and_explains_why() -> None:
+    from dotenv import dotenv_values
+
+    from newsengine.cli import enabled_providers
+    from tests.conftest import REPO_ROOT
+
+    ua = dotenv_values(REPO_ROOT / ".env.example")["SEC_USER_AGENT"]
+    assert ua
+    cfg = engine_settings(sec_user_agent=ua, providers={"news": {"primaries": ["edgar"]}})
+    clock = FakeClock(START)
+    market = FakeMarket(clock)
+    eng = make_engine(clock, market, cfg=cfg)
+    await eng.start()
+    await clock.run_until(START + timedelta(minutes=5))
+    async with _client(eng) as client:
+        health = (await client.get("/health")).json()
+    await eng.stop()
+    assert market.requests and not any("sec.gov" in req.url.host for req in market.requests)
+    assert not enabled_providers(cfg)["news"]["edgar"]
+    status = next(p for p in health["providers"] if p["name"] == "edgar")
+    assert not status["enabled"]
+    assert (
+        "SEC_USER_AGENT" in status["disabled_reason"] and "placeholder" in status["disabled_reason"]
+    )
+    assert ua not in str(health)

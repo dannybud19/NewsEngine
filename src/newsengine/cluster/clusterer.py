@@ -245,10 +245,11 @@ class Clusterer:
             await self.store.upsert_story(lv.story)
         return lv.story.model_copy(deep=True)
 
-    async def load_active(self, now: datetime) -> int:
+    async def load_active(self, now: datetime, *, source: Store | None = None) -> int:
         """Rebuild in-memory state from the store after a restart. Returns stories loaded."""
         since = now - timedelta(hours=self.cfg.follows_lookback_h)
-        stories = await self.store.stories(since, limit=LOAD_LIMIT)
+        source = source if source is not None else self.store
+        stories = await source.stories(since, limit=LOAD_LIMIT)
         wanted: dict[str, set[str]] = {}
         first: dict[str, datetime] = {}
         for s in sorted(stories, key=lambda s: (s.first_seen, s.id)):
@@ -259,7 +260,7 @@ class Clusterer:
             wanted.setdefault(s.ticker, set()).update(s.article_ids)
             first[s.ticker] = min(first.get(s.ticker, s.first_seen), s.first_seen)
         for ticker, ids in sorted(wanted.items()):
-            for a in await self.store.recent_articles(ticker, first[ticker]):
+            for a in await source.recent_articles(ticker, first[ticker]):
                 if a.id in ids and a.id not in self._articles:
                     self._classify(a)
                     self._articles[a.id] = a

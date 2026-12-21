@@ -20,15 +20,25 @@ Rules:
   one bad row can never block the queue; ``status()`` counts them.
 - Reads that reach back past the hot window go to Mongo with a timeout and are merged with
   the hot rows (hot wins); while degraded they are answered from the hot store alone.
-- On start, ``init()`` loads the window from Mongo into the hot store, then re-applies the
-  outbox rows left by the previous run (they are newer than what Mongo has).
+- Rebuild local gates from SQLite even if the startup budget expires. Merge remote
+  history before the first drain, including delivery marks missing from pending patches.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterator, Mapping, Sequence
+import sqlite3
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Coroutine,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from enum import StrEnum
@@ -80,6 +90,9 @@ WINDOW_SLACK: Final = timedelta(hours=1)  # reads this far past the window still
 EVICT_SLACK: Final = timedelta(hours=2)  # hot keeps this much more than the window
 EVICT_EVERY: Final = timedelta(minutes=15)
 WARM_LIMIT: Final[int] = 100_000
+QUEUE_PAGE: Final[int] = 500  # cached alerts handed to the outbox per step
+# outbox label of a cached alert from before the hot window, handed over for Mongo
+COLD_ALERTS: Final[str] = "alerts_cold"
 # Local (SQLite kv) copy of every alert dedupe key, so a restart knows the keys before Mongo
 # answers, or without it. A story lives at most a few days and every other key names its
 # session day, so a month is far more than any key can still matter.
@@ -125,6 +138,26 @@ def requeue_dead(localdb: LocalDB) -> int:
     return len(rows)
 
 
+def _same_version(local: Alert, remote: Alert) -> bool:
+    """``remote`` is ``local`` as Mongo keeps it: both times equal to the millisecond."""
+    ms = timedelta(milliseconds=1)
+    return (
+        abs(local.created_at - remote.created_at) < ms
+        and abs(local.updated_at - remote.updated_at) < ms
+    )
+
+
+class _Later:
+    """An awaitable that starts its coroutine only when awaited, so dropping it unawaited
+    leaves nothing pending (and no "never awaited" warning)."""
+
+    def __init__(self, start: Callable[[], Coroutine[Any, Any, None]]) -> None:
+        self._start = start
+
+    def __await__(self) -> Any:
+        return self._start().__await__()
+
+
 class StoreMode(StrEnum):
     MONGO = "mongo"
     DEGRADED = "mongo_degraded"
@@ -168,6 +201,18 @@ _MODEL_OPS: Final[dict[str, tuple[str, type[Any]]]] = {
 }
 
 
+def _older_state(candidate: IngestState, current: IngestState | None) -> bool:
+    if current is None:
+        return False
+    if current.watermark is not None:
+        return candidate.watermark is None or candidate.watermark < current.watermark
+    return (
+        candidate.watermark is None
+        and current.last_success is not None
+        and (candidate.last_success is None or candidate.last_success < current.last_success)
+    )
+
+
 class DurableStore(RejectWriter):
     """``Store`` that never blocks on Mongo. ``run()`` is the drainer (a supervised child)."""
 
@@ -194,6 +239,7 @@ class DurableStore(RejectWriter):
         self.hot_window = timedelta(hours=hot_window_h)
         self.tickers = list(tickers)
         self.on_status = on_status
+        self.on_warm: Callable[[], Awaitable[None]] | None = None
         self.remote_timeout_s = remote_timeout_s  # one hot-path call (drain row, read)
         self.init_timeout_s = init_timeout_s  # connect: index check + window warm-up
         self.batch = batch
@@ -224,6 +270,7 @@ class DurableStore(RejectWriter):
         self._pending_rejects = 0
         self._expired: list[str] = []
         self._startup_copies: list[tuple[Alert | IngestState, bool]] = []
+        self._remote_versions: dict[str, datetime] = {}  # alert id -> Mongo's updated_at
 
     # ================================================================ status
     def outbox_depth(self) -> int:
@@ -240,7 +287,7 @@ class DurableStore(RejectWriter):
         """For ``/health``: mode, queue depth and the last remote error (never the URI)."""
         return {
             "mode": self.mode.value,
-            "ok": self.mode is StoreMode.MONGO,
+            "ok": self._remote_ok(),
             "outbox_depth": self.outbox_depth(),
             "dead_letters": self.dead_letters(),
             "degraded_since": self.degraded_since,
@@ -290,18 +337,102 @@ class DurableStore(RejectWriter):
 
     # ================================================================ lifecycle
     async def init(self) -> None:
-        """Hot store up at once; then (bounded by ``init_timeout_s``) Mongo's read-only index
-        check and the window warm-up; then the previous run's pending outbox rows on top.
-        Any Mongo trouble here (down, timeout, Unauthorized, a bad document) only means
-        starting degraded with a status event; the drainer retries the connect with backoff
-        until the warm-up succeeds (O-25). Engine.start never fails because of Mongo."""
+        await self.init_local(load_recovery=False)
+        await self.connect()
+        self._start_recovery_load()
+
+    async def init_local(self, *, load_recovery: bool = True) -> None:
+        """Serve pending writes immediately, before remote reconciliation."""
         await self.hot.init()
+        await self._replay_pending_into_hot()
+        # Nothing is trimmed here: a cached alert may be the only copy Mongo has yet to
+        # get. ``_maybe_evict`` trims, once Mongo has every local alert. Only the hot
+        # window is loaded, so the start stays quick whatever the cache holds [D-02]:
+        # older rows go from the cache to the outbox in pages (``_queue_cached_alerts``).
+        cutoff = self.clock.now() - self.hot_window - EVICT_SLACK
+        rows = self.localdb.fetch_sync(
+            "SELECT doc FROM recent_alerts WHERE created >= ?", (cutoff.isoformat(),)
+        )
+        for (doc,) in rows:
+            await self.hot.restore_alert(Alert.model_validate_json(doc), own=True)
+        if load_recovery:
+            self._start_recovery_load()
+
+    def _start_recovery_load(self) -> None:
+        if self._loading is None:
+            # Optional offline copies (keys, groups, rejected URLs) load in the background:
+            # neither the start nor a poll waits for them [H1-3/6].
+            self._loading = asyncio.create_task(self._load_recovery())
+
+    def _cache_alert(self, alert_id: str, *, queued: bool) -> None:
+        """``queued``: Mongo has this alert, or an outbox row carries it there. The mark
+        is never taken back, and only a marked row may be trimmed."""
+        row = self.hot.alert_by_id(alert_id)
+        if row is None:  # a different alert already owns the dedupe key
+            return
+        try:
+            self.localdb.execute_cache(
+                "INSERT INTO recent_alerts (id, created, doc, queued) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET created = excluded.created, doc = excluded.doc, "
+                "queued = MAX(queued, excluded.queued)",
+                (row.id, row.created_at.isoformat(), row.model_dump_json(), int(queued)),
+            )
+        except sqlite3.Error as exc:
+            # The cache is extra local evidence. Once the outbox row is written, a failed
+            # copy must not turn a published alert into a failed write [H1-6].
+            log.warning("store.alert_cache_failed", error=type(exc).__name__)
+
+    def cache_alerts(self, alert_ids: Iterable[str]) -> None:
+        """Keep alerts found in other local evidence (event log, snapshot) in the cache.
+        Nothing says Mongo has them, so they are queued for it at the next warm-up."""
+        for alert_id in alert_ids:
+            self._cache_alert(alert_id, queued=False)
+
+    async def _queue_cached_alerts(self) -> int:
+        """Hand every cached alert that Mongo is not known to have to the outbox, however
+        many there are and however old: page by page until none is left [O-41].
+
+        The cache row is marked only after its outbox row is written, so a crash in
+        between queues it once more. Mongo's own rows are never touched: an id or dedupe
+        key it already has makes the insert a no-op."""
+        total = 0
+        while True:
+            rows = self.localdb.fetch_sync(
+                "SELECT id, doc FROM recent_alerts WHERE queued = 0 ORDER BY created, id LIMIT ?",
+                (QUEUE_PAGE,),
+            )
+            cutoff = self.clock.now() - self.hot_window - EVICT_SLACK
+            for alert_id, doc in rows:
+                alert = Alert.model_validate_json(doc)
+                # a row from before the hot window is marked: a later start need not read it
+                label = COLD_ALERTS if alert.created_at < cutoff else "alerts"
+                self._enqueue(label, "add_alert", alert.model_dump(mode="python"))
+                self.localdb.execute_sync(
+                    "UPDATE recent_alerts SET queued = 1 WHERE id = ?", (alert_id,)
+                )
+            total += len(rows)
+            if len(rows) < QUEUE_PAGE:
+                break
+            await self.clock.sleep(0)  # a long backlog must not hold up the API
+        if total:
+            log.info("store.alerts_queued_for_mongo", alerts=total)
+        return total
+
+    def _unqueued_alerts(self) -> bool:
+        return bool(self.localdb.fetch_sync("SELECT 1 FROM recent_alerts WHERE queued = 0 LIMIT 1"))
+
+    def _trim_alert_cache(self, now: datetime) -> None:
+        cutoff = now - self.hot_window - EVICT_SLACK
+        self.localdb.execute_sync(
+            "DELETE FROM recent_alerts WHERE queued = 1 AND created < ?", (cutoff.isoformat(),)
+        )
+
+    async def connect(self) -> None:
+        """Bound the first warm-up. The drainer retries failures with backoff."""
         try:
             await self._connect()
         except Exception as exc:
             self._degrade(exc)
-        await self._replay_pending_into_hot()
-        self._loading = asyncio.create_task(self._load_recovery())
 
     @property
     def recovery(self) -> LocalDB:
@@ -334,7 +465,26 @@ class DurableStore(RejectWriter):
             if task is not None:
                 await asyncio.shield(task)
 
-    async def _connect(self) -> None:
+    async def wait_until_warm(self, deadline: datetime) -> None:
+        """All initial attempts and backoffs share one startup budget [D-02]."""
+        delay = 1.0
+        while not self._remote_ready:
+            remaining = (deadline - self.clock.now()).total_seconds()
+            if remaining <= 0:
+                self._degrade(TimeoutError("Mongo startup deadline reached"))
+                return
+            try:
+                await self._connect(timeout=remaining)
+            except Exception as exc:
+                self._degrade(exc)
+                remaining = (deadline - self.clock.now()).total_seconds()
+                if remaining <= 0:
+                    return
+                await self.clock.sleep(min(delay, remaining))
+                delay = min(delay * 2, self.backoff_max_s)
+        self._recover()
+
+    async def _connect(self, *, timeout: float | None = None) -> None:
         """Index check + warm-up; ``_remote_ready`` only once BOTH succeeded, so a failed or
         timed-out warm-up is retried by the next drain."""
         if self._remote_ready:
@@ -344,30 +494,49 @@ class DurableStore(RejectWriter):
             await self.remote.init()
             await self._warm(self.clock.now())
 
-        await self.clock.wait_for(connect(), self.init_timeout_s)
+        await self.clock.wait_for(connect(), self.init_timeout_s if timeout is None else timeout)
+        if self.on_warm is not None:
+            await self.on_warm()
         self._remote_ready = True
 
     async def _warm(self, now: datetime) -> None:
-        """Copy the hot window from Mongo into the hot store (hot rows win; no outbox)."""
+        """Fill local gaps from Mongo and reconcile alert delivery without writing back."""
         cutoff = now - self.hot_window - EVICT_SLACK
         r = self.remote
         for p in await r.all_latest():
-            if await self.hot.latest(p.symbol) is None:
+            current = await self.hot.latest(p.symbol)
+            if current is None or current.as_of < p.as_of:
                 await self.hot.set_latest(p)
         list_states = getattr(r, "all_ingest_states", None)
         if list_states is not None:
             for st in await list_states():
                 if st.key == FUTURE_REJECTS_KEY:
                     self._startup_copies.append((self._cache_rejects(st), False))
-                elif await self.hot.get_ingest_state(st.key) is None:
+                    continue
+                local = await self.hot.get_ingest_state(st.key)
+                if local is None or _older_state(local, st):
                     await self.hot.set_ingest_state(st)
         d = await r.latest_digest()
-        if d is not None and await self.hot.latest_digest() is None:
+        local_digest = await self.hot.latest_digest()
+        if d is not None and (local_digest is None or d.created_at > local_digest.created_at):
             await self.hot.add_digest(d)
         alerts = await r.alerts(since=cutoff, limit=WARM_LIMIT)
         for a in alerts:
-            await self.hot.restore_alert(a)
+            held = self.hot.alert_by_id(a.id)
+            if held is not None and held.updated_at != a.updated_at and _same_version(held, a):
+                # Mongo's copy of the version held locally, cut to milliseconds: keep
+                # Mongo's copy, as a start that read it first would [H1-6], with anything
+                # only the local copy has (members, dated joins, delivery marks) [O-77].
+                joined = InMemoryStore._join_copies(a, held)
+                await self.hot.update_alert(joined if joined is not None else a)
+            else:
+                await self.hot.restore_alert(a)
+            self._remote_versions[a.id] = a.updated_at
+            self._cache_alert(a.id, queued=True)
             self._startup_copies.append((a, False))
+        # Every other local alert goes to Mongo, however old: one from before the hot
+        # window (a long outage, a weekend) must be there before eviction may drop it.
+        await self._queue_cached_alerts()
         stories = await r.stories(cutoff, limit=WARM_LIMIT)
         for s in stories:
             if await self.hot.get_story(s.id) is None:
@@ -504,10 +673,27 @@ class DurableStore(RejectWriter):
             log.info("store.alert_keys_loaded", keys=kept)
 
     async def _replay_pending_into_hot(self) -> None:
-        query = "SELECT id, op, doc FROM outbox ORDER BY id"
-        await self._replay_rows(self.localdb.fetch_sync(query))
+        """Pending writes are served from the hot store at once. Old cached alerts on
+        their way to Mongo (``COLD_ALERTS``) are older than the hot window: they stay in
+        the outbox and drain in their turn, so a long backlog of them costs nothing here
+        [D-02]. The rest is read in pages."""
+        last, total = 0, 0
+        while True:
+            rows = self.localdb.fetch_sync(
+                "SELECT id, op, doc FROM outbox WHERE id > ? AND collection != ?"
+                " ORDER BY id LIMIT ?",
+                (last, COLD_ALERTS, QUEUE_PAGE),
+            )
+            if rows:
+                last = rows[-1][0]
+            await self._replay_rows(rows, quiet=True)
+            total += len(rows)
+            if len(rows) < QUEUE_PAGE:
+                break
+        if depth := self.outbox_depth():
+            log.info("store.outbox_pending", rows=depth, replayed=total)
 
-    async def _replay_rows(self, rows: Sequence[tuple[Any, ...]]) -> None:
+    async def _replay_rows(self, rows: Sequence[tuple[Any, ...]], *, quiet: bool = False) -> None:
         for _, op, doc in rows:
             try:
                 copy = await self._apply(self.hot, op, json.loads(doc), hot=True)
@@ -515,7 +701,7 @@ class DurableStore(RejectWriter):
                     self._startup_copies.append((copy, True))
             except Exception as exc:  # the hot copy is best effort; Mongo gets the row anyway
                 log.warning("store.hot_replay_failed", op=op, error=type(exc).__name__)
-        if rows:
+        if rows and not quiet:
             log.info("store.outbox_pending", rows=len(rows))
 
     async def close(self) -> None:
@@ -528,7 +714,8 @@ class DurableStore(RejectWriter):
             if task is not None:
                 task.cancel()
         try:
-            await self._drain_primary()
+            if self._remote_ready:  # never restart a cancelled warm-up on shutdown
+                await self._drain_primary()
         except Exception as exc:
             log.warning("store.final_drain_failed", error=type(exc).__name__)
         try:
@@ -539,7 +726,7 @@ class DurableStore(RejectWriter):
 
     async def ping(self) -> bool:
         """The store always answers (hot window); ``False`` means Mongo is behind."""
-        return self.mode is StoreMode.MONGO
+        return self._remote_ok()
 
     # ================================================================ outbox
     def _enqueue(self, collection: str, op: str, payload: Any) -> None:
@@ -549,6 +736,13 @@ class DurableStore(RejectWriter):
         )
         if self._wake is not None:
             self._wake.set()
+
+    async def _superseded(self, row: LatestPrice | IngestState) -> bool:
+        """Check at enqueue and again at drain, after the Mongo window is merged."""
+        if isinstance(row, LatestPrice):
+            price = await self.hot.latest(row.symbol)
+            return price is not None and row.as_of < price.as_of
+        return _older_state(row, await self.hot.get_ingest_state(row.key))
 
     async def _apply(
         self, target: Any, op: str, raw: Any, *, hot: bool = False
@@ -563,8 +757,26 @@ class DurableStore(RejectWriter):
                 if not hot:
                     await target.set_ingest_state(row)
                 return row
+            if isinstance(model, (LatestPrice, IngestState)) and await self._superseded(model):
+                return None
             if isinstance(model, Alert):
                 if op == "update_alert":
+                    if hot:
+                        # copies of one alert are joined in the hot store [O-67, O-77]
+                        await self.hot.restore_alert(model)
+                        return model
+                    # A row queued in an outage never overwrites the newer copy Mongo had
+                    # at warm-up: that copy (with every delivery mark) is written instead.
+                    # Without one, the queued row is written as it is, as on main.
+                    seen = self._remote_versions.get(model.id)
+                    current = self.hot.alert_by_id(model.id)
+                    if (
+                        seen is not None
+                        and seen > model.updated_at
+                        and current is not None
+                        and current.updated_at > model.updated_at
+                    ):
+                        model = current
                     try:
                         await target.update_alert(model)
                     except KeyError:  # the add row was dead-lettered or predates the window
@@ -779,20 +991,27 @@ class DurableStore(RejectWriter):
             if self._maintenance is None or self._maintenance.done():
                 self._maintenance = asyncio.create_task(self._finish_maintenance())
             if self.mode is StoreMode.DEGRADED:
-                if not had_rows:
+                if self._remote_ready and not had_rows:
                     await self._probe()
                 if self.mode is StoreMode.DEGRADED:
                     await self.clock.sleep(self._backoff)
                     self._backoff = min(self._backoff * 2, self.backoff_max_s)
                     continue
+            if self._remote_ready and self._unqueued_alerts():
+                await self._queue_cached_alerts()
             try:
                 await self.clock.wait_for(self._wake.wait(), self.idle_s)
             except TimeoutError:
                 if self.outbox_depth() == 0:
                     await self._probe()
 
-    async def _maybe_evict(self) -> None:
+    def _maybe_evict(self) -> Awaitable[None]:
+        """Trim the hot window now. Awaiting the result also prunes the recovery copies
+        (``_maintain``); a caller that does not await leaves that to the next drain."""
         self._evict_hot()
+        return _Later(self._prune_after_evict)
+
+    async def _prune_after_evict(self) -> None:
         if self._prune_due:
             await self._maintain()
 
@@ -800,9 +1019,10 @@ class DurableStore(RejectWriter):
         now = self.clock.now()
         if self._last_evict is not None and now - self._last_evict < EVICT_EVERY:
             return
-        if not self._remote_ready or self.outbox_depth() > 0:
-            return  # only rows Mongo already has may leave the hot store
+        if not self._remote_ready or self.outbox_depth() > 0 or self._unqueued_alerts():
+            return  # only rows Mongo already has may leave the hot store or the cache
         self._last_evict = now
+        self._trim_alert_cache(now)
         removed = self.hot.evict_before(now - self.hot_window - EVICT_SLACK)
         if removed:
             log.info("store.hot_evicted", rows=removed)
@@ -827,6 +1047,13 @@ class DurableStore(RejectWriter):
             return await self._call(aw)
         except OUTAGE_ERRORS as exc:
             self._degrade(exc)
+            return None
+        except PyMongoError as exc:
+            # A refused or timed-out query (code 50, 13) is answered from the hot window.
+            if is_systemic(exc):
+                self._degrade(exc)
+            else:
+                log.warning("store.remote_read_failed", error=type(exc).__name__)
             return None
 
     @staticmethod
@@ -867,6 +1094,8 @@ class DurableStore(RejectWriter):
         return sorted(self._merge(remote, hot, lambda b: b.bar_id), key=lambda b: b.t)
 
     async def set_latest(self, p: LatestPrice) -> None:
+        if await self._superseded(p):
+            return
         await self.hot.set_latest(p)
         self._enqueue("latest_prices", "set_latest", p.model_dump(mode="python"))
 
@@ -947,6 +1176,8 @@ class DurableStore(RejectWriter):
     def _queue_alert(self, op: str, a: Alert) -> None:
         # The outbox already contains the complete row, including its key.
         self._enqueue("alerts", op, a.model_dump(mode="python"))
+        # The outbox row carries it to Mongo: the cache row may be trimmed later.
+        self._cache_alert(a.id, queued=True)
 
     async def add_alert(self, a: Alert) -> bool:
         """Dedupe on the hot store, so it never waits on Mongo [O-25]; Mongo's unique index
@@ -1051,6 +1282,8 @@ class DurableStore(RejectWriter):
         if s.key == FUTURE_REJECTS_KEY:
             # Merge after the asynchronous write in case Mongo recovered meanwhile.
             await self._finish_write(self._enqueue_reject(s))
+            return
+        if await self._superseded(s):
             return
         await self.hot.set_ingest_state(s)
         self._enqueue("ingest_state", "set_ingest_state", s.model_dump(mode="python"))

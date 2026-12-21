@@ -1,0 +1,79 @@
+{
+  "day": "2026-10-28T15:00:00+00:00",
+  "end_minute": 34,
+  "generated_by": "scripts/gen_main_state_fixtures.py",
+  "main_after_restart": [
+    {
+      "arm": 0,
+      "id": "al_750ab7744e9e3d93e956",
+      "kind": "price_only",
+      "level": 7,
+      "tickers": [
+        "GOOGL"
+      ],
+      "type": "alert"
+    }
+  ],
+  "main_alert_rows_at_end": [
+    "al_2c4438f10e5fb10cdc77",
+    "al_750ab7744e9e3d93e956",
+    "al_dd00d1954a78a66a89e5"
+  ],
+  "main_before_stop": [
+    {
+      "arm": 0,
+      "id": "al_dd00d1954a78a66a89e5",
+      "kind": "market_wide",
+      "level": null,
+      "tickers": [
+        "AAPL",
+        "MSFT",
+        "NVDA"
+      ],
+      "type": "alert"
+    },
+    {
+      "arm": 0,
+      "id": "al_2c4438f10e5fb10cdc77",
+      "kind": "price_only",
+      "level": 4,
+      "tickers": [
+        "GOOGL"
+      ],
+      "type": "alert"
+    }
+  ],
+  "main_commit": "ce0badf",
+  "mongo_down_on_main_from_minute": null,
+  "moves_after_restart": [
+    [
+      24,
+      "GOOGL",
+      7.5
+    ]
+  ],
+  "moves_on_main": [
+    [
+      0,
+      "NVDA",
+      4.5
+    ],
+    [
+      0,
+      "AAPL",
+      4.5
+    ],
+    [
+      0,
+      "MSFT",
+      4.5
+    ],
+    [
+      9,
+      "GOOGL",
+      4.5
+    ]
+  ],
+  "restart_minute": 20,
+  "stop_minute": 17
+}

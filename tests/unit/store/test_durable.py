@@ -380,6 +380,7 @@ OUTAGE_TO = et(2026, 12, 16, 10, 40)
 ALERT_PATH_TASKS = {"supervised:prices", "supervised:news", "supervised:catch_up"}
 
 
+@pytest.mark.slow
 async def test_one_hour_mongo_outage(tmp_path: Path) -> None:
     """Mongo raises ConnectionFailure for 60 minutes of the fixture day (09:40 to 10:40 ET,
     across the NVDA news + early move). Nothing is lost, the alert path never calls Mongo,
@@ -704,7 +705,8 @@ async def test_alert_keys_rebuilt_when_mongo_comes_back_after_a_degraded_start(
     db.close()
 
 
-async def test_alert_keys_are_kept_in_sqlite_and_pruned(tmp_path: Path) -> None:
+@pytest.mark.parametrize("cache", ["cache_empty", "cache_loaded"])
+async def test_alert_keys_are_kept_in_sqlite_and_pruned(tmp_path: Path, cache: str) -> None:
     """The local key copy outlives the hot store and Mongo, and is pruned after a month."""
     fake = FakeMongo()
     clock = FakeClock(NOW)
@@ -720,10 +722,16 @@ async def test_alert_keys_are_kept_in_sqlite_and_pruned(tmp_path: Path) -> None:
     assert await again.drain() == 0  # offline maintenance must still copy the key
     assert again.outbox_depth() == 1
     db.execute_sync("DELETE FROM outbox")  # as if it had drained before the restart
+    # O-79: the key copy alone (H1), or with PR #25's local alert cache still holding the row.
+    if cache == "cache_empty":
+        db.execute_sync("DELETE FROM recent_alerts")
     third, _ = durable(fake, db, clock)
     await third.init()
     await third.wait_for_recovery()
-    assert await third.hot.alerts() == []
+    if cache == "cache_empty":
+        assert await third.hot.alerts() == []
+    else:
+        assert [a.id for a in await third.hot.alerts()] == ["al1"]  # from the cache
     assert await third.add_alert(alert(1)) is False  # same id, as the gates make it
     assert await third.add_alert(alert(1, id="dup")) is False
     assert third.outbox_depth() == 0

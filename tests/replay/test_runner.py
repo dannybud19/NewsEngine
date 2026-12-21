@@ -34,6 +34,7 @@ async def _stories_of_fixture() -> list[Any]:
     return (await fixture_run()).result.stories
 
 
+@pytest.mark.slow
 async def test_replay_never_calls_network_or_claude(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -77,6 +78,7 @@ async def test_replay_never_calls_network_or_claude(
     assert not result.settings.has_secret("anthropic_api_key")
 
 
+@pytest.mark.slow
 async def test_replay_runs_on_fake_time_only() -> None:
     run = await fixture_run()
     r = run.result
@@ -89,6 +91,7 @@ async def test_replay_runs_on_fake_time_only() -> None:
     assert r.providers == ["finnhub", "alpaca", "finnhub_news"]
 
 
+@pytest.mark.slow
 async def test_outputs_written() -> None:
     run = await fixture_run()
     out = run.out
@@ -156,6 +159,7 @@ async def test_empty_folder_and_missing_days(tmp_path: Path) -> None:
         await run_days([("2026-12-01", tmp_path / "nope")], fixture_day.settings(), None)
 
 
+@pytest.mark.slow
 async def test_multi_day_run_combines_reports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -195,3 +199,75 @@ def test_recording_lines_skip_summaries(tmp_path: Path) -> None:
     shutil.copyfile(FIXTURE_DIR / "alpaca.jsonl.gz", tmp_path / "alpaca.jsonl.gz")
     (tmp_path / "summaries.jsonl").write_text('{"story_id": "s", "story_version": "v"}\n')
     assert len(runner.recording_lines(tmp_path)) == len(load_lines(tmp_path)) - 1
+
+
+async def test_first_alert_in_short_replay() -> None:
+    result = await replay_dir(
+        FIXTURE_DIR, fixture_day.settings(), end=fixture_day.START + timedelta(minutes=30)
+    )
+    assert result.misses == 0
+    assert [
+        (a.kind.value, list(a.tickers)) for a in result.alerts if a.tier.value == "interrupt"
+    ] == [("early_move", ["NVDA"])]
+
+
+async def test_live_recordings_supply_the_replay_summariser(tmp_path: Path) -> None:
+    from newsengine.clock import FakeClock
+
+    clock = FakeClock(fixture_day.START)
+    market = fixture_day.market(clock)
+    cfg = fixture_day.settings(app={"recordings_dir": str(tmp_path), "record": True})
+    eng = fixture_day.build_engine(clock, market.transport, cfg=cfg, record=True)
+    await eng.start()
+    await clock.run_until(fixture_day.START + timedelta(minutes=30))
+    await eng.stop()
+    day = tmp_path / fixture_day.START.date().isoformat()
+    recorded = runner.load_recorded_summaries(day)
+    assert recorded and all(r.is_model_output for r in recorded.values())
+    replay = await replay_dir(day, cfg)
+    assert replay.summary_hits > 0
+    reasons = {r.reason for r in recorded.values()}
+    assert any(a.reason in reasons for a in replay.alerts)
+
+
+async def test_late_summary_redacted_and_recording_failure_nonfatal(tmp_path: Path) -> None:
+    import asyncio
+
+    from newsengine.clock import FakeClock
+    from newsengine.summarise import FakeSummariser
+    from tests.unit.summarise.helpers import T0, article, request
+
+    example_contact = "sample-contact@example.com"
+    clock = FakeClock(T0)
+    market = fixture_day.market(clock)
+    cfg = fixture_day.settings(
+        app={"recordings_dir": str(tmp_path)}, sec_user_agent=example_contact
+    )
+    fake = FakeSummariser(delay_s=12, clock=clock)
+    eng = fixture_day.build_engine(clock, market.transport, cfg=cfg, record=True, summariser=fake)
+    req = request(article(1, f"Company names {example_contact} as CEO"))
+    task = asyncio.create_task(eng.summary_service.summarise(req))
+    await clock.run_until(T0 + timedelta(seconds=15))
+    assert (await task).status == ReasonStatus.UNSUMMARISED
+    day = tmp_path / T0.date().isoformat()
+    result = runner.load_recorded_summaries(day)[req.story_id, req.story_version]
+    assert result.is_model_output and "<redacted>" in result.reason
+    path = day / "summaries.jsonl"
+    assert example_contact not in path.read_text()
+    # Repeated hits reuse the late result. Each day's replay still needs its own copy.
+    assert (await eng.summary_service.summarise(req)).is_model_output
+    assert len(path.read_text().splitlines()) == 1
+    tomorrow = T0 + timedelta(days=1)
+    next_req = req.model_copy(update={"as_of": tomorrow})
+    assert (await eng.summary_service.summarise(next_req)).is_model_output
+    assert runner.load_recorded_summaries(tmp_path / tomorrow.date().isoformat()) == {
+        (req.story_id, req.story_version): result
+    }
+    assert (await eng.summary_service.summarise(req)).is_model_output
+    assert len(path.read_text().splitlines()) == 1
+    path.unlink()
+    path.mkdir()
+    fake.delay_s = 0
+    other = req.model_copy(update={"story_id": "other"})
+    assert (await eng.summary_service.summarise(other)).is_model_output
+    await eng.stop()

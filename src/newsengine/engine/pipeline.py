@@ -34,11 +34,12 @@ backfill and evaluation hold one lock, so a backfill never interleaves with a li
 from __future__ import annotations
 
 import asyncio
+import json
 import random
 from collections import deque
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -63,7 +64,7 @@ from newsengine.engine.factory import (
     build_providers,
     make_quotas,
 )
-from newsengine.engine.retention import RetentionJob
+from newsengine.engine.retention import TIER_AGES, RetentionJob
 from newsengine.engine.storage import build_store
 from newsengine.engine.supervisor import Supervisor
 from newsengine.engine.wake import Heartbeat, WakeEvent
@@ -93,23 +94,29 @@ from newsengine.news.relevance import RelevanceGate
 from newsengine.prices.book import PriceBook, PriceState
 from newsengine.prices.poller import PricePoller
 from newsengine.prices.service import PriceService
+from newsengine.recording.replay import ReplayTransport
 from newsengine.reliability.netgate import NetworkGate
 from newsengine.scheduling import Cadence
 from newsengine.scoring.candidates import AlertCandidate
 from newsengine.scoring.decide import Decider
 from newsengine.scoring.enrich import EnrichmentTrigger
-from newsengine.scoring.gates import AlertGates, GateResult
+from newsengine.scoring.gates import UNRECONCILED_ARM_BASE, AlertGates, GateResult
 from newsengine.scoring.score import judge
 from newsengine.scoring.split_guard import SplitGuard
 from newsengine.store.base import Store
 from newsengine.store.durable import DurableStore
 from newsengine.store.ingest import FUTURE_REJECTS_KEY
+from newsengine.store.memory import InMemoryStore
 from newsengine.store.snapshot import SNAPSHOT_FILE, Snapshot
 from newsengine.summarise.base import Summariser
 from newsengine.summarise.service import SummaryService, build_summary_service
 
 log = get_logger(__name__)
 
+INITIAL_MOVES_KEY = "engine:initial_moves"  # SQLite kv: holds awaiting Mongo history
+# SQLite kv: set once this file has seen Mongo history, so it knows every alert since.
+HISTORY_KNOWN_KEY = "engine:history_known"
+RESETS_KEY = "engine:resets"
 PRICE_WATERMARK_KEY = "price:poll"
 NAP_CHUNK_S = 5.0  # O-30: sleeps never longer than 5 s
 NEWS_MAX_NAP = timedelta(seconds=60)
@@ -170,6 +177,7 @@ class Engine:
         summary_service: SummaryService,
         embedder: Embedder,
         snapshot: Snapshot | None,
+        prune_recordings: bool = False,
         heartbeat_tick: float = 5.0,
         heartbeat_gap: float = 30.0,
     ) -> None:
@@ -181,6 +189,7 @@ class Engine:
         self.event_log = event_log
         self.providers = providers
         self.snapshot = snapshot
+        self.prune_recordings = prune_recordings
         self.symbols = list(settings.symbols)
         self.quiet = QuietHours(settings.quiet_hours)
         self.bus = EventBus(event_log, clock)
@@ -310,6 +319,15 @@ class Engine:
         self._recovered_group_times: dict[str, datetime] = {}
         self._fsp_at: dict[str, datetime] = {}  # story id -> first_seen its price belongs to
         self._stale: dict[str, bool] = {}
+        # Tickers whose first live quote is still to be judged: no source knew their
+        # history when the engine started [O-41, O-77]. The holds are in the gates.
+        self._pending: set[str] = set()
+        self._history_day: date | None = None
+        self._snapshot_history: dict[str, Any] | None = None
+        self._unreconciled: set[str] = set()  # tickers started without stored history
+        self._refloor: set[str] = set()  # unknown as of this start: arms raised before are void
+        self._quoted: set[str] = set()  # tickers with a live quote since this start
+        self._startup_deadline: datetime | None = None
         self._summary_tried: dict[str, datetime] = {}  # alert id -> last sweeper attempt
         self.started_at: datetime | None = None
         self.last_price_poll: datetime | None = None
@@ -352,10 +370,11 @@ class Engine:
         db = localdb or LocalDB(state / "local.sqlite3" if state is not None else ":memory:")
         log_ = event_log or (SqliteEventLog(db) if state is not None else MemoryEventLog())
         store = store if store is not None else build_store(settings, clock, db)
+        record = settings.app.record if record is None else record
         provs = providers or build_providers(
             settings, clock, cal, transport=transport, record=record
         )
-        service = build_summary_service(settings, clock, db, summariser=summariser)
+        service = build_summary_service(settings, clock, db, summariser=summariser, record=record)
         return cls(
             settings=settings,
             clock=clock,
@@ -366,6 +385,10 @@ class Engine:
             providers=provs,
             summary_service=service,
             embedder=embedder or make_embedder(settings.clustering),
+            # Serve mode owns prior recordings even when recording is now off.
+            # Demo and replay must never prune the live directory.
+            prune_recordings=not isinstance(transport, ReplayTransport)
+            and (record or state is not None),
             snapshot=Snapshot(state / SNAPSHOT_FILE, clock) if state is not None else None,
             heartbeat_tick=heartbeat_tick,
         )
@@ -409,36 +432,255 @@ class Engine:
 
     # ================================================================ lifecycle
     async def start(self, *, run_children: bool = True) -> None:
-        """Restore state, rebuild gates [O-38], then start the supervised children."""
-        now = self.clock.now()
-        self.started_at = now
-        await self.store.init()
-        self.news_poller.start_reject_load()
+        """Serve local state first. Reconcile gates before any polling [D-02, O-38]."""
+        self.started_at = self.clock.now()
+        if self.clusterer.embedder.name == "hashing":
+            log.warning(
+                "engine.semantic_clustering_disabled",
+                embedder="hashing",
+                action="For MiniLM install the ml extra or build Docker with --build-arg ML=1",
+            )
         data = self.snapshot.load() if self.snapshot is not None else None
         if data is not None:
-            await self._restore(data)
-        await self._rehydrate_alerts()
-        await self._seed_closes(now)
-        if self.last_price_poll is None:
-            st = await self.store.get_ingest_state(PRICE_WATERMARK_KEY)
-            self.last_price_poll = st.watermark if st is not None else None
-        await self.clusterer.load_active(now)
-        await self.gates.rebuild(self.store, now)
-        for a in list(self.gates.alerts.values()) + list(self.gates.story_alerts.values()):
-            self._fingerprints[a.id] = _fingerprint(a)
-        if self.last_digest_at is None:
-            latest = await self.store.latest_digest()
-            self.last_digest_at = latest.created_at if latest is not None else now
-        self._request_catch_up(CatchUp(DigestReason.RESTART, now))
+            self._restore(data)
+        if isinstance(self.store, DurableStore) and run_children:
+            await self.store.init_local()
+        else:
+            await self.store.init()
+        self.news_poller.start_reject_load()
+        if data is not None:
+            await self._restore_rejects(data)
+            await self._restore_prices(data)
+        await self._rehydrate_alerts(self.read_store)
+
+        if run_children:
+            self.supervisor.add("heartbeat", self.heartbeat.run)
+        if isinstance(self.store, DurableStore) and run_children:
+            # One budget for the whole startup, however often the drainer restarts [D-02].
+            self._startup_deadline = self.started_at + timedelta(seconds=self.store.init_timeout_s)
+            self.supervisor.add("outbox", lambda: self._run_outbox(data))
+        else:
+            await self._resume(data)
+            if run_children:
+                self._add_children()
+        if run_children:
+            await self.supervisor.start()
+
+    async def _run_outbox(self, data: dict[str, Any] | None) -> None:
+        """The drainer owns Mongo startup. A drainer restart skips reconciliation."""
+        assert isinstance(self.store, DurableStore)
+        if not self.running:
+            deadline = self._startup_deadline or self.clock.now()
+            await self.store.wait_until_warm(deadline)
+            mongo = await self.store.ping()
+            if not mongo:
+                self.store.on_warm = self._reconcile_after_outage
+            await self._resume(data, deadline=deadline, mongo=mongo)
+            self._add_children()
+        await self.store.run()
+
+    async def _merge_history(self, store: Store, *, mongo: bool) -> None:
+        """The one place where what was delivered and what is held is put together, at
+        every start and at every recovery [O-41, O-51, O-77].
+
+        Sources: the snapshot, the event log and the SQLite alert cache (all three are in
+        ``store`` by now), Mongo once it has been read (``mongo``), the hold and reset
+        records in SQLite and in the snapshot, and what this run already holds.
+
+        - Delivered steps are the union: the gates are rebuilt from every alert in
+          ``store``, and their arm counters only go up.
+        - A hold is the highest level any source has. Joining never lowers or drops one.
+        - History is known when one source vouches for it: Mongo, or a SQLite file that
+          has seen Mongo history or carries today's record. Only when none does is every
+          ticker unknown: its first live quote is judged and a move standing on it is
+          held [O-77]. A missing snapshot alone changes nothing.
+        - Nothing is cleared here except through ``AlertGates.settle_history``: the saved
+          resets, by the normal reset rule, and a hold whose own alert turned up."""
+        day = self.calendar.session_day(self.clock.now())
+        if self._history_day != day:
+            self._pending.clear()
+            self._unreconciled.clear()
+            self._history_day = day
+        saved = self.localdb.kv_get(INITIAL_MOVES_KEY)
+        local = self._read_history(saved, day)
+        resets = self._read_history(self.localdb.kv_get(RESETS_KEY), day)
+        snap = self._read_history(self._snapshot_history, day)
+        self._pending |= set(local.get("pending", ())) & set(self.symbols)
+        if mongo:
+            # Mongo has answered: history is known for every ticker, so a first quote
+            # still to come is an ordinary quote. Holds already made stay [O-77].
+            self._pending.clear()
+            self._unreconciled.clear()
+            self._mark_history_known()
+        elif self.localdb.kv_get(HISTORY_KNOWN_KEY) == "1" or saved:
+            self._unreconciled |= set(local.get("unreconciled", ())) & set(self.symbols)
+            # "Live" is one rule: a step is crossed live only between two quotes of this
+            # run. A ticker whose history is still unknown has its first quote of every
+            # run judged, whatever an earlier run held or recorded: what moved while the
+            # engine was stopped was not seen, so it is held, not alerted [O-77]. A reset
+            # this file saw makes the ticker's history known from there on: every alert
+            # since is in this file, so it is not judged again.
+            reset_seen = {sym for sym, _ in _resets_of(resets)}
+            self._pending |= self._unreconciled - self._quoted - reset_seen
+        else:
+            # Nothing can say what was sent: every ticker starts over and is judged on
+            # its first live quote. Arms raised by an earlier start are void.
+            self._pending = set(self.symbols)
+            self._unreconciled = set(self.symbols)
+            self._refloor = set(self.symbols)
+        self.gates.merge_history(
+            day,
+            holds=[*_holds_of(local), *_holds_of(snap)],
+            resets=[*_resets_of(resets), *_resets_of(snap)],
+        )
+        self.gates.drop_unused_floors(keep=self._unreconciled)
+        await self._reconcile(store)
+        self._floor_unknown_arms()
+        if not self._unreconciled and self.gates.settle_history():
+            await self.store.set_ingest_state(self.gates.arm_record(self.clock.now()))
+        self._save_history()
+        held = self._held_moves()
+        if held:
+            log.warning("engine.initial_moves_still_held", held=held, until="a live reset")
+
+    def _read_history(self, raw: Any, day: date) -> dict[str, Any]:
+        """A saved hold or reset record, if it is readable and of today."""
+        try:
+            saved = json.loads(raw) if isinstance(raw, str) and raw else raw
+            if isinstance(saved, dict) and saved.get("day") == day.isoformat():
+                return saved
+        except ValueError:
+            log.warning("engine.initial_moves_unreadable")
+        return {}
+
+    def _mark_history_known(self) -> None:
+        if self.localdb.kv_get(HISTORY_KNOWN_KEY) != "1":
+            self.localdb.kv_set(HISTORY_KNOWN_KEY, "1")
+
+    def _history_record(self) -> dict[str, Any] | None:
+        holds = self.gates.standing
+        if self._history_day is None or not (self._unreconciled or self._pending or holds):
+            return None
+        return {
+            "day": self._history_day.isoformat(),
+            "pending": sorted(self._pending),
+            "unreconciled": sorted(self._unreconciled),
+            "holds": {
+                sym: {d: [level, since.isoformat()] for d, (level, since) in dirs.items()}
+                for sym, dirs in holds.items()
+            },
+        }
+
+    def _resets_record(self) -> dict[str, Any] | None:
+        if self._history_day is None or not self.gates.resets:
+            return None
+        return {
+            "day": self._history_day.isoformat(),
+            "resets": {sym: at.isoformat() for sym, at in self.gates.resets.items()},
+        }
+
+    def _save_history(self) -> None:
+        """Write holds and resets through to SQLite at once: a crash must not forget them."""
+        for key, record in (
+            (INITIAL_MOVES_KEY, self._history_record()),
+            (RESETS_KEY, self._resets_record()),
+        ):
+            value = json.dumps(record) if record else ""
+            if (self.localdb.kv_get(key) or "") != value:
+                self.localdb.kv_set(key, value)
+
+    def _held_moves(self) -> dict[str, Any]:
+        """Held price-only steps as the signed ladder level, for /health and the log."""
+        out: dict[str, Any] = {}
+        for sym, dirs in self.gates.standing.items():
+            signed = [lvl if d == "up" else -lvl for d, (lvl, _) in sorted(dirs.items())[::-1]]
+            out[sym] = signed[0] if len(signed) == 1 else signed
+        return out
+
+    def _floor_unknown_arms(self) -> None:
+        """Alerts made before Mongo history is read must not reuse a stored alert's key.
+
+        The stored arm counter is unknown, so these tickers start on an arm that no
+        earlier run of this session day can have reached [O-51]. An alert made on that
+        arm carries it, so the local alert cache restores it after a restart or crash."""
+        now = self.clock.now()
+        if not self._unreconciled or self._history_day is None:
+            return
+        midnight = datetime.combine(self._history_day, time.min, tzinfo=UTC)
+        floor = UNRECONCILED_ARM_BASE + max(0, int((now - midnight).total_seconds()))
+        for sym in self._unreconciled:
+            self.gates.raise_arm(sym, floor, now, renew=sym in self._refloor)
+        self._refloor.clear()
+
+    @property
+    def read_store(self) -> Store:
+        """Keep API reads local through close seeding and gate rebuild [D-02]."""
+        if isinstance(self.store, DurableStore) and not self.running:
+            return self.store.hot
+        return self.store
+
+    async def _resume(
+        self,
+        data: dict[str, Any] | None,
+        *,
+        deadline: datetime | None = None,
+        mongo: bool = True,
+    ) -> None:
+        now = self.clock.now()
+        if data is not None:
+            await self._restore_ingest(data)
+        if deadline is None:
+            await self._seed_closes(now)
+        elif deadline > now:
+            # Seeding is optional: any Mongo failure here starts from local closes [D-02].
+            try:
+                await self.clock.wait_for(self._seed_closes(now), (deadline - now).total_seconds())
+            except TimeoutError:
+                log.warning("engine.close_seed_timeout")
+            except Exception as exc:
+                log.warning("engine.close_seed_failed", error=type(exc).__name__)
+        if isinstance(self.store, DurableStore):
+            await self._merge_history(self.read_store, mongo=mongo)
+        else:
+            await self._reconcile(self.read_store)
+        self._request_catch_up(CatchUp(DigestReason.RESTART, self.clock.now()))
         self.running = True
         log.info("engine.started", tickers=self.symbols, snapshot=data is not None)
-        if run_children:
-            self._add_children()
-            await self.supervisor.start()
+
+    async def _reconcile_after_outage(self) -> None:
+        """Join remote and local history between polls, before the first drain."""
+        assert isinstance(self.store, DurableStore)
+        async with self._lock:
+            await self._merge_history(self.store.hot, mongo=True)
+            if self._catchup is None:
+                await self.digest_if_due(self.clock.now(), restarted=True)
+            self.store.on_warm = None
+
+    async def _reconcile(self, store: Store) -> None:
+        now = self.clock.now()
+        for price in await store.all_latest():
+            self.book.restore_latest(price, now)
+        st = await store.get_ingest_state(PRICE_WATERMARK_KEY)
+        if (
+            st is not None
+            and st.watermark is not None
+            and (self.last_price_poll is None or self.last_price_poll < st.watermark)
+        ):
+            self.last_price_poll = st.watermark
+        await self.clusterer.load_active(now, source=store)
+        await self.gates.rebuild(store, now)
+        for a in list(self.gates.alerts.values()) + list(self.gates.story_alerts.values()):
+            self._fingerprints[a.id] = _fingerprint(a)
+        latest = await store.latest_digest()
+        if latest is not None and (
+            self.last_digest_at is None or latest.created_at > self.last_digest_at
+        ):
+            self.last_digest_at = latest.created_at
+        if self.last_digest_at is None:
+            self.last_digest_at = now
 
     def _add_children(self) -> None:
         sup = self.supervisor
-        sup.add("heartbeat", self.heartbeat.run)
         sup.add("prices", self._price_loop)
         sup.add("news", self._news_loop)
         if self.enrichment is not None:
@@ -451,8 +693,6 @@ class Engine:
             sup.add("snapshot", self._snapshot_loop)
         if self.settings.retention.enabled:
             sup.add("retention", self._retention_loop)
-        if isinstance(self.store, DurableStore):
-            sup.add("outbox", self.store.run)
 
     async def stop(self) -> None:
         await self.supervisor.stop()
@@ -498,6 +738,8 @@ class Engine:
             "ingest": ingest,
             "last_digest_at": None if self.last_digest_at is None else self.last_digest_at,
             "last_price_poll": self.last_price_poll,
+            # A copy of the holds and resets: joined at the next start, never trusted alone.
+            "history": {**(self._history_record() or {}), **(self._resets_record() or {})},
         }
 
     async def save_snapshot(self) -> None:
@@ -508,7 +750,7 @@ class Engine:
         self.book = book
         self.price_service.book = book
 
-    async def _restore(self, data: dict[str, Any]) -> None:
+    def _restore(self, data: dict[str, Any]) -> None:
         if data.get("book"):
             self._set_book(
                 PriceBook.from_snapshot(
@@ -517,31 +759,60 @@ class Engine:
             )
         if data.get("gates"):
             self.gates.restore(data["gates"])
-        for raw in data.get("latest") or []:
-            await self.store.set_latest(LatestPrice.model_validate(raw))
-        for raw in data.get("ingest") or []:
-            st = IngestState.model_validate(raw)
-            if st.key == FUTURE_REJECTS_KEY:
-                await self.news_poller.restore_rejects(st)
-            elif await self.store.get_ingest_state(st.key) is None:
-                await self.store.set_ingest_state(st)
+        self._snapshot_history = data.get("history") or None
         if data.get("last_digest_at"):
             self.last_digest_at = datetime.fromisoformat(str(data["last_digest_at"]))
         if data.get("last_price_poll"):
             self.last_price_poll = datetime.fromisoformat(str(data["last_price_poll"]))
         log.info("engine.snapshot_loaded", saved_at=data.get("saved_at"))
 
-    async def _rehydrate_alerts(self) -> None:
-        """Put back alerts the store lost but the durable event log (or the snapshot) knows,
-        so a restart on the in-memory store cannot re-alert (P9b's Mongo makes this a no-op)
-        [O-38, O-41]."""
+    async def _restore_prices(self, data: dict[str, Any]) -> None:
+        """Expose local prices before warm-up, without queuing snapshot writes."""
+        store = self.read_store
+        for raw in data.get("latest") or []:
+            price = LatestPrice.model_validate(raw)
+            current = await store.latest(price.symbol)
+            if current is None or current.as_of < price.as_of:
+                await store.set_latest(price)
+
+    async def _restore_rejects(self, data: dict[str, Any]) -> None:
+        """Rejected future URLs go to the poller's memory at once [O-60(a)]."""
+        for raw in data.get("ingest") or []:
+            st = IngestState.model_validate(raw)
+            if st.key == FUTURE_REJECTS_KEY:
+                await self.news_poller.restore_rejects(st)
+
+    async def _restore_ingest(self, data: dict[str, Any]) -> None:
+        """Fill only missing keys locally once remote watermarks are known. Rejected future
+        URLs were restored at start (``_restore_rejects``) and are not an ingest row."""
+        store = self.read_store
+        for raw in data.get("ingest") or []:
+            st = IngestState.model_validate(raw)
+            if st.key == FUTURE_REJECTS_KEY:
+                continue
+            if await store.get_ingest_state(st.key) is None:
+                await store.set_ingest_state(st)
+
+    async def _rehydrate_alerts(self, store: Store | None = None) -> None:
+        """Expose log and snapshot alerts locally before Mongo reconciliation [O-38, O-41].
+        ``store`` defaults to the engine's store (an explicit reload)."""
+        if store is None:
+            store = self.store
         found: dict[str, Alert] = {}
         first_seq: dict[str, int] = {}
+        digested: dict[str, datetime] = {}
         last = self.event_log.last_seq()
         events = await self.event_log.since(max(0, last - REHYDRATE_EVENTS)) if last else []
         self._individual_pushes.clear()
         self._recovered_group_times.clear()
         for ev in events or []:
+            if ev.type == "digest":
+                try:
+                    digest = Digest.model_validate(ev.payload)
+                except ValueError:
+                    continue
+                for alert_id in digest.alert_ids:
+                    digested.setdefault(alert_id, digest.created_at)
             if ev.type not in ALERT_EVENT_TYPES:
                 continue
             try:
@@ -560,12 +831,26 @@ class Engine:
             # without publishing a new event. Keep the newer snapshot.
             if a.id not in found or a.updated_at > found[a.id].updated_at:
                 found[a.id] = a.model_copy(deep=True)
+        rows = list(found.values())
+        if isinstance(store, InMemoryStore):
+            # Copies of one alert are joined there: members only one copy has stay [O-77].
+            rows += [*self.gates.alerts.values(), *self.gates.story_alerts.values()]
         added = 0
-        for aid, a in found.items():
-            if a.seq is None and aid in first_seq:
-                a.seq = first_seq[aid]
-            if await self.store.restore_alert(a):
+        for a in rows:
+            if a.seq is None and a.id in first_seq:
+                a = a.model_copy(update={"seq": first_seq[a.id]})
+            if await store.restore_alert(a):
                 added += 1
+        # Older logs may be the only local evidence of a digest after a crash.
+        if isinstance(store, InMemoryStore):
+            for alert_id, stamp in digested.items():
+                row = store.alert_by_id(alert_id)
+                if row is not None:
+                    row.delivered["digest"] = stamp
+                    await store.restore_alert(row)
+        if isinstance(self.store, DurableStore) and store is self.store.hot:
+            # A database from before the local alert cache starts with it empty.
+            self.store.cache_alerts(a.id for a in [*found.values(), *self.gates.alerts.values()])
         if added:
             log.info("engine.alerts_rehydrated", added=added)
 
@@ -756,10 +1041,55 @@ class Engine:
         now = now or self.clock.now()
         await self.digest_if_due(now)
         self.observe_all(now)
+        self._quoted.update(q.ticker for q in quotes)
         for sym in self.symbols:
             await self.gates.observe_persist(sym, self._states[sym], now, self.store)
+        self._observe_initial_moves()
         for sym in self.symbols:
             await self.evaluate(sym, now)
+        if not self._unreconciled and self.gates.release_answered_holds():
+            self._save_history()
+
+    def _observe_initial_moves(self) -> None:
+        now = self.clock.now()
+        if self._history_day != self.calendar.session_day(now):
+            self._pending.clear()  # a new session day starts every ladder afresh
+            self._unreconciled.clear()
+            self._history_day = self.calendar.session_day(now)
+        else:
+            self._judge_first_quotes(now)
+        self._save_history()
+
+    def _judge_first_quotes(self, now: datetime) -> None:
+        """Without history a move on the first quote could already have alerted: hold it
+        up to its step [O-77]. A hold ends only in ``AlertGates.apply_reset``."""
+        for sym in sorted(self._pending & self._quoted):
+            # a snapshot price is not a first quote: only a live one is judged
+            state = self._states[sym]
+            move = state.move_day
+            if move is None or state.ref_provisional:
+                continue
+            # At or over the re-arm level is not a reset in normal running either: a
+            # step alerted before the loss may still stand, so the first one is held.
+            rung = self.gates.rung_of(move)
+            if not rung and abs(move) >= self.gates.rearm:
+                rung = self.gates.first_rung
+            direction = "up" if move > 0 else "down"
+            if rung:
+                since = state.observed_at or now
+                self.gates.merge_history(
+                    self.calendar.session_day(now),
+                    holds=[(sym, direction, rung, since)],
+                )
+                log.warning(
+                    "engine.initial_move_held",
+                    ticker=sym,
+                    step=rung,
+                    move=round(move, 3),
+                    reason="no local or Mongo history; may already have alerted",
+                    until="Mongo returns with its alert, or a live quote under the re-arm level",
+                )
+            self._pending.discard(sym)
 
     def _recover_groups(self) -> None:
         if isinstance(self.store, DurableStore) and self.store.recovered_groups:
@@ -873,6 +1203,18 @@ class Engine:
         by_id = {s.id: s for s in stories}
         out: list[GateResult] = []
         for c in self.decider.evaluate(ticker, now, ps, stories):
+            held = self.gates.standing_level(ticker, "up" if (c.move_day or 0) > 0 else "down")
+            if (
+                held
+                and c.kind is AlertKind.PRICE_ONLY
+                and c.ladder_level is not None
+                and c.ladder_level <= held
+            ):
+                continue  # this step may already have alerted before the loss [O-77]
+            # Only the step present on the first quote is held. A higher step, or one on
+            # the other side, is seen being crossed between two live quotes: it always
+            # alerts, with known or unknown history, accepting that it may repeat an alert
+            # sent before the local state was lost [O-77, Devin run, not confirmed by Danny].
             if is_backfill:
                 c = c.with_(is_backfill=True)
             if divert is not None and divert(c):
@@ -1119,6 +1461,40 @@ class Engine:
             await self._nap_until(self.clock.now() + every)
             await self.save_snapshot()
 
+    def _prune_recordings(self, today: date) -> None:
+        """Prune UTC recordings. Summaries follow the six-month T4 rule [O-74]."""
+        root = Path(self.settings.app.recordings_dir)
+        if not root.is_dir():
+            return
+        cutoff = today - timedelta(days=self.settings.retention.recordings_days)
+        summary_cutoff = today - TIER_AGES[4]
+        for folder in root.iterdir():
+            try:
+                day = date.fromisoformat(folder.name)
+            except ValueError:
+                continue
+            if (
+                day.isoformat() != folder.name
+                or day >= max(cutoff, summary_cutoff)
+                or folder.is_symlink()
+            ):
+                continue
+            if not folder.is_dir():
+                continue
+            removed = False
+            for path in folder.iterdir():
+                name = path.name.removesuffix(".gz")
+                raw = name.endswith(".jsonl") and name.removesuffix(".jsonl") in PROVIDER_HOSTS
+                if not (
+                    (raw and day < cutoff) or (name == "summaries.jsonl" and day < summary_cutoff)
+                ):
+                    continue
+                if path.is_file() and not path.is_symlink():
+                    path.unlink()
+                    removed = True
+            if removed and not any(folder.iterdir()):
+                folder.rmdir()
+
     async def _retention_loop(self) -> None:
         """Retention at start and every ``retention.interval_min`` (ARCH 15, D-12). A failed
         run is logged and retried next time; rollups and compaction catch up by design."""
@@ -1128,6 +1504,11 @@ class Engine:
                 await self.retention.run(self.clock.now())
             except Exception as exc:
                 log.warning("retention.failed", error=type(exc).__name__, detail=str(exc)[:200])
+            if self.prune_recordings:
+                try:
+                    self._prune_recordings(self.clock.now().date())
+                except OSError as exc:
+                    log.warning("recordings.prune_failed", error=type(exc).__name__)
             await self._nap_until(self.clock.now() + every)
 
     # ================================================================ health
@@ -1136,12 +1517,13 @@ class Engine:
         providers = [s.model_dump(mode="json") for s in self.price_chain.status()]
         providers += [s.model_dump(mode="json") for s in self.news_chain.status()]
         for p in self.providers.primaries:
-            st = await self.store.get_ingest_state(f"news:{p.name}")
+            st = await self.read_store.get_ingest_state(f"news:{p.name}")
             providers.append(
                 {
                     "name": p.name,
                     "kind": "news_primary",
                     "enabled": bool(p.capabilities),
+                    "disabled_reason": getattr(p, "disabled_reason", None),
                     "last_ok": None if st is None or st.last_success is None else st.last_success,
                     "consecutive_failures": 0 if st is None else st.consecutive_failures,
                     "last_error": None if st is None else st.last_error,
@@ -1191,10 +1573,14 @@ class Engine:
             "providers": providers,
             "tickers": tickers,
             "store": self._store_status(store_ok),
+            # Price-only steps waiting for Mongo history, as the signed ladder level.
+            "held_moves": self._held_moves(),
+            "embedder": self.clusterer.embedder.name,
             "summariser": {
                 "enabled": svc.primary is not None and svc.disabled_reason is None,
                 "disabled_reason": svc.disabled_reason,
                 "breaker": svc.breaker.state.value,
+                "unsummarised_fallbacks": svc.unsummarised_fallbacks,
                 "calls_today": None if budget is None else budget.calls_today(),
                 "spend_today_usd": None if budget is None else round(budget.usd_today(), 4),
                 "spend_month_usd": None if budget is None else round(budget.usd_month(), 4),
@@ -1217,7 +1603,7 @@ class Engine:
 
     def alive(self) -> bool:
         """``/healthz``: heartbeat within 3 ticks and the supervisor alive."""
-        return self.running and self.supervisor.alive() and self.heartbeat.healthy()
+        return self.supervisor.alive() and self.heartbeat.healthy()
 
 
 class _ComposerBook:
@@ -1307,3 +1693,24 @@ class _RowCandidate:
     @property
     def score(self) -> float | None:
         return self.alert.score
+
+
+def _holds_of(record: dict[str, Any]) -> list[tuple[str, str, int, datetime]]:
+    try:
+        return [
+            (str(sym), str(d), int(level), datetime.fromisoformat(since))
+            for sym, dirs in (record.get("holds") or {}).items()
+            for d, (level, since) in dirs.items()
+        ]
+    except (ValueError, TypeError, AttributeError):
+        log.warning("engine.initial_moves_unreadable")
+        return []
+
+
+def _resets_of(record: dict[str, Any]) -> list[tuple[str, datetime]]:
+    try:
+        resets = (record.get("resets") or {}).items()
+        return [(str(sym), datetime.fromisoformat(at)) for sym, at in resets]
+    except (ValueError, TypeError, AttributeError):
+        log.warning("engine.initial_moves_unreadable")
+        return []

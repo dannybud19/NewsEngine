@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from newsengine.alerts.composer import SESSION_SHORT
 from newsengine.alerts.presentation import present_direction
 from newsengine.api.schemas import DigestView, StoryView, TickerDetail, TickerView
+from newsengine.digest.builder import DigestBuilder
 from newsengine.models import (
     Alert,
     Freshness,
@@ -26,6 +27,7 @@ from newsengine.scoring.score import judge
 
 if TYPE_CHECKING:
     from newsengine.engine.pipeline import Engine
+    from newsengine.store.base import Store
 
 STORY_WINDOW = timedelta(hours=24)
 HISTORY_WINDOW = timedelta(days=7)
@@ -37,17 +39,18 @@ class Views:
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
         self.settings = engine.settings
-        self.store = engine.store
         self.clock = engine.clock
+
+    @property
+    def store(self) -> Store:
+        return self.engine.read_store
 
     # ------------------------------------------------------------ prices
     async def _latest(self, sym: str, now: datetime) -> LatestPrice | None:
         lp = self.engine.book.latest_view(sym, now)
-        if lp is not None:
-            return lp
         stored = await self.store.latest(sym)  # restored from the snapshot, or last write
-        if stored is None:
-            return None
+        if stored is None or (lp is not None and lp.as_of >= stored.as_of):
+            return lp
         age = max(0.0, (now - stored.as_of).total_seconds())
         session = self.engine.calendar.session_at(now)
         fresh = self.engine.book.freshness(session, age)
@@ -176,7 +179,15 @@ class Views:
         """Built on demand from stored digest rows; stamps nothing, never calls Claude. An
         empty digest says why, so an empty list is never a silent mystery."""
         now = now or self.clock.now()
-        d = await self.engine.digest_builder.preview(since, now)
+        builder = self.engine.digest_builder
+        if self.store is not self.engine.store:  # local reads until startup completes [D-02]
+            builder = DigestBuilder(
+                self.store,
+                self.engine.quiet,
+                self.settings,
+                article_for_url=self.engine.clusterer.article_for_url,
+            )
+        d = await builder.preview(since, now)
         note = None
         if not d.items:
             frm = (since or d.window_from).isoformat()

@@ -220,9 +220,12 @@ class FakeClock:
             raise ValueError("cannot run backwards")
         await self.settle(quiet_rounds=quiet_rounds)
         while (head := self._pop_live()) is not None and head.due_mono <= target_mono:
-            heapq.heappop(self._heap)
             self._move(head.due_mono - self._mono)
-            head.future.set_result(None)
+            # Sleepers due at the same instant wake together, in the order they went to
+            # sleep, as timers do on a real event loop.
+            while (head := self._pop_live()) is not None and head.due_mono <= self._mono:
+                heapq.heappop(self._heap)
+                head.future.set_result(None)
             await self.settle(quiet_rounds=quiet_rounds)
         self._move(target_mono - self._mono)
         await self.settle(quiet_rounds=quiet_rounds)

@@ -25,6 +25,7 @@ from tests.fakes import fixture_day
 from tests.replay.shared import FIXTURE_DIR, LABELS
 
 
+@pytest.mark.slow
 async def test_trigger_4_vs_3(tmp_path: Path) -> None:
     base = fixture_day.settings()
     trial = with_overrides(base, ["price.trigger_pct=3"])

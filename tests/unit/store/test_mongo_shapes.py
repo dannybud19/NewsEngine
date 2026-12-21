@@ -239,7 +239,9 @@ async def test_update_alert_merges_delivered_with_min() -> None:
     fake.server.calls.clear()
     await store.update_alert(a)
     [upd] = fake.server.ops("update_one", "alerts")
-    assert upd["filter"] == {"_id": "al1"}
+    # Round 8: the filter also names the creation time, so only this very alert matches
+    # (until then the test expected the id alone).
+    assert upd["filter"] == {"_id": "al1", "created_at": a.created_at}
     assert upd["update"]["$min"] == {"delivered.digest": NOW}
     assert "delivered" not in upd["update"]["$set"]
     bad = alert(1)

@@ -16,6 +16,7 @@ Status: being built overnight by an orchestrated set of agents. Start here:
 ```
 make install    # .venv with the package and dev tools (uv, pip fallback)
 make check      # lint + typecheck + tests, fully offline
+make check-all  # also run full-day replays, Mongo outage and 60-day retention simulations
 ```
 
 Config lives in `config.toml`; secrets go in `.env` (copy `.env.example`).
@@ -63,6 +64,9 @@ curl http://127.0.0.1:8787/healthz
 make feed                       # the feed runs on the host
 make docker-lint                # static Dockerfile check (hadolint), no Docker needed
 ```
+
+For a custom Compose port, set `NE_API__PORT` in `.env` so the port mapping, server and
+healthcheck agree.
 
 Inside the container the server listens on 0.0.0.0 (`serve --unsafe-bind`), but compose only
 publishes it on the host's loopback, so nothing on your network can reach the unauthenticated

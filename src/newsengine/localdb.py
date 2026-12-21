@@ -64,6 +64,16 @@ SCHEMA = (
     )""",
 )
 
+# Primary file only: the recovery file keeps the schema above and nothing else.
+# Keep recent gate evidence after successful drain, even between snapshots. ``queued``
+# is 1 once Mongo has the alert or an outbox row carries it: only then may it be trimmed.
+RECENT_ALERTS = """CREATE TABLE IF NOT EXISTS recent_alerts (
+        id      TEXT PRIMARY KEY,
+        created TEXT NOT NULL,
+        doc     TEXT NOT NULL,
+        queued  INTEGER NOT NULL DEFAULT 0
+    )"""
+
 Params = Sequence[Any]
 
 
@@ -114,7 +124,7 @@ class _RecoveryWorker:
 class LocalDB:
     """SQLite with WAL, the engine tables, and a lock so threads never interleave."""
 
-    def __init__(self, path: str | Path = ":memory:") -> None:
+    def __init__(self, path: str | Path = ":memory:", *, recovery: bool = False) -> None:
         self.path = str(path)
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
@@ -126,9 +136,29 @@ class LocalDB:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             for stmt in SCHEMA:
                 self._conn.execute(stmt)
+            if not recovery:
+                self._primary_schema()
         except Exception:
             self._conn.close()
             raise
+
+    def _primary_schema(self) -> None:
+        """The local alert cache, in the primary file only."""
+        self._conn.execute(RECENT_ALERTS)
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(recent_alerts)")}
+        if "queued" not in columns:  # a file from before the column: nothing is vouched for
+            self._conn.execute(
+                "ALTER TABLE recent_alerts ADD COLUMN queued INTEGER NOT NULL DEFAULT 0"
+            )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS recent_alerts_created ON recent_alerts (created)"
+        )
+        # Only rows not yet handed to Mongo: the check for one, and each page of the
+        # hand-over, stay quick whatever the number of rows already handed over.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS recent_alerts_unqueued"
+            " ON recent_alerts (created, id) WHERE queued = 0"
+        )
 
     # ------------------------------------------------------------ sync API
     def execute_sync(self, sql: str, params: Params = ()) -> int:
@@ -136,6 +166,12 @@ class LocalDB:
         with self._lock:
             cur = self._conn.execute(sql, tuple(params))
             return cur.rowcount
+
+    def execute_cache(self, sql: str, params: Params = ()) -> int:
+        """A write to the local alert cache: the same as ``execute_sync``, kept apart from
+        the outbox and event-log writes of the publication path."""
+        with self._lock:
+            return self._conn.execute(sql, tuple(params)).rowcount
 
     def fetch_sync(self, sql: str, params: Params = ()) -> list[tuple[Any, ...]]:
         with self._lock:
@@ -182,10 +218,12 @@ class LocalDB:
     def recovery(self) -> LocalDB:
         """Independent connection and file. Even WAL serializes writers to one file."""
         try:
-            db = LocalDB(self.path if self.path == ":memory:" else self.path + ".recovery")
+            db = LocalDB(
+                self.path if self.path == ":memory:" else self.path + ".recovery", recovery=True
+            )
         except (OSError, sqlite3.Error) as exc:
             get_logger(__name__).warning("store.recovery_unavailable", error=type(exc).__name__)
-            db = LocalDB()
+            db = LocalDB(recovery=True)
         db._worker = self._recovery_worker
         return db
 
