@@ -9,17 +9,20 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta
 
 import numpy as np
+import pytest
 from structlog.testing import capture_logs
 
 from newsengine.clock import FakeClock
 from newsengine.cluster import Clusterer, FixtureEmbedder, HashingEmbedder, StoryUpdate
 from newsengine.cluster.clusterer import LATE_COPY_FIELD, NEEDS_REVIEW_FLAG
 from newsengine.cluster.embedder import Embedder
-from newsengine.config import ClusteringSettings, EmbedderThresholds
-from newsengine.models import Article, Corroboration, StoryStatus
+from newsengine.config import DEFAULT_TICKERS, ClusteringSettings, EmbedderThresholds
+from newsengine.digest.pairs import pair_items
+from newsengine.models import Article, Corroboration, DigestItem, StoryStatus
 from newsengine.news.outlets import count_outlets
 from newsengine.store.memory import InMemoryStore
 from newsengine.taxonomy import EventType, SourceKind
+from tests.fakes.market import engine_settings
 from tests.unit.cluster.helpers import T0, make_article
 
 H = timedelta(hours=1)
@@ -51,6 +54,36 @@ async def feed(cl: Clusterer, clock: FakeClock, *arts: Article) -> list[StoryUpd
     if clock.now() < latest:
         clock.advance((latest - clock.now()).total_seconds())
     return await cl.ingest(list(arts))
+
+
+def rendered(cl: Clusterer, ticker: str = "NVDA") -> list[DigestItem]:
+    items = [
+        DigestItem(
+            ticker=ticker,
+            story_id=s.id,
+            headline=s.headline,
+            one_line=s.headline,
+            event_type=s.event_type,
+            url=s.sources[0].url,
+        )
+        for s in cl.stories(ticker)
+    ]
+    rows = pair_items(items, engine_settings(), cl.article_for_url)
+    assert sorted(url for row in rows for url in row.model_dump().get("urls", [row.url])) == sorted(
+        item.url for item in items
+    )
+    return rows
+
+
+def check_deal_roles(cl: Clusterer, target: str, priced: bool) -> None:
+    for ticker, role in (("MSFT", EventType.MA_ACQUIRER), (target, EventType.TAKEOVER_TARGET)):
+        stories = cl.stories(ticker)
+        assert len(stories) == 2 and all(
+            len(s.article_ids) == 1 and s.event_type is role for s in stories
+        )
+        rows = rendered(cl, ticker)
+        assert len(rows) == (1 if priced else 2)
+        assert all(row.event_type is role for row in rows)
 
 
 def members(cl: Clusterer, ticker: str = "NVDA") -> list[list[str]]:
@@ -333,6 +366,94 @@ async def test_load_active_after_restart() -> None:
     assert await cl2.load_active(clock2.now()) == 1  # idempotent
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_relaxed_members_survive_reload_and_restore_ordinary_matches(reverse):
+    store = InMemoryStore()
+    cl, clock = make(store=store)
+    prefix = "Nvidia Q3 earnings: "
+    revenue = make_article(prefix + "revenue $35 billion", at=T0)
+    eps = make_article(prefix + "EPS $0.81", at=T0, outlet="local")
+    for item in [eps, revenue] if reverse else [revenue, eps]:
+        await feed(cl, clock, item)
+    restored, clock = make(store=store)
+    assert await restored.load_active(clock.now()) == 2
+    assert len(rendered(restored)) == 1
+    later = make_article(prefix + "EPS $0.62, revenue $35 billion", at=T0 + M, outlet="bloomberg")
+    await feed(restored, clock, later)
+    again, clock = make(store=store)
+    assert await again.load_active(clock.now()) == 2
+    by_id = {s.id: s.article_ids for s in again.stories()}
+    assert sorted(by_id.values()) == sorted([[revenue.id, later.id], [eps.id]])
+    articles = await store.recent_articles("NVDA", T0)
+    assert len(articles) == 3
+    assert all(a.id in by_id[a.story_ids["NVDA"]] for a in articles)
+
+
+async def test_relaxed_earnings_enrichment_checks_every_member():
+    cl, clock = make()
+    prefix = "Nvidia Q3 earnings: "
+    revenue = make_article(prefix + "revenue $35 billion", at=T0)
+    eps = make_article(prefix + "EPS $0.81", at=T0 + M, outlet="local")
+    updates = await feed(cl, clock, revenue, eps)
+    assert len(updates) == 2 and len(rendered(cl)) == 1
+    [merged] = [u for u in updates if u.story.headline == revenue.title]
+    later = make_article(prefix + "EPS $0.62, revenue $35 billion", at=T0, outlet="bloomberg")
+    await cl.attach(merged.story.id, [later])
+    assert sorted(s.article_ids for s in cl.stories()) == sorted([[revenue.id, later.id], [eps.id]])
+
+
+@pytest.mark.parametrize("layer", ["copy", "semantic"])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_generic_rewrite_finds_ordinary_story_after_optional_merge(layer, reverse):
+    original = "Nvidia Q3 earnings: revenue $35 billion"
+    other = "Nvidia Q3 earnings: EPS $0.81"
+    rewrite = "Nvidia brought in $35 billion"
+    store = InMemoryStore()
+    snippet = " ".join(f"n{i}" for i in range(90)) if layer == "copy" else None
+    emb = (
+        FixtureEmbedder.from_texts(
+            {original.lower(): [1.0, 0.0], other.lower(): [0.0, 1.0], rewrite.lower(): [1.0, 0.0]}
+        )
+        if layer == "semantic"
+        else HashingEmbedder()
+    )
+    cl, clock = make(emb, store=store)
+    first = make_article(original, at=T0, snippet=snippet)
+    eps = make_article(other, at=T0, outlet="local")
+    for article in [eps, first] if reverse else [first, eps]:
+        await feed(cl, clock, article)
+    assert len(cl.stories()) == 2 and len(rendered(cl)) == 1
+    later = make_article(rewrite, at=T0 + M, outlet="bloomberg", snippet=snippet)
+    await feed(cl, clock, later)
+    assert sorted(s.article_ids for s in cl.stories()) == sorted([[first.id, later.id], [eps.id]])
+    stored = await store.find_exact(None, later.id, later.title_key)
+    assert stored and stored.syndicated_of == (first.id if layer == "copy" else None)
+
+
+@pytest.mark.parametrize("detached", [True, False])
+async def test_late_copy_preserves_closure_after_optional_merge(detached: bool) -> None:
+    cl, clock = make()
+    snippet = " ".join(f"n{i}" for i in range(90))
+    revenue = make_article("Nvidia Q3 earnings: revenue $35 billion", at=T0, snippet=snippet)
+    eps = make_article("Nvidia Q3 earnings: EPS $0.81", at=T0, outlet="local")
+    for article in [eps, revenue] if detached else [revenue, eps]:
+        await feed(cl, clock, article)
+    clock.advance(25 * 3600)
+    closed = await cl.sweep(clock.now())
+    assert len(closed) == 2 and all(s.status is StoryStatus.CLOSED for s in closed)
+    copy = make_article(
+        "Nvidia brought in $35 billion", at=T0 + 23 * H, outlet="bloomberg", snippet=snippet
+    )
+    updates = await feed(cl, clock, copy)
+    assert sorted(members(cl)) == sorted([[revenue.id, copy.id], [eps.id]])
+    for update in updates:
+        stored = await cl.store.get_story(update.story.id)
+        assert stored and stored.status is StoryStatus.CLOSED
+        assert stored.first_seen == stored.last_seen == T0
+        if copy.id in stored.article_ids:
+            assert LATE_COPY_FIELD in update.changed_fields
+
+
 async def test_load_active_restores_vectors() -> None:
     emb = FixtureEmbedder.from_texts(
         {"nvidia alpha one": [1.0, 0.0], "nvidia beta two": [0.95, 0.05]}
@@ -386,6 +507,158 @@ async def test_classifies_and_upgrades_generic_story_type() -> None:
 
 
 ALIASES = {"MSFT": ["Microsoft"], "NVDA": ["Nvidia"], "AAPL": ["Apple"]}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "ticker,first,second,same",
+    [
+        (
+            "MSFT",
+            "Microsoft To Buy TikTok Rival Backed By SoftBank",
+            "Microsoft To Buy Slack Rival Backed By Sequoia",
+            False,
+        ),
+        (
+            "MSFT",
+            "Microsoft to acquire AI startup Perplexity",
+            "AI startup Anthropic agrees to be acquired by Microsoft",
+            False,
+        ),
+        (
+            "MSFT",
+            "Microsoft to acquire AI startup Perplexity",
+            "Perplexity agrees to be acquired by Microsoft",
+            False,
+        ),
+        (
+            "MSFT",
+            "Microsoft to buy TikTok",
+            "TikTok rival, Triller, to be acquired by Microsoft",
+            False,
+        ),
+        (
+            "MSFT",
+            "Microsoft to buy Triller",
+            "TikTok rival, Triller, to be acquired by Microsoft",
+            False,
+        ),
+        (
+            "MSFT",
+            "Microsoft to acquire Sony rival, Nintendo",
+            "Nintendo to be bought by Microsoft",
+            False,
+        ),
+        (
+            "MSFT",
+            "Microsoft to buy Call of Duty maker Activision",
+            "Video game maker Activision to be bought by MSFT",
+            False,
+        ),
+        ("NVDA", "Nvidia buys Run:ai", "Run:ai to be acquired by NVDA", True),
+        ("MSFT", "Microsoft buys Slack", "Microsoft to buy a rival of Slack", False),
+        ("MSFT", "Microsoft buys AMD", "Microsoft to acquire AMD from Nvidia", True),
+        (
+            "MSFT",
+            "Microsoft buys Activision, the latest game studio to be acquired",
+            "Activision agrees to be acquired by MSFT",
+            False,
+        ),
+        ("MSFT", "Microsoft buys AMD", "Microsoft to acquire AMD from rival Nvidia", True),
+        ("MSFT", "Microsoft buys AMD", "Microsoft to acquire Intel from AMD", False),
+        (
+            "MSFT",
+            "Microsoft to buy TikTok rival, backed by SoftBank",
+            "Microsoft buys SoftBank",
+            False,
+        ),
+        ("MSFT", "Microsoft buys AMD", "Nvidia rival AMD agrees to be bought by Microsoft", False),
+        (
+            "MSFT",
+            "Microsoft to buy Uber rival Via for as much as $2 billion",
+            "Via to be acquired by Microsoft",
+            False,
+        ),
+        (
+            "GOOGL",
+            "Alphabet to buy Via",
+            "Alphabet to acquire Uber rival Via in a definitive agreement",
+            False,
+        ),
+        (
+            "GOOGL",
+            "Alphabet to buy Via",
+            "Alphabet to acquire Uber rival Via for as much as $2 billion",
+            False,
+        ),
+        (
+            "GOOGL",
+            "Google buys Uber competitor, Via, for roughly $3 billion",
+            "Alphabet to buy Via",
+            False,
+        ),
+        ("GOOGL", "Google buys Uber rival via debt financing", "Alphabet to buy Via", False),
+        (
+            "AMZN",
+            "Amazon buys ASOS competitor, ABOUT YOU",
+            "ABOUT YOU to be bought by Amazon",
+            False,
+        ),
+        ("AMZN", "Amazon to buy Next for $15 a share", "Next to be acquired by AMZN", False),
+        (
+            "AMZN",
+            "Amazon to buy Next for $15 a share",
+            "Next to be acquired by AMZN for $15 a share",
+            True,
+        ),
+        ("AMZN", "Amazon to acquire One Medical", "One Equity to be acquired by Amazon", False),
+        (
+            "AMZN",
+            "AI startup One Medical to be acquired by Amazon",
+            "AI startup One Equity to be acquired by Amazon",
+            True,
+        ),
+        ("AAPL", "Apple to buy tech startup Orbit", "Orbit to be acquired by AAPL", False),
+        ("MSFT", "Microsoft buys music startup", "Microsoft buys payments startup", False),
+    ],
+)
+async def test_deal_party_spans(ticker, first, second, same, reverse) -> None:
+    clock = FakeClock(T0)
+    aliases = {t.symbol: [t.company, *t.aliases] for t in DEFAULT_TICKERS}
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=aliases)
+    titles = (second, first) if reverse else (first, second)
+    for i, title in enumerate(titles):
+        (update,) = await feed(cl, clock, make_article(title, ticker, T0 + i * M))
+        # Main assigns the passive role on a second predicate in the same title.
+        expected = (
+            EventType.TAKEOVER_TARGET if title.endswith("to be acquired") else EventType.MA_ACQUIRER
+        )
+        assert update.story.event_type is expected
+    assert len(rendered(cl, ticker)) == (1 if same else 2)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_similarity_retains_main_classification_and_confirmation(reverse: bool) -> None:
+    titles = ["Microsoft to buy Nvidia", "Microsoft to buy Nvidia rival AMD"]
+    if reverse:
+        titles.reverse()
+    emb = FixtureEmbedder.from_texts({title.lower(): [1.0, 0.0] for title in titles})
+    cl, clock = make(emb)
+    for i, title in enumerate(titles):
+        await feed(cl, clock, make_article(title, "NVDA", T0 + i * M, outlet=("reuters", "wsj")[i]))
+    [story] = cl.stories("NVDA")
+    assert story.event_type is EventType.MA_ACQUIRER
+    assert story.corroboration is Corroboration.CONFIRMED
+    assert story.headline == titles[0]
+    await cl.attach(
+        story.id,
+        [
+            make_article(
+                "Microsoft to acquire AMD backed by Nvidia", "NVDA", T0 + 2 * M, outlet="bloomberg"
+            )
+        ],
+    )
+    assert cl.stories("NVDA")[0].corroboration is Corroboration.CONFIRMED
 
 
 async def test_deal_type_is_per_ticker() -> None:
@@ -448,3 +721,561 @@ async def test_guidance_raise_and_cut_do_not_merge() -> None:
     for art in (up, down, same):
         await feed(cl, clock, art)
     assert members(cl, "MSFT") == [[up.id, same.id], [down.id]]
+
+
+# ------------------------------------------------------------ O-64(c): active vs passive deals
+ACTIVE = "Microsoft to acquire Activision for $69 billion"
+PASSIVE = "Activision agrees to be acquired by Microsoft"
+
+
+@pytest.mark.parametrize("order", [(ACTIVE, PASSIVE), (PASSIVE, ACTIVE)], ids=["active", "passive"])
+@pytest.mark.parametrize("priced", [False, True])
+async def test_active_and_passive_deal_headlines_merge(order: tuple[str, str], priced) -> None:
+    if priced:
+        order = tuple(title + " for $69 billion" if title == PASSIVE else title for title in order)
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    await feed(cl, clock, make_article(order[0], "MSFT"))
+    (up,) = await feed(cl, clock, make_article(order[1], "MSFT", T0 + M, outlet="cnbc"))
+    assert up.is_new and len(cl.stories("MSFT")) == 2
+    rows = rendered(cl, "MSFT")
+    assert len(rows) == (1 if priced else 2)
+    assert all(row.event_type is EventType.MA_ACQUIRER for row in rows)
+
+
+@pytest.mark.parametrize("priced", [False, True])
+async def test_active_and_passive_merge_keeps_per_ticker_roles(priced) -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    active = make_article("Microsoft to acquire Nvidia for $500 billion", ("MSFT", "NVDA"))
+    passive = make_article(
+        "Nvidia agrees to be acquired by Microsoft" + (" for $500 billion" if priced else ""),
+        ("MSFT", "NVDA"),
+        T0 + M,
+        outlet="cnbc",
+    )
+    await feed(cl, clock, active)
+    ups = await feed(cl, clock, passive)
+    assert [u.is_new for u in ups] == [True, True]
+    check_deal_roles(cl, "NVDA", priced)
+
+
+async def test_opposite_voice_cannot_extend_an_already_conflicting_story():
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    seed = "Microsoft to acquire Nvidia"
+    for i, title in enumerate((seed, seed + " for $40 billion", seed + " for $70 billion")):
+        await feed(cl, clock, make_article(title, at=T0 + i * M))
+    [ordinary] = cl.stories()
+    assert len(ordinary.article_ids) == 3
+    passive = make_article("Nvidia to be bought by Microsoft", at=T0 + 3 * M, outlet="bloomberg")
+    [update] = await feed(cl, clock, passive)
+    assert update.is_new
+
+
+async def test_passive_headline_for_another_target_stays_split() -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    await feed(cl, clock, make_article(ACTIVE, "MSFT"))
+    (up,) = await feed(
+        cl, clock, make_article("Zynga agrees to be acquired by Microsoft", "MSFT", T0 + M)
+    )
+    assert up.is_new and len(cl.stories("MSFT")) == 2
+
+
+@pytest.mark.parametrize(
+    "headline",
+    [
+        "Uber Rival Via Agrees to Be Acquired by Alphabet",
+        "Uber rival Via plans to be acquired by Alphabet",
+        "Uber rival Via expected to be acquired by Alphabet",
+        "Uber rival Via in talks to be acquired by Alphabet",
+        "Uber rival Via Transportation to be acquired by Alphabet",
+        "Alphabet to acquire Uber rival Via in a $2 billion deal",
+        "Alphabet to acquire Uber rival Via for an undisclosed sum",
+        "Alphabet to acquire Uber rival Via for more than $2 billion",
+        "Alphabet to acquire Uber rival Via for 40 euros a share",
+        "Alphabet to acquire Uber rival Via at 25 USD per share",
+        "Alphabet to acquire Uber rival Via for an undisclosed fee",
+        "Alphabet to acquire Uber rival Via with a mix of cash and stock",
+        "Alphabet to acquire Uber rival Via in an undisclosed deal",
+        "Alphabet to acquire Uber rival Via for cash and stock",
+        "Alphabet to acquire Uber rival Via, sources say",
+        "Alphabet to acquire Uber rival Via for $2 billion",
+        "Alphabet to acquire Uber rival Via",
+    ],
+)
+async def test_rival_descriptor_retains_main_split(headline: str) -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(
+        InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=FULL_ALIASES
+    )
+    await feed(cl, clock, make_article("Alphabet to buy Via", "GOOGL", T0))
+    (up,) = await feed(cl, clock, make_article(headline, "GOOGL", T0 + M))
+    assert up.is_new and up.story.event_type is EventType.MA_ACQUIRER
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "As Yet Undisclosed Financing",
+        "In House Funding",
+        "At Market Financing",
+        "In House Cash Reserves",
+        "At Market Stock Sales",
+    ],
+)
+async def test_financing_method_does_not_join_via(method: str) -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(
+        InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=FULL_ALIASES
+    )
+    await feed(cl, clock, make_article("Alphabet to buy Via", "GOOGL", T0))
+    title = f"Alphabet To Acquire TikTok Rival Via {method}"
+    (up,) = await feed(cl, clock, make_article(title, "GOOGL", T0 + M))
+    assert up.is_new and up.story.event_type is EventType.MA_ACQUIRER
+
+
+async def test_rival_name_starting_with_a_preposition_retains_main_split() -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(
+        InMemoryStore(),
+        HashingEmbedder(),
+        ClusteringSettings(),
+        clock,
+        aliases={"AMZN": ["Amazon"]},
+    )
+    await feed(cl, clock, make_article("Amazon to buy ABOUT YOU", "AMZN", T0))
+    (up,) = await feed(
+        cl, clock, make_article("Amazon to buy ASOS rival ABOUT YOU", "AMZN", T0 + M)
+    )
+    assert up.is_new and up.story.event_type is EventType.MA_ACQUIRER
+
+
+@pytest.mark.parametrize(
+    "connector",
+    [
+        "In",
+        "For",
+        "After",
+        "Via",
+        "After Plans For",
+        "About",
+        "Via Outside",
+        "Via New",
+        "Via Expected",
+        "Via Transportation Sector",
+    ],
+)
+async def test_unnamed_title_case_rivals_do_not_match(connector: str) -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    for i, headline in enumerate(
+        [
+            f"Microsoft To Acquire TikTok Rival {connector} Expansion Push",
+            f"Microsoft To Acquire Slack Competitor {connector} Enterprise Deal",
+        ]
+    ):
+        (up,) = await feed(cl, clock, make_article(headline, "MSFT", T0 + i * M))
+        assert up.is_new and up.story.event_type is EventType.MA_ACQUIRER
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("In Talks", "In Line"),
+        ("Expected", "Expected"),
+        ("Reportedly Set", "Reportedly Expected"),
+        ("After Talks", "After Plans"),
+    ],
+)
+async def test_passive_pair_keeps_legacy_match(first: str, second: str) -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(
+        InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=FULL_ALIASES
+    )
+    for i, headline in enumerate(
+        [
+            f"Uber Rival {first} To Be Acquired By Alphabet",
+            f"Spotify Competitor {second} To Be Bought By Alphabet",
+        ]
+    ):
+        (up,) = await feed(cl, clock, make_article(headline, "GOOGL", T0 + i * M))
+        assert up.is_new is (i == 0) and up.story.event_type is EventType.MA_ACQUIRER
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "headline",
+    [
+        "TikTok rival Triller agrees to be acquired by Microsoft",
+        "UPDATE 2-TikTok competitor Triller agrees to be acquired by Microsoft",
+        "Microsoft to acquire TikTok rival Triller",
+    ],
+)
+async def test_rival_descriptor_keeps_main_counterparty(headline: str, reverse: bool) -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    pair = ["Microsoft to acquire TikTok", headline]
+    if reverse:
+        pair.reverse()
+    for i, title in enumerate(pair):
+        (up,) = await feed(cl, clock, make_article(title, "MSFT", T0 + i * M))
+        assert up.is_new is (i == 0 or not headline.startswith("Microsoft"))
+        assert up.story.event_type is EventType.MA_ACQUIRER
+    (up,) = await feed(cl, clock, make_article("Microsoft to buy Triller", "MSFT", T0 + 2 * M))
+    assert up.is_new
+    assert len(cl.stories("MSFT")) == (2 if headline.startswith("Microsoft") else 3)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("other", ["EPS $0.62", "revenue $35 billion"])
+@pytest.mark.parametrize(
+    "phrase,eps_stories,revenue_stories",
+    [
+        ("strong sales drive $0.81 EPS", 2, 2),
+        ("EPS rose to $0.81 Revenue Beats Estimates", 2, 2),
+        ("revenue rose to $41 billion EPS misses estimates", 2, 2),
+        ("EPS was $0.81", 2, 2),
+        ("up from $0.48 in diluted EPS to $0.62", 1, 2),
+        ("up from $30 billion in sales to $35 billion", 2, 1),
+        ("revenue rose 20% from $30 billion to $36 billion", 2, 1),
+        ("EPS climbed 18.5% from $0.72 to $0.85", 2, 2),
+        ("revenue totals $41 billion", 2, 2),
+        ("$35 billion in revenue was $2 billion above estimates", 2, 1),
+        ("$0.62 in EPS was $0.12 above estimates", 1, 2),
+        ("higher EPS from $41 billion revenue this quarter", 2, 2),
+        ("higher sales from $0.81 EPS this quarter", 2, 2),
+        ("sales shortfall $4 billion", 2, 2),
+        ("EPS excludes $0.20", 2, 2),
+        ("revenue hit $41 billion", 2, 2),
+        ("sales drive $4 billion buyback", 2, 2),
+        ("higher sales lead to $0.81 EPS", 2, 2),
+        ("revenue growth lifts earnings to $0.81 a share", 2, 2),
+        ("improved sales lift $0.81 adjusted EPS", 2, 2),
+        ("sales gains drive $0.75 to $0.81 diluted EPS", 2, 2),
+        ("EPS growth accompanies $41 billion revenue", 2, 2),
+        ("EPS beat follows $41B in net sales", 2, 2),
+        ("revenue rose to $41 billion on EPS strength", 2, 2),
+        ("$41 billion in revenue and $0.81 a share", 2, 2),
+        ("EPS of $0.81 with a $35 billion buyback", 2, 1),
+        ("$0.62 in charges and $41 billion sales", 1, 2),
+        ("sales growth funds a $4 billion buyback", 2, 2),
+        ("a $3 billion charge", 2, 2),
+    ],
+)
+async def test_earnings_labels_attach_to_their_figure(
+    phrase, eps_stories, revenue_stories, other, reverse
+) -> None:
+    cl, clock = make()
+    titles = ["Nvidia Q3 earnings beat estimates as " + phrase, "Nvidia Q3 earnings: " + other]
+    if reverse:
+        titles.reverse()
+    for i, title in enumerate(titles):
+        (up,) = await feed(cl, clock, make_article(title, at=T0 + i * M))
+        assert up.story.event_type is EventType.EARNINGS
+    assert len(cl.stories()) == (eps_stories if other.startswith("EPS") else revenue_stories)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "phrase, other, stories",
+    [
+        ("revenue rose 20% from $30 billion to $36 billion", "revenue $42 billion", 2),
+        ("forecast EPS raised from $0.72-$0.75 to $0.85-$0.90", "EPS $1.10", 2),
+        ("forecast EPS raised from $0.72-$0.75 to $0.85-$0.90", "EPS $0.72", 1),
+        ("from $30 billion in sales to $0.85 EPS, the key numbers", "EPS $0.72", 2),
+        ("from $30 billion in sales to $0.85 EPS, the key numbers", "revenue $42 billion", 2),
+        ("$0.81 per share up from $0.72", "EPS $0.62", 2),
+        ("$35 billion revenue up from $30 billion", "revenue $30 billion", 1),
+        ("up from $0.72 in diluted EPS to $0.85", "EPS $0.72", 1),
+        ("up from $30 billion in sales to $35 billion", "revenue $30 billion", 1),
+        ("EPS rose from $0.72 to $0.85", "EPS $0.72", 1),
+        ("$35 billion in revenue was $2 billion above estimates", "revenue $2 billion", 1),
+        ("$0.62 in EPS was $0.12 above estimates", "EPS $0.12", 1),
+    ],
+)
+async def test_multiple_figures_keep_main_money_comparison(phrase, other, stories, reverse) -> None:
+    cl, clock = make()
+    titles = [f"Nvidia Q3 earnings: {phrase}", f"Nvidia Q3 earnings: {other}"]
+    if reverse:
+        titles.reverse()
+    for i, title in enumerate(titles):
+        await feed(cl, clock, make_article(title, at=T0 + i * M))
+    assert len(cl.stories()) == stories
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        (
+            "raises guidance: revenue rises from $30 billion to $35 billion",
+            "raises guidance: EPS $0.85",
+        ),
+        ("Q3 earnings: estimated EPS ranges from $0.72 to $0.85", "Q3 earnings: $0.72 EPS"),
+        ("Q3 earnings: estimated EPS ranges from $0.72 to $0.85", "Q3 earnings: $0.85 EPS"),
+        ("Q3 earnings: EPS raised from $0.72-$0.75 to $0.85-$0.90", "Q3 earnings: $0.85 EPS"),
+        ("Q3 earnings: EPS raised from $0.72-$0.75 to $0.85-$0.90", "Q3 earnings: $0.90 EPS"),
+    ],
+)
+async def test_matching_interval_and_guidance_reports(first, second, reverse) -> None:
+    cl, clock = make()
+    phrases = (second, first) if reverse else (first, second)
+    for i, phrase in enumerate(phrases):
+        await feed(cl, clock, make_article(f"Nvidia {phrase}", at=T0 + i * M))
+    assert len(cl.stories()) == (2 if first.startswith("raises guidance") else 1)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_unknown_earnings_money_keeps_main_semantic_match(reverse: bool) -> None:
+    titles = ["Nvidia Q3 earnings include a $2 billion charge", "Nvidia sets aside $2 billion"]
+    if reverse:
+        titles.reverse()
+    emb = FixtureEmbedder.from_texts(
+        {
+            titles[0].lower(): [1.0, 0.0],
+            titles[1].lower(): [0.7, math.sqrt(1 - 0.49)],
+        },
+        name="minilm",
+    )
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), emb, ClusteringSettings(), clock, aliases=ALIASES)
+    for i, title in enumerate(titles):
+        await feed(cl, clock, make_article(title, at=T0 + i * M))
+    assert len(cl.stories()) == 1
+
+
+@pytest.mark.parametrize("other", ["EPS $0.62", "revenue $21 billion"])
+async def test_following_metric_clause_does_not_steal_label(other: str) -> None:
+    cl, clock = make()
+    prefix = "Nvidia Q3 earnings: "
+    await feed(
+        cl, clock, make_article(prefix + "EPS rose to $0.81 Net Sales Rose to $35 Billion", "NVDA")
+    )
+    (up,) = await feed(cl, clock, make_article(prefix + other, "NVDA", T0 + M))
+    assert up.is_new
+
+
+@pytest.mark.parametrize(
+    "metric, explicit",
+    [
+        ("EPS climbs to $0.81 on sales growth", False),
+        ("earnings per share rose to $0.81 as revenue grew", False),
+        ("revenue rises to $35 billion on EPS beat", False),
+        ("EPS of $0.81", True),
+        ("$0.81 EPS", True),
+        ("revenue of $35 billion", True),
+        ("$0.81 a share on sales growth", False),
+        ("$0.81 adjusted EPS", True),
+        ("EPS rose from $0.52 to $0.81", False),
+        ("revenue climbed from $28 billion to $35 billion", False),
+    ],
+)
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_explicit_metric_wins_over_incidental_context(metric, explicit, conflict) -> None:
+    cl, clock = make()
+    prefix = "Nvidia Q3 earnings beat estimates as "
+    first = make_article(prefix + metric, "NVDA")
+    await feed(cl, clock, first)
+    if metric.startswith("revenue"):
+        other = "revenue $24 billion" if conflict else "EPS $0.81"
+    else:
+        other = "EPS $0.62" if conflict else "revenue $35 billion"
+    (up,) = await feed(cl, clock, make_article(prefix + other, "NVDA", T0 + M, outlet="cnbc"))
+    assert up.is_new
+    assert len(rendered(cl)) == (2 if conflict or not explicit else 1)
+
+
+@pytest.mark.parametrize(
+    "subject, expected",
+    [
+        ("Electronic Arts", EventType.TAKEOVER_TARGET),
+        ("Electronic Arts Inc.", EventType.TAKEOVER_TARGET),
+        ("EA", EventType.TAKEOVER_TARGET),
+        ("Electronic", EventType.TAKEOVER_TARGET),
+        ("Electronic Arts competitor Sega", EventType.TAKEOVER_TARGET),
+        ("Electronic Arts rival", EventType.TAKEOVER_TARGET),
+        ("FIFA", EventType.TAKEOVER_TARGET),
+    ],
+)
+@pytest.mark.parametrize(
+    "action", ["agrees to be taken private", "receives a $12B takeover bid from Silver Lake"]
+)
+async def test_configured_company_as_bid_subject(subject, expected, action) -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(
+        InMemoryStore(),
+        HashingEmbedder(),
+        ClusteringSettings(),
+        clock,
+        aliases={"EA": ["Electronic Arts Inc.", "FIFA"]},
+    )
+    (update,) = await feed(cl, clock, make_article(f"{subject} {action}", "EA"))
+    assert update.story.event_type is expected
+
+
+@pytest.mark.parametrize("priced", [False, True])
+async def test_updated_headline_refreshes_the_per_ticker_counterparty(priced) -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    url = "https://www.reuters.com/deal-1"
+    await feed(cl, clock, make_article("Zynga agrees to be acquired by Microsoft", "MSFT", url=url))
+    corrected = PASSIVE + (" for $69 billion" if priced else "")
+    await feed(cl, clock, make_article(corrected, "MSFT", url=url))
+    (up,) = await feed(cl, clock, make_article(ACTIVE, "MSFT", T0 + M, outlet="cnbc"))
+    assert up.is_new
+    assert len(rendered(cl, "MSFT")) == (1 if priced else 2)
+
+
+# ------------------------------------------------------------ O-64(d): EPS vs revenue
+async def test_eps_and_revenue_earnings_headlines_stay_one_story() -> None:
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    await feed(cl, clock, make_article("Nvidia Q3 earnings beat estimates, EPS $0.81", "NVDA"))
+    (up,) = await feed(
+        cl,
+        clock,
+        make_article(
+            "Nvidia Q3 earnings beat estimates, revenue $35.1 billion",
+            "NVDA",
+            T0 + M,
+            outlet="cnbc",
+        ),
+    )
+    assert up.is_new and len(cl.stories("NVDA")) == 2
+    assert len(rendered(cl)) == 1
+    (up,) = await feed(
+        cl,
+        clock,
+        make_article(
+            "Nvidia Q3 earnings beat estimates, EPS $0.62", "NVDA", T0 + 2 * M, outlet="wsj"
+        ),
+    )
+    assert up.is_new, "a different EPS figure is still a money conflict"
+
+
+@pytest.mark.parametrize(
+    "first, second, third",
+    [
+        ("revenue $35 billion", "EPS $0.81", "EPS $0.62"),
+        ("EPS $0.81", "revenue $35 billion", "revenue $21 billion"),
+    ],
+)
+async def test_cross_metric_merge_keeps_later_same_metric_conflict(first, second, third):
+    cl, clock = make()
+    for i, phrase in enumerate((first, second, third)):
+        article = make_article("Nvidia Q3 earnings: " + phrase, at=T0 + i * M)
+        (update,) = await feed(cl, clock, article)
+        assert update.is_new
+        if i == 1:
+            assert len(rendered(cl)) == 1
+    assert [len(s.article_ids) for s in cl.stories()] == [1, 1, 1]
+    assert len(rendered(cl)) == 3
+
+
+# ------------------------------------------------------------ review round 1, findings 5 and 6
+FULL_ALIASES = {
+    "MSFT": ["Microsoft", "Microsoft Corp"],
+    "NVDA": ["Nvidia", "NVIDIA Corp"],
+    "GOOGL": ["Alphabet", "Google"],
+}
+
+
+@pytest.mark.parametrize("priced", [False, True])
+async def test_deal_merges_when_the_other_watched_company_is_named_by_ticker(priced) -> None:
+    """ "Microsoft" in one headline and "MSFT" in the other are one acquirer: the NVDA side
+    (target) and the MSFT side (acquirer) each stay one story."""
+    clock = FakeClock(T0)
+    cl = Clusterer(
+        InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=FULL_ALIASES
+    )
+    active = make_article("Microsoft to acquire Nvidia for $500 billion", ("MSFT", "NVDA"))
+    passive = make_article(
+        "Nvidia agrees to be acquired by MSFT" + (" for $500 billion" if priced else ""),
+        ("MSFT", "NVDA"),
+        T0 + M,
+        outlet="cnbc",
+    )
+    await feed(cl, clock, active)
+    ups = await feed(cl, clock, passive)
+    assert [u.is_new for u in ups] == [True, True]
+    check_deal_roles(cl, "NVDA", priced)
+
+
+@pytest.mark.parametrize(
+    ("company", "other"),
+    [
+        ("Apple", "Tim Hortons"),
+        ("Apple", "iPhone"),
+        ("Nvidia", "Jensen Group"),
+        ("Microsoft", "Satya Holdings"),
+        ("Microsoft", "Azure Power"),
+        ("Amazon", "AWS"),
+        ("Google", "YouTube"),
+    ],
+)
+async def test_relevance_alias_is_not_a_deal_counterparty_synonym(company: str, other: str) -> None:
+    clock = FakeClock(T0)
+    aliases = {t.symbol: [t.company, *t.aliases] for t in DEFAULT_TICKERS}
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=aliases)
+    await feed(cl, clock, make_article(f"Oracle to acquire {company}", "ORCL"))
+    (up,) = await feed(cl, clock, make_article(f"Oracle to acquire {other}", "ORCL", T0 + M))
+    assert up.is_new and len(cl.stories("ORCL")) == 2
+
+
+@pytest.mark.parametrize("priced", [False, True])
+async def test_deal_merges_when_the_counterparty_has_two_names(priced) -> None:
+    """Google and Alphabet are one counterparty for MSFT, and one target story for GOOGL."""
+    clock = FakeClock(T0)
+    cl = Clusterer(
+        InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=FULL_ALIASES
+    )
+    a = make_article("Microsoft to acquire Google for $2 trillion", ("MSFT", "GOOGL"))
+    b = make_article(
+        "Alphabet agrees to be acquired by Microsoft" + (" for $2 trillion" if priced else ""),
+        ("MSFT", "GOOGL"),
+        T0 + M,
+        outlet="cnbc",
+    )
+    await feed(cl, clock, a)
+    ups = await feed(cl, clock, b)
+    assert [u.is_new for u in ups] == [True, True]
+    check_deal_roles(cl, "GOOGL", priced)
+    # a different target is still a different deal
+    (up,) = await feed(
+        cl, clock, make_article("Microsoft to acquire Zynga", "MSFT", T0 + 2 * M, outlet="wsj")
+    )
+    assert up.is_new
+
+
+async def test_eps_figure_before_a_comma_is_not_read_as_revenue() -> None:
+    """ "EPS of $0.81, revenue tops forecasts": the $0.81 is EPS, so the revenue headline of
+    the same report merges and a different EPS still splits."""
+    clock = FakeClock(T0)
+    cl = Clusterer(InMemoryStore(), HashingEmbedder(), ClusteringSettings(), clock, aliases=ALIASES)
+    first = "Nvidia Q3 earnings beat estimates, EPS of $0.81, revenue tops forecasts"
+    await feed(cl, clock, make_article(first, "NVDA"))
+    (up,) = await feed(
+        cl,
+        clock,
+        make_article(
+            "Nvidia Q3 earnings beat estimates, revenue $35.1 billion",
+            "NVDA",
+            T0 + M,
+            outlet="cnbc",
+        ),
+    )
+    assert up.is_new and len(cl.stories("NVDA")) == 2
+    assert len(rendered(cl)) == 1
+    (up,) = await feed(
+        cl,
+        clock,
+        make_article(
+            "Nvidia Q3 earnings beat estimates, EPS of $0.62, revenue tops forecasts",
+            "NVDA",
+            T0 + 2 * M,
+            outlet="wsj",
+        ),
+    )
+    assert up.is_new, "a different EPS figure is still a money conflict"

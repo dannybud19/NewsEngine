@@ -26,6 +26,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
+from newsengine.alerts.presentation import present_direction
 from newsengine.api.schemas import (
     AlertPage,
     DigestView,
@@ -113,7 +114,9 @@ async def alerts(
     )
     seqs = [a.seq for a in rows if a.seq is not None]
     nxt = max(seqs) if seqs and len(rows) >= limit else None
-    return AlertPage(items=rows, count=len(rows), next_after_seq=nxt)
+    return AlertPage(
+        items=[present_direction(r) for r in rows], count=len(rows), next_after_seq=nxt
+    )
 
 
 @router.get("/digest", response_model=DigestView)
@@ -126,7 +129,7 @@ async def latest_digest(request: Request) -> Digest:
     d = await _views(request).store.latest_digest()
     if d is None:
         raise HTTPException(status_code=404, detail="no digest delivered yet")
-    return d
+    return _views(request).engine.digest_builder.render(d)
 
 
 @router.get("/events", response_model=list[BusEvent])

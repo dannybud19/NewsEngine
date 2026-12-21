@@ -105,9 +105,12 @@ class AlertKind(StrEnum):
 
 
 class ReferenceType(StrEnum):
-    """What a % move is measured against [O-24]. One value in the MVP."""
+    """What a % move is measured against [O-24, O-76]. Pre-market and the regular session use
+    the previous regular close; after today's regular close (POST) moves are measured from
+    today's regular close."""
 
     PREV_REGULAR_CLOSE = "prev_regular_close"
+    SESSION_CLOSE = "session_close"
 
 
 class Confidence(StrEnum):
@@ -383,6 +386,9 @@ class Alert(_Mutable):
     Two reference prices [O-24, O-35]:
     - ``ref_price`` / ``reference_type`` / ``ref_time``: previous official regular-session close,
       required on every alert; ``move_pct`` is measured against it (ladder, market-wide).
+      After today's regular close it is today's close instead (``reference_type`` =
+      ``session_close``) and ``prev_close_price`` / ``move_prev_close_pct`` keep the day
+      move [O-76].
     - ``news_ref_price`` / ``news_ref_time``: the price when the story was first seen;
       ``move_since_news_pct`` is measured against it (the 1.5% early bar). Optional, because a
       price-only alert has no story.
@@ -401,6 +407,10 @@ class Alert(_Mutable):
     ref_price: Price
     reference_type: ReferenceType
     ref_time: UtcDatetime | None = None
+    # the previous regular close and the move against it, kept on every alert so an
+    # after-hours alert (measured from today's close) still shows the day move [O-76]
+    prev_close_price: Price | None = None
+    move_prev_close_pct: float | None = None
     # news-time reference [O-35]
     move_since_news_pct: float | None = None
     news_ref_price: Price | None = None
@@ -498,6 +508,13 @@ class DigestItem(_Frozen):
     priority: int = 0
 
 
+class PairedDigestItem(DigestItem):
+    """Rendered only. The first URL and move remain the primary ones."""
+
+    urls: tuple[str, str]
+    moves_pct: tuple[float | None, float | None]
+
+
 class Digest(_Mutable):
     id: str
     created_at: UtcDatetime
@@ -505,7 +522,7 @@ class Digest(_Mutable):
     window_to: UtcDatetime
     reason: DigestReason
     alert_ids: list[str] = Field(default_factory=list)
-    items: list[DigestItem] = Field(default_factory=list)
+    items: list[DigestItem | PairedDigestItem] = Field(default_factory=list)
     tickers: list[str] = Field(default_factory=list)
     expire_at: UtcDatetime | None = None  # 12 months (ARCH 14.4)
 

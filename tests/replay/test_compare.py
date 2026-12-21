@@ -36,6 +36,14 @@ async def test_trigger_4_vs_3(tmp_path: Path) -> None:
     b, t = table.rows[0].metrics, table.rows[1].metrics
     assert t.interrupts >= b.interrupts
     assert b.recall == 1.0 and b.precision == 1.0 and b.duplicate_rate == 0.0
+    # O-71(f): keep both interrupts at 3%, listing AAPL only once.
+    assert t.duplicate_rate == 0.0 and t.interrupts == b.interrupts + 1
+    trial_rows = tmp_path / "trial" / "fixture-day" / "alerts.jsonl"
+    rows = [json.loads(line) for line in trial_rows.read_text().splitlines()]
+    [group] = [a for a in rows if a["kind"] == "market_wide"]
+    [apple] = [a for a in rows if a["tickers"] == ["AAPL"]]
+    assert group["tier"] == apple["tier"] == "interrupt"
+    assert group["members"] == ["MSFT", "GOOGL"] and apple["ladder_level"] == 4
     assert table.changed == {"price.trigger_pct": (4.0, 3.0)}
     text = table.render()
     for col in ("recall", "precision", "alerts/day", "dup rate", "Claude calls", "replay misses"):

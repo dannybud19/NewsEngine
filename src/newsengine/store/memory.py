@@ -7,7 +7,7 @@ Everything handed in or out is deep-copied, like a real database round trip.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -26,7 +26,14 @@ from newsengine.models import (
     Tier,
     check_provider_key,
 )
-from newsengine.store.base import AGE_FIELD, FOREVER_FIELDS, TICK_TTL_DAYS, TIER_FIELD
+from newsengine.store.base import (
+    AGE_FIELD,
+    FOREVER_FIELDS,
+    TICK_TTL_DAYS,
+    TIER_FIELD,
+    AlertKeyConflict,
+)
+from newsengine.store.ingest import FUTURE_REJECTS_KEY
 from newsengine.store.vectors import rank_by_cosine
 
 MEMBER_JOINED = "member joined "  # trace line of a market-wide alert (scoring.gates)
@@ -185,22 +192,31 @@ class InMemoryStore:
         return [_copy(s) for s in found[: max(limit, 0)]]
 
     # ------------------------------------------------------------ alerts and digests
-    async def add_alert(self, a: Alert) -> bool:
-        return self._add_alert(a, own=False)
+    async def add_alert(self, a: Alert, *, persist: Callable[[Alert], None] | None = None) -> bool:
+        """A new alert. Refused when its dedupe key is taken, by a row held here or by one
+        that is no longer held (evicted, or older than the hot window at start-up). The gates
+        derive the id from the key, so a retired key is refused whatever the id."""
+        if a.dedupe_key in self._retired_keys:
+            return False
+        return self._add_alert(a, own=False, persist=persist)
 
-    def _add_alert(self, a: Alert, *, own: bool) -> bool:
+    def _add_alert(
+        self, a: Alert, *, own: bool, persist: Callable[[Alert], None] | None = None
+    ) -> bool:
         """``own``: the caller made ``a`` for this store and keeps no reference to it, so
-        it is stored as it is (the copy is most of the cost of loading a large cache)."""
+        it is stored as it is (the copy is most of the cost of loading a large cache).
+        Keep the accepted hot row even if the outbox write (``persist``) fails, as on the
+        live path. A row coming back may take over its own retired key."""
         key = a.dedupe_key
         if key in self._alert_keys or a.id in self._alerts:
             return False
-        retired = self._retired_keys.get(key)
-        if retired is not None and retired != a.id:
+        if self._retired_keys.get(key, a.id) != a.id:
             return False
-        # an evicted row coming back (read back from Mongo) takes its key over again
         self._retired_keys.pop(key, None)
         self._alerts[a.id] = a if own else _copy(a)
         self._alert_keys[key] = a.id
+        if persist is not None:
+            persist(a)
         return True
 
     def alert_by_id(self, alert_id: str) -> Alert | None:
@@ -208,17 +224,26 @@ class InMemoryStore:
         row = self._alerts.get(alert_id)
         return _copy(row) if row is not None else None
 
-    async def restore_alert(self, a: Alert, *, own: bool = False) -> bool:
+    async def restore_alert(
+        self, a: Alert, *, own: bool = False, persist: Callable[[Alert], None] | None = None
+    ) -> bool:
         """Combine restart copies by ID. Keep the newest content and earliest delivery
         per channel, including marks missing from a subsequent reason patch [O-67].
 
         Copies of one alert can disagree without one being newer (an outbox row written
         before members joined in the same poll, the cache row after). What any copy says
-        was delivered stays: the members and their dated joins are the union [O-77]."""
+        was delivered stays: the members and their dated joins are the union [O-77].
+
+        A row put back (read from Mongo, the event log, a snapshot or the outbox) may take
+        over its own retired key, unlike ``add_alert``. ``persist`` runs only when the row
+        is new here."""
         current = self._alerts.get(a.id)
         if current is None:
-            return self._add_alert(a, own=own)
-        newer, older = (a, current) if a.updated_at > current.updated_at else (current, a)
+            return self._add_alert(a, own=own, persist=persist)
+        # Mongo keeps milliseconds: a copy newer by less than that is the same version, and
+        # the copy already held stays (its precision included).
+        later = a.updated_at - current.updated_at >= timedelta(milliseconds=1)
+        newer, older = (a, current) if later else (current, a)
         joined = self._join_copies(newer, older)
         if joined is not None:
             self._merge_delivery(joined, a)
@@ -258,19 +283,33 @@ class InMemoryStore:
         for channel, stamp in other.delivered.items():
             target.delivered[channel] = min(stamp, target.delivered.get(channel, stamp))
 
-    async def update_alert(self, a: Alert) -> None:
+    def retire_alert_key(self, key: str, alert_id: str) -> None:
+        """Remember the dedupe key of an alert row that is not kept here (older than the hot
+        window), exactly as if it had been evicted: a second alert with that key is refused,
+        the row itself may still come back. A key a live row holds is left alone."""
+        if key not in self._alert_keys:
+            self._retired_keys.setdefault(key, alert_id)
+
+    async def update_alert(
+        self, a: Alert, *, persist: Callable[[Alert], None] | None = None
+    ) -> None:
         old = self._alerts.get(a.id)
         if old is None:
             raise KeyError(f"unknown alert {a.id!r}")
         new_key = a.dedupe_key
-        owner = self._alert_keys.get(new_key)
+        owner = self._alert_keys.get(new_key, self._retired_keys.get(new_key))
         if owner is not None and owner != a.id:
-            raise ValueError(f"dedupe key {new_key!r} already belongs to alert {owner!r}")
-        del self._alert_keys[old.dedupe_key]
+            raise AlertKeyConflict(f"dedupe key {new_key!r} already belongs to alert {owner!r}")
         stored = _copy(a)
         self._merge_delivery(stored, old)
+        del self._alert_keys[old.dedupe_key]
+        if old.dedupe_key != new_key:
+            self.retire_alert_key(old.dedupe_key, a.id)
+        self._retired_keys.pop(new_key, None)
         self._alerts[a.id] = stored
         self._alert_keys[new_key] = a.id
+        if persist is not None:
+            persist(stored)
 
     async def alerts(
         self,
@@ -308,6 +347,12 @@ class InMemoryStore:
         return _copy(d)
 
     # ------------------------------------------------------------ ingest state
+    def cached_rejects(self) -> IngestState | None:
+        return self._ingest.get(FUTURE_REJECTS_KEY)
+
+    def queue_rejects(self, state: IngestState) -> None:
+        self._ingest[state.key] = state
+
     async def get_ingest_state(self, key: str) -> IngestState | None:
         return self._ingest.get(key)
 
@@ -322,6 +367,9 @@ class InMemoryStore:
         to_tier: int,
         older_than: datetime,
         unset_fields: Sequence[str],
+        *,
+        skip_alerted: bool = False,
+        non_alerted_fields: Sequence[str] = (),
     ) -> int:
         """Like Mongo ``update_many({tier: from, age < older_than}, {$unset, $set: {tier}})``.
         Unset fields go back to their model default. Forever fields are refused [D-12]."""
@@ -332,11 +380,19 @@ class InMemoryStore:
             "alerts": Alert,
         }
         model = models[kind]
-        forbidden = FOREVER_FIELDS[kind].intersection(unset_fields)
+        fields = [*unset_fields, *non_alerted_fields]
+        forbidden = FOREVER_FIELDS[kind].intersection(fields)
         if forbidden:
             raise ValueError(f"{kind}: {sorted(forbidden)} are kept forever and cannot be unset")
+        if (skip_alerted or non_alerted_fields) and kind != "stories":
+            raise ValueError("skip_alerted only applies to stories")
+        alerted = (
+            {a.story_id for a in self._alerts.values()}
+            if skip_alerted or non_alerted_fields
+            else set()
+        )
         resets: dict[str, Any] = {}
-        for name in unset_fields:
+        for name in fields:
             field = model.model_fields.get(name)
             if field is None:
                 raise ValueError(f"{kind} has no field {name!r}")
@@ -349,8 +405,13 @@ class InMemoryStore:
         for doc_id, doc in coll.items():
             if getattr(doc, tier_field) != from_tier or getattr(doc, age_field) >= older_than:
                 continue
+            if skip_alerted and doc_id in alerted:
+                continue  # an alerted story keeps its detail until the unconditional step
             data = doc.model_dump()
-            data.update(resets)
+            if doc_id in alerted:
+                data.update({name: resets[name] for name in unset_fields})
+            else:
+                data.update(resets)
             data[tier_field] = to_tier
             updated[doc_id] = model.model_validate(data)  # raises if the result is invalid
         for doc_id, new in updated.items():

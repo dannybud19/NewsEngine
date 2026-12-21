@@ -30,3 +30,5 @@ Resume point for every check-in. Newest status at the top of the log.
 - 11:55 UK: P9b (#23) approved after 2 rounds and merged. Core MVP complete. Hardening started: H1 alert quality and H2 runtime/ops in parallel; consultant full-system review.
 - 11:40 UK: Danny paused the run. Check-ins stopped; H1 and H2 told to stop at a clean checkpoint. Resume from docs/HANDOFF.md.
 - 19:25 UK: Danny resumed. H1 (#26) and H2 (#25) builders continuing remaining items; check-ins restarted.
+- 21 Dec 09:00 UK: Danny resumed and left for a flight ("keep building"). Devin had left PR #26 and #25 in a runaway review loop (14 and 11 rounds, +10.7k and +8k lines). Triage in fresh clones: H1 all 8 items done, no normal-operation bugs; H2 all 10 items done, one real blocker (fixture state dirs gitignored, make check failed on a clean clone), fixed. Devin's "D-24 owner ruling" (never made by Danny) relabelled O-77 and flagged.
+- 21 Dec ~10:00 UK: H1 (#26) approved by a scoped final review (parity with main in normal operation; only O-71(f) changes a push) and merged. H2 under scoped final review; it conflicts with H1 in 9 files and will be merged with main next.

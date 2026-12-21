@@ -27,6 +27,37 @@ Paste `docs/devin/PROMPT.md` into a new Devin session. It is self-contained.
 
 O-71(f) market-wide member double alert; O-76 after-hours measured from today's close; O-64(c) active/passive deal headlines merge; O-64(d) EPS vs revenue not split; O-60(a) remember future-dated rejects; O-60(b) EDGAR limiter per request; dedupe keys survive restart; O-74 T3 rule only if no forever field is dropped.
 
+O-71(f) keeps every member in the stored group for cooldowns and restarts. A live group omits a peer whose individual push already covered that crossing in the same session, direction and arm. Only an individual `alert` event proves delivery. If its event history is unavailable after restart, the group keeps that peer. The crossing comparison handles a restart that loses the closing print when both closing prices were equal. An individual push can also arrive after the group, later in the same poll or in a later poll. The group still names that peer because waiting would delay the group and the individual push could fail. At wake only a selected digest item can cover the step. A shortened list explains the count, for example `Market-wide move (3 movers, 2 shown separately): MSFT +3.5%`. A company headline keeps its percentage even if another row replaces the group.
+
+O-76 uses the previous close when no closing print is available. Losing the print at restart preserves the recovered ladder. A recovered group accepts a previous-close join when its leader also fell back. The digest uses the fallback observation even when its magnitude is smaller. If the event log is the only recovery source, it can still show the original sign until a new observation arrives. A same-rung change of reference alone emits no update.
+
+O-64(c,d) pairs reports only within the same rendered digest or wake list. The stored stories, alerts, delivery stamps and digest rows retain each report's own evidence, tier and move. A pair shows both links and their moves under one ticker. Microsoft remains the acquirer and Nvidia the target in both voices. A report on its own keeps its original entry, including after a wake or restart.
+
+Deal pairing requires clear buyer and target roles and matching numeric terms across title and snippet. Only date-context years are ignored. A second figure, even a repeat, or a one-sided numeric price keeps the rows separate. Missing article evidence also leaves both rows visible.
+
+Earnings pairing requires one directly labelled EPS figure and one revenue figure with compatible periods and direction. The renderer checks that the articles were published within the configured maximum story window of each other. A lone pair can omit a quarter. With competing reports, the renderer checks each explicit fiscal quarter independently, so a Q2 report can appear beside a combined Q3 entry.
+
+The SQLite file with suffix `.recovery` holds offline dedupe keys, group copies and future-URL rejects. One background worker opens, reads, maintains and closes this file independently of the alert outbox and event log. A separate task looks up older alerts for active stories in Mongo. Polls use the state currently in memory. Until recovery succeeds, a key or group available only from those reads has no effect. A late group cannot replace a newer live observation for the same member.
+
+The news poller remembers rejected URLs immediately. A direct Mongo poller loads earlier sightings in the background. The writer merges delayed reads with new sightings and keeps the latest cumulative cursor while a write is pending. Shutdown drains the ordinary outbox without joining recovery tasks. Stopping before a save completes can lose sightings or leave offline dedupe keys for Mongo to rebuild. An explicit store flush waits for recovery work in maintenance and tests.
+
+As on main, a SQLite outbox failure can leave an attempted alert or group update in memory. The ladder, story and hourly budget retain that attempt. A failed initial or composition write can therefore skip a push. Retrying that push can consume the slot needed for a later delivery after restart. A duplicate key refusal still drops the candidate before it enters the budget.
+
+### Alert-quality follow-ups from baseline comparisons
+
+- Both main and H1 can show two individual wake rows after a restart. A deferred 4.5% product story returns to flat and reaches 7.5% in the same direction. Recovery restores the higher rung on the original arm. When the story ages out of the 60-minute attachment window the unchanged price can produce a separate 7.5% price-only row.
+- A deferred -4.5% story that reverses to +5.5% within one arm has the correct sign in alert views. As on main there is no same-rung update event. Losing both the snapshot and store brings back -4.5% from the event log alone.
+- Conflicting prices written entirely in words can appear as one digest story. This grouping has no effect on confirmation or pushes.
+- Investigate a failed sequence save after delivery. Fail the update recording Apple's sequence after its 15:03 push, flush and restart without a snapshot. Both main and H1 can repeat Apple in the 15:06 group because the stored sequence is null even though the event log contains the push. Both signs reproduce at the 4% trigger.
+- Decide how to surface company news arriving after a market-wide push. During work hours the existing group can absorb even a confirmed takeover without showing its headline in a push or digest. When the CEO story arrives while the group is forming, watchlist order can decide whether it interrupts.
+- With a 7% quiet-hours breakthrough, an Apple headline attached to a deferred 4.5% group can push at 7.5% and supersede the whole group, including Microsoft and Nvidia, in the wake digest.
+- Check takeover wording where one source gives both the total and a per-share price, or rounds the valuation. A $500 billion headline and a snippet with $500 billion and $200 a share stay separate under the conservative price check.
+- Investigate false NVDA takeover interrupts on chip or share purchase lists, two bids for Nvidia's networking division, and two headlines about Microsoft buying an Nvidia chip supplier. The existing classifier and singleton match can confirm a takeover of Nvidia even at flat prices.
+- Check deal conflicts before enrichment attaches an article. A Microsoft $40 billion Nvidia bid and an Apple $70 billion bid can confirm one story through the enrichment callback.
+- Distinguish current EPS from comparisons. A matching prior-year EPS or shared revenue can confirm stories with conflicting current EPS.
+- Revisit the ordinary earnings splits for "total revenue was $35 billion", "EPS $0.81 for the quarter" and "EPS $0.81, revenue misses estimates". An EPS rise from $0.62 to $0.81 paired with revenue also stays split. Check adjusted EPS in longer clauses separately from direct "$0.81 adjusted EPS".
+- Check explicit "net sales" and "earnings per share" wording alongside those direct EPS and revenue forms.
+
 ## H2 scope (runtime and ops)
 
 API serves immediately while Mongo connects in background; `make check` back under 60 s (was 6m40s); O-72 (h) to (n); O-64(e) `make install`; O-71(g) `summaries.jsonl`; `/health` shows embedder, summariser breaker and fallback count, spend; Docker `ML=1` or loud warning; `host.docker.internal` docs; prune old recordings; EDGAR blocked with a clear message if `SEC_USER_AGENT` is the placeholder.

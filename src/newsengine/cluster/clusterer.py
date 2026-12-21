@@ -56,6 +56,7 @@ from newsengine.models import (
     StoryStatus,
     ny_date,
     sha1_hex,
+    url_key_for,
 )
 from newsengine.news.outlets import ROUNDUP_FLAG, corroboration, count_outlets, is_primary
 from newsengine.store.base import Store
@@ -171,6 +172,10 @@ class Clusterer:
     def roundup_bucket(self, day: date) -> list[str]:
         """Article ids routed to the roundup bucket for one New York day."""
         return list(self._roundups.get(day, []))
+
+    def article_for_url(self, url: str) -> Article | None:
+        """Read-only access to the already loaded headline and snippet for a digest link."""
+        return self._articles.get(url_key_for(url))
 
     def stories(self, ticker: str | None = None) -> list[Story]:
         """Stories held in memory (copies), oldest first."""

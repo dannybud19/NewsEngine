@@ -348,3 +348,59 @@ async def test_state_dir_does_not_prune_repository_recordings(
     await clock.run_until(clock.now() + timedelta(minutes=1))
     await eng.stop()
     assert all(path.is_file() and path.read_bytes() == b"owner recording" for path in files)
+
+
+# ------------------------------------------------------------ O-74: the T3 rule
+def _backend(name: str, clock: FakeClock) -> Any:
+    if name == "memory":
+        return InMemoryStore()
+    remote = MongoStore("mongodb://fake", "newsengine", client_factory=FakeMongo())
+    if name == "mongo_fake":
+        return remote
+    return DurableStore(remote, InMemoryStore(), LocalDB(":memory:"), clock)
+
+
+@pytest.mark.parametrize("backend", ["memory", "mongo_fake", "durable"])
+async def test_non_alerted_story_drops_summary_at_t3(backend: str) -> None:
+    """O-74 / ARCH 15: at T3 (92 days) a story without an alert row loses its Claude summary;
+    an alerted one keeps it until T4 (183 days). "Alerted" comes from the alert rows.
+    URL, headline and one_line survive for both."""
+    clock = FakeClock(T0)
+    store = _backend(backend, clock)
+    await store.init()
+    await store.upsert_story(story(1, T0))  # alert al1 points at s1
+    await store.upsert_story(story(2, T0))  # never alerted
+    await store.add_alert(alert(1, T0))
+    assert (await store.get_story("s1")).alerted_tier is None  # never set: not the source
+    j = job(store, clock)
+
+    async def rows() -> dict[str, Any]:
+        src = store
+        if backend == "durable":
+            await store.drain()
+            src = store.remote  # what Mongo holds once the outbox drained
+        return {i: await src.get_story(i) for i in ("s1", "s2")}
+
+    for day, tier, alerted_summary, plain_summary in (
+        (91, 2, "summary", "summary"),
+        (93, 3, "summary", None),
+        (184, 4, None, None),
+    ):
+        clock.advance((T0 + timedelta(days=day) - clock.now()).total_seconds())
+        await j.run(clock.now())
+        got = await rows()
+        assert {s.tier for s in got.values()} == {tier}, day
+        assert got["s1"].summary == alerted_summary, day
+        assert got["s2"].summary == plain_summary, day
+        for s in got.values():
+            assert s.headline and s.one_line == "one line" and s.sources[0].url
+            if tier >= 3:
+                assert s.weighted_outlets_30m == Story.model_fields["weighted_outlets_30m"].default
+
+
+async def test_skip_alerted_is_for_stories_only() -> None:
+    store = InMemoryStore()
+    with pytest.raises(ValueError, match="skip_alerted"):
+        await store.compact("articles", 2, 3, T0, [], skip_alerted=True)
+    with pytest.raises(ValueError, match="skip_alerted"):
+        check_compact("alerts", [], skip_alerted=True)

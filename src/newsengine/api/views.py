@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from newsengine.alerts.composer import SESSION_SHORT
+from newsengine.alerts.presentation import present_direction
 from newsengine.api.schemas import DigestView, StoryView, TickerDetail, TickerView
 from newsengine.digest.builder import DigestBuilder
 from newsengine.models import (
@@ -150,7 +151,7 @@ class Views:
         rows = [a for a in rows if a.tier is not Tier.AMBIENT]
         if not rows:
             return None
-        return max(rows, key=lambda a: (a.updated_at, a.created_at, a.id))
+        return present_direction(max(rows, key=lambda a: (a.updated_at, a.created_at, a.id)))
 
     async def ticker_detail(self, sym: str, now: datetime | None = None) -> TickerDetail | None:
         now = now or self.clock.now()
@@ -178,7 +179,14 @@ class Views:
         """Built on demand from stored digest rows; stamps nothing, never calls Claude. An
         empty digest says why, so an empty list is never a silent mystery."""
         now = now or self.clock.now()
-        builder = DigestBuilder(self.store, self.engine.quiet, self.settings)
+        builder = self.engine.digest_builder
+        if self.store is not self.engine.store:  # local reads until startup completes [D-02]
+            builder = DigestBuilder(
+                self.store,
+                self.engine.quiet,
+                self.settings,
+                article_for_url=self.engine.clusterer.article_for_url,
+            )
         d = await builder.preview(since, now)
         note = None
         if not d.items:

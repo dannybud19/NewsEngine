@@ -213,7 +213,15 @@ class Backfiller:
         rearm = eng.gates.rearm
         for sym in eng.symbols:
             st = states[sym]
-            if self._pending.get(sym) and (st.move_day is None or abs(st.move_day) < rearm):
+            held = self._pending.get(sym)
+            if held and (
+                st.move_day is None
+                or abs(st.move_day) < rearm
+                or any(
+                    c.reference_type != st.reference_type or c.session_day != st.session_day
+                    for c, _ in held.values()
+                )
+            ):
                 await self._file(sym)  # the move ended inside the gap: file it now
             await eng.gates.observe_persist(sym, st, t, self.store)
         for sym in sorted({q.ticker for q in quotes}):
@@ -294,6 +302,7 @@ class Backfiller:
                 ongoing = (
                     end.move_day is not None
                     and end.session_day == c.session_day
+                    and end.reference_type == c.reference_type
                     and direction_of(end.move_day) == c.direction
                     and abs(end.move_day) >= level
                 )

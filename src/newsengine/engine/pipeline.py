@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+from collections import deque
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
@@ -46,6 +47,7 @@ import httpx
 
 from newsengine import __version__
 from newsengine.alerts.composer import AlertComposer, PriceStateLike
+from newsengine.alerts.presentation import original_alert, present_event
 from newsengine.bus.bus import EventBus
 from newsengine.bus.log import EventLog, MemoryEventLog, SqliteEventLog
 from newsengine.clock import Clock
@@ -103,6 +105,7 @@ from newsengine.scoring.score import judge
 from newsengine.scoring.split_guard import SplitGuard
 from newsengine.store.base import Store
 from newsengine.store.durable import DurableStore
+from newsengine.store.ingest import FUTURE_REJECTS_KEY
 from newsengine.store.memory import InMemoryStore
 from newsengine.store.snapshot import SNAPSHOT_FILE, Snapshot
 from newsengine.summarise.base import Summariser
@@ -247,7 +250,8 @@ class Engine:
             limiters={
                 p.name: providers.limiters[p.name]
                 for p in providers.primaries
-                if p.name in providers.limiters
+                # EDGAR acquires its limiter per HTTP request inside the adapter [O-60(b)]
+                if p.name in providers.limiters and p.name != "edgar"
             },
             seed=settings.app.seed,
         )
@@ -273,7 +277,13 @@ class Engine:
             companies=companies,
             max_articles=settings.summariser.max_articles,
         )
-        self.digest_builder = DigestBuilder(store, self.quiet, settings, gates=self.gates)
+        self.digest_builder = DigestBuilder(
+            store,
+            self.quiet,
+            settings,
+            gates=self.gates,
+            article_for_url=self.clusterer.article_for_url,
+        )
         self.enrichment: EnrichmentTrigger | None = None
         if providers.enricher is not None:
             enricher = LimitedEnricher(
@@ -305,6 +315,8 @@ class Engine:
         # set once live polling stopped waiting: the frozen gap is retried in the background
         self._catchup_gap: tuple[datetime, datetime] | None = None
         self._fingerprints: dict[str, tuple[Any, ...]] = {}
+        self._individual_pushes: deque[Alert] = deque(maxlen=REHYDRATE_EVENTS)
+        self._recovered_group_times: dict[str, datetime] = {}
         self._fsp_at: dict[str, datetime] = {}  # story id -> first_seen its price belongs to
         self._stale: dict[str, bool] = {}
         # Tickers whose first live quote is still to be judged: no source knew their
@@ -435,7 +447,9 @@ class Engine:
             await self.store.init_local()
         else:
             await self.store.init()
+        self.news_poller.start_reject_load()
         if data is not None:
+            await self._restore_rejects(data)
             await self._restore_prices(data)
         await self._rehydrate_alerts(self.read_store)
 
@@ -682,6 +696,9 @@ class Engine:
 
     async def stop(self) -> None:
         await self.supervisor.stop()
+        if isinstance(self.store, DurableStore):
+            # Final drain can change mode after we join the bus tasks below.
+            self.store.on_status = None
         for t in list(self._bg):
             t.cancel()
         await asyncio.gather(*self._bg, return_exceptions=True)
@@ -706,6 +723,10 @@ class Engine:
         keys = [f"news:{p.name}" for p in [*self.providers.primaries, *self.providers.media]]
         keys += [PRICE_WATERMARK_KEY, "gates:arms"]
         ingest = []
+        if not isinstance(self.store, DurableStore):
+            rejects = self.news_poller.reject_snapshot()
+            if rejects is not None:
+                ingest.append(rejects.model_dump(mode="json"))
         for k in keys:
             st = await self.store.get_ingest_state(k)
             if st is not None:
@@ -754,21 +775,36 @@ class Engine:
             if current is None or current.as_of < price.as_of:
                 await store.set_latest(price)
 
+    async def _restore_rejects(self, data: dict[str, Any]) -> None:
+        """Rejected future URLs go to the poller's memory at once [O-60(a)]."""
+        for raw in data.get("ingest") or []:
+            st = IngestState.model_validate(raw)
+            if st.key == FUTURE_REJECTS_KEY:
+                await self.news_poller.restore_rejects(st)
+
     async def _restore_ingest(self, data: dict[str, Any]) -> None:
-        """Fill only missing keys locally once remote watermarks are known."""
+        """Fill only missing keys locally once remote watermarks are known. Rejected future
+        URLs were restored at start (``_restore_rejects``) and are not an ingest row."""
         store = self.read_store
         for raw in data.get("ingest") or []:
             st = IngestState.model_validate(raw)
+            if st.key == FUTURE_REJECTS_KEY:
+                continue
             if await store.get_ingest_state(st.key) is None:
                 await store.set_ingest_state(st)
 
-    async def _rehydrate_alerts(self, store: Store) -> None:
-        """Expose log and snapshot alerts locally before Mongo reconciliation [O-38, O-41]."""
+    async def _rehydrate_alerts(self, store: Store | None = None) -> None:
+        """Expose log and snapshot alerts locally before Mongo reconciliation [O-38, O-41].
+        ``store`` defaults to the engine's store (an explicit reload)."""
+        if store is None:
+            store = self.store
         found: dict[str, Alert] = {}
         first_seq: dict[str, int] = {}
         digested: dict[str, datetime] = {}
         last = self.event_log.last_seq()
         events = await self.event_log.since(max(0, last - REHYDRATE_EVENTS)) if last else []
+        self._individual_pushes.clear()
+        self._recovered_group_times.clear()
         for ev in events or []:
             if ev.type == "digest":
                 try:
@@ -780,17 +816,30 @@ class Engine:
             if ev.type not in ALERT_EVENT_TYPES:
                 continue
             try:
-                a = Alert.model_validate(ev.payload)
+                a = original_alert(Alert.model_validate(ev.payload))
             except ValueError:
                 continue
             first_seq.setdefault(a.id, ev.seq)
+            if ev.type == "alert" and a.kind is AlertKind.MARKET_WIDE:
+                # Mongo truncates the stored group to milliseconds. Use its
+                # original push time for comparison with full-precision peers.
+                self._recovered_group_times[a.id] = a.created_at
+            self._record_push(ev.type, a)
             found[a.id] = a
-        restore = store.restore_alert if isinstance(store, InMemoryStore) else store.add_alert
+        for a in [*self.gates.alerts.values(), *self.gates.story_alerts.values()]:
+            # A same-rung observation can advance to the next session
+            # without publishing a new event. Keep the newer snapshot.
+            if a.id not in found or a.updated_at > found[a.id].updated_at:
+                found[a.id] = a.model_copy(deep=True)
+        rows = list(found.values())
+        if isinstance(store, InMemoryStore):
+            # Copies of one alert are joined there: members only one copy has stay [O-77].
+            rows += [*self.gates.alerts.values(), *self.gates.story_alerts.values()]
         added = 0
-        for a in [*found.values(), *self.gates.alerts.values(), *self.gates.story_alerts.values()]:
+        for a in rows:
             if a.seq is None and a.id in first_seq:
                 a = a.model_copy(update={"seq": first_seq[a.id]})
-            if await restore(a):
+            if await store.restore_alert(a):
                 added += 1
         # Older logs may be the only local evidence of a digest after a crash.
         if isinstance(store, InMemoryStore):
@@ -1042,7 +1091,14 @@ class Engine:
                 )
             self._pending.discard(sym)
 
+    def _recover_groups(self) -> None:
+        if isinstance(self.store, DurableStore) and self.store.recovered_groups:
+            for group in self.store.recovered_groups:
+                self.gates.recover_group(group)
+            self.store.recovered_groups.clear()
+
     def observe_all(self, now: datetime) -> dict[str, PriceState]:
+        self._recover_groups()
         self._states = {sym: self.book.state(sym, now) for sym in self.symbols}
         return self._states
 
@@ -1064,15 +1120,20 @@ class Engine:
         while True:
             now = self.clock.now()
             if not self.netgate.offline:
-                async with self._lock:
-                    await self.process_catch_up()
-                    if not self.catch_up_blocking:  # gap news is backfill, never live
-                        now = self.clock.now()
-                        async with self.netgate.cycle():
-                            articles = await self.news_poller.tick(now)
-                        await self.on_news(articles, now)
-                if self.enrichment is not None:
-                    self.enrichment.schedule_rechecks(now)
+                rejects = None
+                try:
+                    async with self._lock:
+                        await self.process_catch_up()
+                        if not self.catch_up_blocking:  # gap news is backfill, never live
+                            now = self.clock.now()
+                            async with self.netgate.cycle():
+                                articles, rejects = await self.news_poller.poll(now)
+                            await self.on_news(articles, now)
+                    if self.enrichment is not None:
+                        self.enrichment.schedule_rechecks(now)
+                finally:
+                    # Save outside the lock even if shutdown interrupted delivery.
+                    await self.news_poller.save_rejects(rejects)
             now = self.clock.now()
             if self.netgate.offline:
                 nxt = now + timedelta(seconds=NAP_CHUNK_S)  # the price loop probes
@@ -1132,6 +1193,7 @@ class Engine:
     ) -> list[GateResult]:
         """The decision table and the gates for one ticker (ARCH 10.2, 10.3)."""
         now = now or self.clock.now()
+        self._recover_groups()
         ticker = ticker.upper()
         ps = self.book.state(ticker, now)
         self._states[ticker] = ps
@@ -1210,8 +1272,23 @@ class Engine:
             alert.corroboration = story.corroboration
         return composed
 
+    def _record_push(self, event_type: str, row: Alert) -> None:
+        # A sequence can originate from an update. Keep the displayed crossing
+        # from the actual push, independent of subsequent edits to the gate row.
+        if (
+            event_type == "alert"
+            and row.tier is Tier.INTERRUPT
+            and row.kind is not AlertKind.MARKET_WIDE
+            and row.ladder_level is not None
+        ):
+            self._individual_pushes.append(row.model_copy(deep=True))
+
     async def _publish(self, alert: Alert, type_: str) -> None:
-        ev = await self.bus.publish(type_, alert.model_dump(mode="json"))
+        created_at = self._recovered_group_times.get(alert.id, alert.created_at)
+        earlier = (row for row in self._individual_pushes if row.created_at <= created_at)
+        shown = present_event(alert, earlier, self.settings)
+        ev = await self.bus.publish(type_, shown.model_dump(mode="json"))
+        self._record_push(ev.type, shown)
         if alert.seq is None:
             alert.seq = ev.seq
             await self._write(alert)
@@ -1244,6 +1321,8 @@ class Engine:
         patched = await self.composer.late_patch(composed)
         if patched is None:
             return
+        # A deferred upgrade may have replaced the row while the summary was in flight.
+        alert = self.gates.alerts.get(alert.id, alert)
         alert.reason, alert.reason_status = patched.reason, patched.reason_status
         alert.updated_at = self.clock.now()
         await self._updated(alert)

@@ -1,7 +1,8 @@
 """Small local SQLite helper (ARCH 14.3) [O-08, O-25].
 
-One file (or ``:memory:``) holding the things that must survive a restart even with Mongo
-unreachable:
+The primary file (or ``:memory:``) holds state that must survive a restart even with Mongo
+unreachable. DurableStore uses a separate recovery file for offline copies and rejected URLs.
+Both files use the same schema:
 
 - ``quota``      per provider per UTC day call counters (:class:`QuotaCounter`)
 - ``bus_events`` the event log behind the SSE stream (used from P7)
@@ -10,7 +11,7 @@ unreachable:
 
 File databases run with ``journal_mode=WAL`` so readers never block the writer. Calls are tiny,
 so there is a sync API (used by the quota counter) and an async API that runs the same calls in
-a worker thread (``asyncio.to_thread``) for anything that might be slower.
+a worker thread. Recovery gets a separate queue, including open and close.
 """
 
 from __future__ import annotations
@@ -18,9 +19,15 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future
+from functools import cached_property, partial
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Any
+from weakref import finalize
+
+from newsengine.logging import get_logger
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS quota (
@@ -34,14 +41,6 @@ SCHEMA = (
         type    TEXT NOT NULL,
         ts      TEXT NOT NULL,
         payload TEXT NOT NULL
-    )""",
-    # Keep recent gate evidence after successful drain, even between snapshots. ``queued``
-    # is 1 once Mongo has the alert or an outbox row carries it: only then may it be trimmed.
-    """CREATE TABLE IF NOT EXISTS recent_alerts (
-        id      TEXT PRIMARY KEY,
-        created TEXT NOT NULL,
-        doc     TEXT NOT NULL,
-        queued  INTEGER NOT NULL DEFAULT 0
     )""",
     """CREATE TABLE IF NOT EXISTS outbox (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -65,22 +64,87 @@ SCHEMA = (
     )""",
 )
 
+# Primary file only: the recovery file keeps the schema above and nothing else.
+# Keep recent gate evidence after successful drain, even between snapshots. ``queued``
+# is 1 once Mongo has the alert or an outbox row carries it: only then may it be trimmed.
+RECENT_ALERTS = """CREATE TABLE IF NOT EXISTS recent_alerts (
+        id      TEXT PRIMARY KEY,
+        created TEXT NOT NULL,
+        doc     TEXT NOT NULL,
+        queued  INTEGER NOT NULL DEFAULT 0
+    )"""
+
 Params = Sequence[Any]
+
+
+class _RecoveryWorker:
+    """Serialize optional SQLite operations without holding up process exit.
+
+    Python joins executor pools on exit even with shutdown(wait=False). This
+    daemon owns only the disposable sibling file. The primary connection uses
+    the normal executor and its normal shutdown guarantees.
+    """
+
+    def __init__(self) -> None:
+        self._jobs: SimpleQueue[Callable[[], None] | None] = SimpleQueue()
+        self._stop = finalize(self, self._jobs.put, None)
+        threading.Thread(
+            target=self._consume, args=(self._jobs,), name="recovery", daemon=True
+        ).start()
+
+    @staticmethod
+    def _consume(jobs: SimpleQueue[Callable[[], None] | None]) -> None:
+        while (job := jobs.get()) is not None:
+            job()
+            del job
+
+    async def call[T](self, operation: Callable[[], T]) -> T:
+        result: Future[T] = Future()
+
+        def run() -> None:
+            if not result.set_running_or_notify_cancel():
+                return
+            try:
+                result.set_result(operation())
+            except BaseException as exc:
+                result.set_exception(exc)
+
+        if not self._stop.alive:
+            # A copy may have finished its read just as shutdown closed the queue.
+            raise asyncio.CancelledError("recovery closed")
+        self._jobs.put(run)
+        return await asyncio.wrap_future(result)
+
+    def close(self, close_db: Callable[[], None]) -> None:
+        if self._stop.alive:
+            self._jobs.put(close_db)
+            self._stop()
 
 
 class LocalDB:
     """SQLite with WAL, the engine tables, and a lock so threads never interleave."""
 
-    def __init__(self, path: str | Path = ":memory:") -> None:
+    def __init__(self, path: str | Path = ":memory:", *, recovery: bool = False) -> None:
         self.path = str(path)
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._worker: _RecoveryWorker | None = None
         self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
-        self.journal_mode = str(self._conn.execute("PRAGMA journal_mode=WAL").fetchone()[0])
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        for stmt in SCHEMA:
-            self._conn.execute(stmt)
+        try:
+            self.journal_mode = str(self._conn.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            for stmt in SCHEMA:
+                self._conn.execute(stmt)
+            if not recovery:
+                self._primary_schema()
+        except Exception:
+            self._conn.close()
+            raise
+
+    def _primary_schema(self) -> None:
+        """The local alert cache, in the primary file only."""
+        self._conn.execute(RECENT_ALERTS)
         columns = {row[1] for row in self._conn.execute("PRAGMA table_info(recent_alerts)")}
         if "queued" not in columns:  # a file from before the column: nothing is vouched for
             self._conn.execute(
@@ -103,16 +167,34 @@ class LocalDB:
             cur = self._conn.execute(sql, tuple(params))
             return cur.rowcount
 
+    def execute_cache(self, sql: str, params: Params = ()) -> int:
+        """A write to the local alert cache: the same as ``execute_sync``, kept apart from
+        the outbox and event-log writes of the publication path."""
+        with self._lock:
+            return self._conn.execute(sql, tuple(params)).rowcount
+
     def fetch_sync(self, sql: str, params: Params = ()) -> list[tuple[Any, ...]]:
         with self._lock:
             return list(self._conn.execute(sql, tuple(params)).fetchall())
 
     # ------------------------------------------------------------ async API
     async def execute(self, sql: str, params: Params = ()) -> int:
+        if self._worker is not None:
+            return await self._worker.call(partial(self.execute_sync, sql, params))
         return await asyncio.to_thread(self.execute_sync, sql, params)
 
     async def fetch(self, sql: str, params: Params = ()) -> list[tuple[Any, ...]]:
+        if self._worker is not None:
+            return await self._worker.call(partial(self.fetch_sync, sql, params))
         return await asyncio.to_thread(self.fetch_sync, sql, params)
+
+    async def read_cache(self, sql: str, params: Params = ()) -> list[tuple[Any, ...]]:
+        """Even an uncontended SELECT can block on disk or a SQLite lock."""
+        try:
+            return await self.fetch(sql, params)
+        except sqlite3.Error as exc:
+            get_logger(__name__).warning("store.recovery_read_retry", error=type(exc).__name__)
+            return await self.fetch(sql, params)
 
     # ------------------------------------------------------------ kv helpers
     def kv_get(self, key: str) -> str | None:
@@ -125,6 +207,41 @@ class LocalDB:
             (key, value),
         )
 
+    @cached_property
+    def _recovery_worker(self) -> _RecoveryWorker:
+        return _RecoveryWorker()
+
+    async def open_recovery(self) -> None:
+        await self._recovery_worker.call(lambda: self.recovery)
+
+    @cached_property
+    def recovery(self) -> LocalDB:
+        """Independent connection and file. Even WAL serializes writers to one file."""
+        try:
+            db = LocalDB(
+                self.path if self.path == ":memory:" else self.path + ".recovery", recovery=True
+            )
+        except (OSError, sqlite3.Error) as exc:
+            get_logger(__name__).warning("store.recovery_unavailable", error=type(exc).__name__)
+            db = LocalDB(recovery=True)
+        db._worker = self._recovery_worker
+        return db
+
+    async def save_cache(self, key: str, value: str) -> None:
+        assert self._worker is not None
+        await self._worker.call(partial(self.kv_set, key, value))
+
+    def _close_recovery(self) -> None:
+        if "recovery" in self.__dict__:
+            try:
+                self.recovery.close()
+            except sqlite3.Error as exc:
+                get_logger(__name__).warning(
+                    "store.recovery_close_failed", error=type(exc).__name__
+                )
+
     def close(self) -> None:
+        if "_recovery_worker" in self.__dict__:
+            self._recovery_worker.close(self._close_recovery)
         with self._lock:
             self._conn.close()

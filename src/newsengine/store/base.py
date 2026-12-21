@@ -80,7 +80,7 @@ COMPACT_MODELS: Final[dict[str, type[Article] | type[Story] | type[Alert]]] = {
 }
 
 
-def check_compact(kind: str, unset_fields: Sequence[str]) -> None:
+def check_compact(kind: str, unset_fields: Sequence[str], *, skip_alerted: bool = False) -> None:
     """The input rules every ``compact()`` enforces before touching a row (ValueError):
     a known kind, real optional fields only, and never a forever field [D-12]."""
     model = COMPACT_MODELS.get(kind)
@@ -89,12 +89,18 @@ def check_compact(kind: str, unset_fields: Sequence[str]) -> None:
     forbidden = FOREVER_FIELDS[kind].intersection(unset_fields)
     if forbidden:
         raise ValueError(f"{kind}: {sorted(forbidden)} are kept forever and cannot be unset")
+    if skip_alerted and kind != "stories":
+        raise ValueError("skip_alerted only applies to stories")
     for name in unset_fields:
         field = model.model_fields.get(name)
         if field is None:
             raise ValueError(f"{kind} has no field {name!r}")
         if field.is_required():
             raise ValueError(f"{kind}.{name} is required and cannot be unset")
+
+
+class AlertKeyConflict(ValueError):
+    """An alert update would take a live or retired key from a different row."""
 
 
 @runtime_checkable
@@ -133,6 +139,8 @@ class Store(Protocol):
 
     # alerts and digests
     async def add_alert(self, a: Alert) -> bool: ...  # False if dedupe key (or id) exists
+    # put back a row that already exists (start-up, read-back); never for a fresh alert
+    async def restore_alert(self, a: Alert) -> bool: ...
     async def update_alert(self, a: Alert) -> None: ...  # merges ``delivered``, never clears
     async def alerts(
         self,
@@ -147,6 +155,8 @@ class Store(Protocol):
     async def latest_digest(self) -> Digest | None: ...
 
     # ingest state
+    def cached_rejects(self) -> IngestState | None: ...
+    def queue_rejects(self, state: IngestState) -> None: ...
     async def get_ingest_state(self, key: str) -> IngestState | None: ...
     async def set_ingest_state(self, s: IngestState) -> None: ...
 
@@ -158,5 +168,13 @@ class Store(Protocol):
         to_tier: int,
         older_than: datetime,
         unset_fields: Sequence[str],
-    ) -> int: ...
+        *,
+        skip_alerted: bool = False,
+        non_alerted_fields: Sequence[str] = (),
+    ) -> int:
+        """``skip_alerted`` (stories only): leave every story that has an alert row untouched,
+        at its old tier, for a later unconditional step [O-74]. With
+        ``non_alerted_fields``, perform both steps as one queued operation."""
+        ...
+
     async def expire(self, now: datetime) -> int: ...  # memory emulates TTL; Mongo no-op

@@ -26,18 +26,22 @@ deferred or backfilled.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 
+from newsengine.alerts.presentation import group_label, present_group
 from newsengine.config import Settings
+from newsengine.digest.pairs import pair_items
 from newsengine.logging import get_logger
 from newsengine.market.quiet import QuietHours
 from newsengine.models import (
     Alert,
     AlertKind,
+    Article,
     Digest,
     DigestItem,
     DigestReason,
+    PairedDigestItem,
     ReasonStatus,
     Session,
     Story,
@@ -81,11 +85,13 @@ class DigestBuilder:
         cfg: Settings,
         *,
         gates: AlertGates | None = None,
+        article_for_url: Callable[[str], Article | None] | None = None,
     ) -> None:
         self.store = store
         self.quiet = quiet
         self.cfg = cfg
         self.gates = gates
+        self.article_for_url = article_for_url
 
     # ------------------------------------------------------------ timing
     def due(
@@ -159,7 +165,7 @@ class DigestBuilder:
             except KeyError:
                 log.warning("digest.row_missing", alert_id=a.id)
         picked = await self._pick(rows)
-        items = [self._item(a, s) for a, _, s in picked]
+        items = self._items(picked)
         tickers = sorted({t for a, _, _ in picked for t in a.tickers})
         digest = Digest(
             id="dg_" + sha1_hex(f"{why.value}|{now.isoformat()}")[:16],
@@ -190,7 +196,12 @@ class DigestBuilder:
                 )
                 self.gates.mark_digested(best.story_id, level, now)
         log.info("digest.built", reason=why.value, items=len(items), id=digest.id)
-        return digest
+        return self.render(digest)
+
+    def render(self, digest: Digest) -> Digest:
+        """Leave the outbox, persisted list, delivery stamps and alert IDs untouched."""
+        items = pair_items(digest.items, self.cfg, self.article_for_url)
+        return digest.model_copy(update={"items": items})
 
     async def _pick(self, rows: Sequence[Alert]) -> list[tuple[Alert, list[Alert], Story | None]]:
         """One entry per story (or market-wide alert, or price-only ticker), in digest order."""
@@ -235,15 +246,17 @@ class DigestBuilder:
             }
             rows = [r for r in rows if r.story_id is None or r.story_id not in pushed]
         picked = await self._pick(rows)
-        return Digest(
-            id="dg_preview_" + sha1_hex(f"{since}|{until.isoformat()}")[:12],
-            created_at=until,
-            window_from=since or min((a.created_at for a, _, _ in picked), default=until),
-            window_to=until,
-            reason=DigestReason.ON_DEMAND,
-            alert_ids=[a.id for a, _, _ in picked],
-            items=[self._item(a, s) for a, _, s in picked],
-            tickers=sorted({t for a, _, _ in picked for t in a.tickers}),
+        return self.render(
+            Digest(
+                id="dg_preview_" + sha1_hex(f"{since}|{until.isoformat()}")[:12],
+                created_at=until,
+                window_from=since or min((a.created_at for a, _, _ in picked), default=until),
+                window_to=until,
+                reason=DigestReason.ON_DEMAND,
+                alert_ids=[a.id for a, _, _ in picked],
+                items=self._items(picked),
+                tickers=sorted({t for a, _, _ in picked for t in a.tickers}),
+            )
         )
 
     @staticmethod
@@ -255,8 +268,15 @@ class DigestBuilder:
         scored = 0 if a.score is not None else 1
         return (top, priority, scored, -(a.score or 0.0), -abs(a.move_pct or 0.0))
 
+    def _items(self, picked: list[tuple[Alert, list[Alert], Story | None]]) -> list[DigestItem]:
+        selected = [row for row, _, _ in picked]
+        return [
+            self._item(present_group(row, selected, self.cfg), story, len(row.members))
+            for row, _, story in picked
+        ]
+
     @staticmethod
-    def _item(a: Alert, story: Story | None) -> DigestItem:
+    def _item(a: Alert, story: Story | None, total: int = 0) -> DigestItem:
         ticker = a.tickers[0]
         url = a.url
         if story is not None:
@@ -272,7 +292,9 @@ class DigestBuilder:
         else:
             move = _pct(a.move_pct)
             if a.kind is AlertKind.MARKET_WIDE:
-                headline = f"Market-wide move: {', '.join(a.members or a.tickers)} {move}".strip()
+                members = a.members or a.tickers
+                label = group_label(total or len(members), len(members))
+                headline = f"{label}: {', '.join(members)} {move}".strip()
             else:
                 headline = f"{ticker} {move} ({SESSION_WORD[a.session]})"
             one_line = a.reason
@@ -300,5 +322,11 @@ class DigestBuilder:
         out = []
         for it in digest.items:
             flag = " (unconfirmed)" if it.unconfirmed else ""
-            out.append(f"{it.ticker}: {it.headline}{flag} - {it.one_line}")
+            links = ""
+            if isinstance(it, PairedDigestItem):
+                links = "".join(
+                    f" {url} {_pct(move)}".rstrip()
+                    for url, move in zip(it.urls, it.moves_pct, strict=True)
+                )
+            out.append(f"{it.ticker}: {it.headline}{flag} - {it.one_line}{links}")
         return out
