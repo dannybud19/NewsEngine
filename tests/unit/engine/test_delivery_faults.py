@@ -436,6 +436,31 @@ async def test_only_persisted_rejection_prevents_confirmation(tmp_path, failed):
         assert sources == 1 and not events
 
 
+@pytest.mark.parametrize("sign", [-1, 1])
+async def test_group_update_keeps_same_poll_push_after_mongo_restart(tmp_path, sign):
+    order = ("AAPL", "MSFT", "NVDA", "GOOGL")
+    clock = FakeClock(et(*DAY, 10).replace(microsecond=123456))
+    args = (tmp_path / "db", FakeMongo(), clock, settings(order, 3))
+    prices = {"AAPL": 100 + sign * 4.5, "MSFT": 100 + sign * 3.5, "NVDA": 100 + sign * 3.5}
+    async with durable(*args, sql_log=True) as engine:
+        await poll_group(engine, clock, dict.fromkeys(order, 100), 1)
+        await poll_group(engine, clock, {**prices, "GOOGL": 100}, 4)
+        apple, group = await bus_events(engine, "alert")
+        assert apple.payload["tickers"] == ["AAPL"]
+        assert apple.ts == group.ts and apple.ts.microsecond == 123456
+        assert set(group.payload["members"]) == {"MSFT", "NVDA"}
+        assert await engine.store.flush()
+
+    async with durable(*args, sql_log=True) as engine:
+        stored = engine.gates.alerts[group.payload["id"]]
+        assert stored.created_at.microsecond == 123000
+        await poll_group(engine, clock, {**prices, "GOOGL": 100 + sign * 3.5}, 4)
+        [update] = await bus_events(engine, "alert_updated")
+        assert update.payload["id"] == stored.id
+        assert set(stored.members) == set(order)
+        assert set(update.payload["members"]) == {"MSFT", "NVDA", "GOOGL"}
+
+
 def deliveries(events):
     assert len({e.payload["id"] for e in events}) == len(events)
     return [delivery(e.type, e.ts.isoformat(), e.payload) for e in events]

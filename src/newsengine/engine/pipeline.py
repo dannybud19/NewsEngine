@@ -307,6 +307,7 @@ class Engine:
         self._catchup_gap: tuple[datetime, datetime] | None = None
         self._fingerprints: dict[str, tuple[Any, ...]] = {}
         self._individual_pushes: deque[Alert] = deque(maxlen=REHYDRATE_EVENTS)
+        self._recovered_group_times: dict[str, datetime] = {}
         self._fsp_at: dict[str, datetime] = {}  # story id -> first_seen its price belongs to
         self._stale: dict[str, bool] = {}
         self._summary_tried: dict[str, datetime] = {}  # alert id -> last sweeper attempt
@@ -534,6 +535,7 @@ class Engine:
         last = self.event_log.last_seq()
         events = await self.event_log.since(max(0, last - REHYDRATE_EVENTS)) if last else []
         self._individual_pushes.clear()
+        self._recovered_group_times.clear()
         for ev in events or []:
             if ev.type not in ALERT_EVENT_TYPES:
                 continue
@@ -542,6 +544,10 @@ class Engine:
             except ValueError:
                 continue
             first_seq.setdefault(a.id, ev.seq)
+            if ev.type == "alert" and a.kind is AlertKind.MARKET_WIDE:
+                # Mongo truncates the stored group to milliseconds. Use its
+                # original push time for comparison with full-precision peers.
+                self._recovered_group_times[a.id] = a.created_at
             self._record_push(ev.type, a)
             found[a.id] = a
         for a in [*self.gates.alerts.values(), *self.gates.story_alerts.values()]:
@@ -923,7 +929,8 @@ class Engine:
             self._individual_pushes.append(row.model_copy(deep=True))
 
     async def _publish(self, alert: Alert, type_: str) -> None:
-        earlier = (row for row in self._individual_pushes if row.created_at <= alert.created_at)
+        created_at = self._recovered_group_times.get(alert.id, alert.created_at)
+        earlier = (row for row in self._individual_pushes if row.created_at <= created_at)
         shown = present_event(alert, earlier, self.settings)
         ev = await self.bus.publish(type_, shown.model_dump(mode="json"))
         self._record_push(ev.type, shown)
