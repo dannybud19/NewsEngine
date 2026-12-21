@@ -1,0 +1,64 @@
+{
+  "before_stop": [
+    {
+      "arm": 0,
+      "id": "al_dd00d1954a78a66a89e5",
+      "kind": "market_wide",
+      "level": null,
+      "tickers": [
+        "AAPL",
+        "GOOGL",
+        "MSFT",
+        "NVDA"
+      ],
+      "type": "alert_updated"
+    }
+  ],
+  "day": "2026-10-28T15:00:00+00:00",
+  "end_minute": 34,
+  "generated_by": "scripts/gen_main_state_fixtures.py --take-over",
+  "main_commit": "ce0badf",
+  "main_stop_minute": 5,
+  "moves_after_restart": [
+    [
+      24,
+      "NVDA",
+      4.5
+    ]
+  ],
+  "moves_on_main": [
+    [
+      0,
+      "NVDA",
+      4.5
+    ],
+    [
+      0,
+      "AAPL",
+      4.5
+    ],
+    [
+      0,
+      "MSFT",
+      4.5
+    ],
+    [
+      6,
+      "NVDA",
+      0.0
+    ],
+    [
+      8,
+      "NVDA",
+      3.5
+    ],
+    [
+      9,
+      "GOOGL",
+      4.5
+    ]
+  ],
+  "restart_minute": 20,
+  "stop_minute": 17,
+  "taken_over_by_commit": "68e7717"
+}

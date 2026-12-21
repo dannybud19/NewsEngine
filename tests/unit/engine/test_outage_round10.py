@@ -265,7 +265,9 @@ async def test_r10_2_mongo_back_without_a_row_then_two_live_steps(
 ) -> None:
     """The full reviewer's fourth sequence: the 4% step is held, Mongo is back at minute
     5 with no row, so the hold stays [D-24] and history is known. The live 7% and 10%
-    crossings both interrupt and both are stored."""
+    crossings both interrupt and both are stored. The 7% step delivered on the same side
+    then stands in for the 4% hold, as it does when Mongo comes back after the crossing
+    (round 11: the same point in both orders; round 10 left the hold until a restart)."""
     box, fake, clock, market = await held_at_four(tmp_path, day)
     watch = Watch(box, fake)
     try:
@@ -273,10 +275,12 @@ async def test_r10_2_mongo_back_without_a_row_then_two_live_steps(
         fake.down = False
         market.set_move("NVDA", day + 10 * MIN, 7.5)
         market.set_move("NVDA", day + 14 * MIN, 10.5)
+        await clock.run_until(day + 9 * MIN)
+        assert await held(box) == {"NVDA": 4}  # known history, no row: the hold stays
         await clock.run_until(day + 22 * MIN)
         pushes = await watch.settled()
         assert [p.payload["ladder_level"] for p in pushes] == [7, 10]
-        assert await held(box) == {"NVDA": 4}
+        assert await held(box) == {}
         stored = sorted(a.id for a in await remote_on(fake).alerts())
         assert stored == sorted(p.payload["id"] for p in pushes)
     finally:

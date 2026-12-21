@@ -500,6 +500,14 @@ class Engine:
             self._mark_history_known()
         elif self.localdb.kv_get(HISTORY_KNOWN_KEY) == "1" or saved:
             self._unreconciled |= set(local.get("unreconciled", ())) & set(self.symbols)
+            # "Live" is one rule: a step is crossed live only between two quotes of this
+            # run. A ticker whose history is still unknown has its first quote of every
+            # run judged, whatever an earlier run held or recorded: what moved while the
+            # engine was stopped was not seen, so it is held, not alerted [D-24]. A reset
+            # this file saw makes the ticker's history known from there on: every alert
+            # since is in this file, so it is not judged again.
+            reset_seen = {sym for sym, _ in _resets_of(resets)}
+            self._pending |= self._unreconciled - self._quoted - reset_seen
         else:
             # Nothing can say what was sent: every ticker starts over and is judged on
             # its first live quote. Arms raised by an earlier start are void.
@@ -990,6 +998,8 @@ class Engine:
         self._observe_initial_moves()
         for sym in self.symbols:
             await self.evaluate(sym, now)
+        if not self._unreconciled and self.gates.release_answered_holds():
+            self._save_history()
 
     def _observe_initial_moves(self) -> None:
         now = self.clock.now()
@@ -1015,11 +1025,12 @@ class Engine:
             rung = self.gates.rung_of(move)
             if not rung and abs(move) >= self.gates.rearm:
                 rung = self.gates.first_rung
+            direction = "up" if move > 0 else "down"
             if rung:
                 since = state.observed_at or now
                 self.gates.merge_history(
                     self.calendar.session_day(now),
-                    holds=[(sym, "up" if move > 0 else "down", rung, since)],
+                    holds=[(sym, direction, rung, since)],
                 )
                 log.warning(
                     "engine.initial_move_held",

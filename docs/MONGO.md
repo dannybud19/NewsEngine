@@ -137,7 +137,7 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   Mongo is down, the engine holds that price-only step until a live reset or
   reconciliation (a change of sign alone is not a reset, as in normal running). `/health` lists it under `held_moves` (ticker and signed ladder step)
   and the log has `engine.initial_move_held`. The hold is saved in `state/local.sqlite3`,
-  so restarts during the outage keep it. Only the step present on the first quote is held: a higher step, or the other side, seen being crossed live always alerts, with known or unknown history, also while the lower step is still held (D-24, owner ruling of round 10). If local state was lost, that live crossing can repeat an alert sent before the loss; this is accepted. News always uses the usual gates. An alert made before Mongo history is read gets its own key (a raised
+  so restarts during the outage keep it. Only the step present on the first quote is held: a higher step, or the other side, seen being crossed live always alerts, with known or unknown history, also while the lower step is still held (D-24, owner ruling of round 10). Live means between two quotes of the same process run: while Mongo has not answered, the first quote of every run is judged again, so a move that climbed to a higher step while the engine was stopped is held at that step, not alerted. If local state was lost, that live crossing can repeat an alert sent before the loss; this is accepted. News always uses the usual gates. An alert made before Mongo history is read gets its own key (a raised
   re-arm counter), so it is stored next to any earlier alert, never over it. A step
   that the SQLite alert cache shows as already sent stays sent until the move really
   drops under the re-arm level; a drop seen during the outage is saved in SQLite and
@@ -176,11 +176,20 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   SQLite file cannot vouch). A higher step, or one on the other side, that the engine
   sees being crossed between two live quotes always alerts under its own id, with known
   or unknown history, and the hold on the first step stays in `/health` `held_moves`
-  until a live reset or a stored row that covers it. If the local state was lost, that
+  until a live reset or a delivered step that covers it: once Mongo has answered, a
+  step delivered on the same side at or above the hold ends it after that poll, whether
+  Mongo came back before or after the crossing. A step on the other side never ends it.
+  A step first seen on the first quote of a run is not a live crossing, also after
+  several degraded starts and above a held or recorded lower step: it is held. If the local state was lost, that
   crossing can repeat an alert sent before the loss (accepted by the owner, D-24); it
   is not suppressed. A move that already stands at a step on the first quote is held
   at that step and not alerted, and a step that the snapshot, SQLite or Mongo has as
-  delivered is never alerted again. A member of a market-wide row made
+  delivered is never alerted again. State written by `main` is read as main wrote it:
+  its `gates:arms` record counts resets without dating them, and its market-wide rows
+  carry no member counters, so a member's step goes on the counter its earlier rows had
+  reached and a higher counter means a recorded reset that re-arms it
+  (`tests/fixtures/main_state`, made by `scripts/gen_main_state_fixtures.py` running
+  main's code). A member of a market-wide row made
   before members were dated is dated when another member joins later, so a reset it
   had before that join still counts after a restart; a recorded reset ends such a
   member's step once, however many starts read it. The
