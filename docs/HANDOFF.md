@@ -1,5 +1,13 @@
 # Handoff: where the build is paused
 
+**Status (21 Dec 2026): core MVP and hardening are both merged into main.** main is verified on a clean clone: `make check` 4,034 passed, 43 skipped (40 need real Mongo, 3 need MiniLM), about 1.5 min on 2 cores; replay recall and precision 1.00. Deferred edge cases and follow-ups: issue #27. No open PRs.
+
+## Still waiting on Danny (yes/no)
+The 8 defaults below, plus **O-77** (made by the Devin run, not confirmed by Danny): a price-only move already present on the very first quote, when the engine starts with no history and Mongo is down, is held rather than alerted. See docs/DECISIONS.md.
+
+---
+
+
 Paused by Danny on Thu 17 Dec 2026, 11:40 UK. Read this first when resuming.
 
 ## State
