@@ -413,6 +413,7 @@ class Engine:
         now = self.clock.now()
         self.started_at = now
         await self.store.init()
+        self.news_poller.start_reject_load()
         data = self.snapshot.load() if self.snapshot is not None else None
         if data is not None:
             await self._restore(data)
@@ -455,6 +456,9 @@ class Engine:
 
     async def stop(self) -> None:
         await self.supervisor.stop()
+        if isinstance(self.store, DurableStore):
+            # Final drain can change mode after we join the bus tasks below.
+            self.store.on_status = None
         for t in list(self._bg):
             t.cancel()
         await asyncio.gather(*self._bg, return_exceptions=True)
@@ -478,9 +482,11 @@ class Engine:
         now = self.clock.now()
         keys = [f"news:{p.name}" for p in [*self.providers.primaries, *self.providers.media]]
         keys += [PRICE_WATERMARK_KEY, "gates:arms"]
-        if not isinstance(self.store, DurableStore):  # DurableStore keeps its own SQLite copy
-            keys.append(FUTURE_REJECTS_KEY)
         ingest = []
+        if not isinstance(self.store, DurableStore):
+            rejects = self.news_poller.reject_snapshot()
+            if rejects is not None:
+                ingest.append(rejects.model_dump(mode="json"))
         for k in keys:
             st = await self.store.get_ingest_state(k)
             if st is not None:
@@ -515,11 +521,10 @@ class Engine:
             await self.store.set_latest(LatestPrice.model_validate(raw))
         for raw in data.get("ingest") or []:
             st = IngestState.model_validate(raw)
-            if await self.store.get_ingest_state(st.key) is None:
-                if st.key == FUTURE_REJECTS_KEY:
-                    await self.news_poller.restore_rejects(st)
-                else:
-                    await self.store.set_ingest_state(st)
+            if st.key == FUTURE_REJECTS_KEY:
+                await self.news_poller.restore_rejects(st)
+            elif await self.store.get_ingest_state(st.key) is None:
+                await self.store.set_ingest_state(st)
         if data.get("last_digest_at"):
             self.last_digest_at = datetime.fromisoformat(str(data["last_digest_at"]))
         if data.get("last_price_poll"):
@@ -756,7 +761,14 @@ class Engine:
         for sym in self.symbols:
             await self.evaluate(sym, now)
 
+    def _recover_groups(self) -> None:
+        if isinstance(self.store, DurableStore) and self.store.recovered_groups:
+            for group in self.store.recovered_groups:
+                self.gates.recover_group(group)
+            self.store.recovered_groups.clear()
+
     def observe_all(self, now: datetime) -> dict[str, PriceState]:
+        self._recover_groups()
         self._states = {sym: self.book.state(sym, now) for sym in self.symbols}
         return self._states
 
@@ -851,6 +863,7 @@ class Engine:
     ) -> list[GateResult]:
         """The decision table and the gates for one ticker (ARCH 10.2, 10.3)."""
         now = now or self.clock.now()
+        self._recover_groups()
         ticker = ticker.upper()
         ps = self.book.state(ticker, now)
         self._states[ticker] = ps

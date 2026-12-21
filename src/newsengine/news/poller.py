@@ -53,6 +53,7 @@ from newsengine.store.ingest import (
     parse_rejects,
     prune_rejects,
 )
+from newsengine.store.mongo import MongoStore
 
 log = get_logger(__name__)
 
@@ -253,8 +254,9 @@ class NewsPoller:
 
     async def _ingest(self, items: Sequence[NewsItem]) -> tuple[list[Article], IngestState | None]:
         new: list[Article] = []
+        self.start_reject_load()
         now = self.clock.now()
-        rejects, stored = await self._load_future_rejects(now)
+        rejects, stored = self._load_future_rejects(now)
         for item in sorted(items, key=lambda i: (i.published_at, i.provider, i.url)):
             try:
                 url_key = url_key_for(canonical_url(item.url)) if item.url.strip() else None
@@ -305,17 +307,25 @@ class NewsPoller:
             return
         await self.save_rejects(state)
 
-    async def _load_future_rejects(
+    def start_reject_load(self) -> None:
+        if isinstance(self.store, MongoStore):
+            self.store.start_reject_load()
+
+    def reject_snapshot(self) -> IngestState | None:
+        now = self.clock.now()
+        rejects, _ = self._load_future_rejects(now)
+        if not rejects:
+            return None
+        return IngestState(
+            key=FUTURE_REJECTS_KEY, last_success=now, watermark=now, cursor=dump_rejects(rejects)
+        )
+
+    def _load_future_rejects(
         self, now: datetime
     ) -> tuple[dict[str, datetime], dict[str, datetime]]:
-        """(url key -> when we last saw it rejected, what the store holds).
-
-        The store is read on every ingest and merged with what this process has seen: a
-        poller that started while Mongo was down begins with an empty memory, and the stored
-        one only shows up after the store's warm-up. Expired entries are dropped before any
-        lookup, so a URL is suppressed for the TTL after its last sighting and no longer."""
+        """Merge only memory. The first live batch never waits for storage."""
         stored: dict[str, datetime] = {}
-        st = await self.store.get_ingest_state(FUTURE_REJECTS_KEY)
+        st = self.store.cached_rejects()
         try:
             stored = parse_rejects(st.cursor if st is not None else None)
         except ValueError:
@@ -328,19 +338,8 @@ class NewsPoller:
     async def save_rejects(self, state: IngestState | None) -> None:
         if state is None:
             return
-        queue = getattr(self.store, "queue_rejects", None)
-        if queue is not None:
-            queue(state)
-            return
-        started = self.clock.mono()
-        try:
-            await self.store.set_ingest_state(state)
-        except Exception as exc:
-            # _future_rejects remains ahead of storage. Retry on the next poll.
-            log.warning("news.reject_save_failed", error=type(exc).__name__)
-        elapsed = self.clock.mono() - started
-        if elapsed >= 1:
-            log.warning("news.reject_save_slow", seconds=elapsed)
+        self.start_reject_load()
+        self.store.queue_rejects(state)
 
 
 def _merge(existing: Article, dup: Article) -> Article:

@@ -175,9 +175,10 @@ async def test_evicted_story_alert_is_not_published_again_after_restart(
     assert first.action == "new" and first.alert is not None
     assert first.alert.dedupe_key == "critical_news|s1|interrupt"
     assert [e.payload["id"] for e in await bus_events(eng, "alert")] == [first.alert.id]
+    # Stop concurrent producers before checking the final outbox depth.
+    await eng.supervisor.stop()
     await store.drain()
     assert store.outbox_depth() == 0
-    await eng.supervisor.stop()
     clock.advance(27 * 3600)
     await store._maybe_evict()
     assert await store.hot.alerts() == []  # the row is past the hot window
@@ -189,7 +190,10 @@ async def test_evicted_story_alert_is_not_published_again_after_restart(
     db2 = LocalDB(tmp_path / "outbox.sqlite3")
     store2 = _durable(fake, db2, clock2)
     eng2 = make_engine(clock2, FakeMarket(clock2), store=store2, state_dir=tmp_path / "two")
-    await eng2.start()
+    await eng2.start(run_children=False)
+    await store2.wait_for_recovery()
+    eng2._add_children()
+    await eng2.supervisor.start()
     assert store2.mode is (StoreMode.DEGRADED if mongo == "down" else StoreMode.MONGO)
     assert first.alert.id not in eng2.gates.alerts  # the gates alone would let it through
     again = await eng2.submit(_critical(clock2.now()), clock2.now())
@@ -217,10 +221,12 @@ async def _restart(tmp_path: Path, fake: FakeMongo, clock: FakeClock, state: str
     store = _durable(fake, db, clock)
     engine = make_engine(clock, FakeMarket(clock), store=store, state_dir=tmp_path / state, cfg=cfg)
     await engine.start(run_children=False)
+    await store.wait_for_recovery()
     try:
         yield engine, store
     finally:
         await engine.stop()
+        await store._wait_for_rejects()
         db.close()
 
 

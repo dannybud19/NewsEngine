@@ -53,10 +53,16 @@ async def durable(path, fake, clock, cfg, *, sql_log=False):
     log = SqliteEventLog(db) if sql_log else None
     engine = make_engine(clock, FakeMarket(clock), store=store, cfg=cfg, event_log=log)
     await engine.start(run_children=False)
+    # Tests using this fixture inspect or instrument the loaded offline copy.
+    # The background-storage suite exercises both sides of this boundary.
+    if hasattr(store, "wait_for_recovery"):
+        await store.wait_for_recovery()
     try:
         yield engine
     finally:
         await engine.stop()
+        if hasattr(store, "_wait_for_rejects"):
+            await store._wait_for_rejects()
         db.close()
 
 

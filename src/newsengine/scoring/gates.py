@@ -857,6 +857,18 @@ class AlertGates:
                 lad.fired.add((r, d, arm))
                 lad.alert_ids.setdefault((r, d, arm), alert_id)
 
+    def recover_group(self, group: Alert) -> None:
+        """Import a late offline group only if live gates have not superseded it."""
+        if group.session_day != self.day or group.id in self.alerts:
+            return
+        members = set(group.members)
+        if any(
+            a.created_at >= group.created_at and members.intersection(a.tickers)
+            for a in self.alerts.values()
+        ):
+            return
+        self._record(group)
+
     def _record(self, alert: Alert, c: AlertCandidate | None = None) -> None:
         """Remember a new (or stored, on rebuild) alert in every piece of gate state."""
         self.keys.add(alert.dedupe_key)
@@ -956,13 +968,15 @@ class AlertGates:
                     log.info("gates.dedupe_store", key=res.alert.dedupe_key)
                     return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
             elif res.action == "update":
-                await store.update_alert(res.alert)
+                try:
+                    await store.update_alert(res.alert)
+                except KeyError:
+                    # An interrupted insert can leave only the gate row. The
+                    # update still attaches the story and seeds event-log replay.
+                    log.warning("gates.update_missing", alert_id=res.alert.id)
         except AlertKeyConflict:
             log.info("gates.dedupe_store", key=res.alert.dedupe_key)
             return GateResult("drop", None, [*res.trace, "dedupe:store has key"])
-        except KeyError:
-            log.warning("gates.update_missing", alert_id=res.alert.id)
-            return GateResult("drop", None, [*res.trace, "store:missing alert"])
         except (asyncio.CancelledError, Exception):
             # Main counted this attempt before awaiting the store. Keep that
             # gate history on interruption without recording a delivery.

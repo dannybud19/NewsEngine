@@ -33,6 +33,7 @@ from newsengine.store.base import (
     TIER_FIELD,
     AlertKeyConflict,
 )
+from newsengine.store.ingest import FUTURE_REJECTS_KEY
 from newsengine.store.vectors import rank_by_cosine
 
 
@@ -284,6 +285,12 @@ class InMemoryStore:
         return _copy(d)
 
     # ------------------------------------------------------------ ingest state
+    def cached_rejects(self) -> IngestState | None:
+        return self._ingest.get(FUTURE_REJECTS_KEY)
+
+    def queue_rejects(self, state: IngestState) -> None:
+        self._ingest[state.key] = state
+
     async def get_ingest_state(self, key: str) -> IngestState | None:
         return self._ingest.get(key)
 
@@ -300,6 +307,7 @@ class InMemoryStore:
         unset_fields: Sequence[str],
         *,
         skip_alerted: bool = False,
+        non_alerted_fields: Sequence[str] = (),
     ) -> int:
         """Like Mongo ``update_many({tier: from, age < older_than}, {$unset, $set: {tier}})``.
         Unset fields go back to their model default. Forever fields are refused [D-12]."""
@@ -310,14 +318,19 @@ class InMemoryStore:
             "alerts": Alert,
         }
         model = models[kind]
-        forbidden = FOREVER_FIELDS[kind].intersection(unset_fields)
+        fields = [*unset_fields, *non_alerted_fields]
+        forbidden = FOREVER_FIELDS[kind].intersection(fields)
         if forbidden:
             raise ValueError(f"{kind}: {sorted(forbidden)} are kept forever and cannot be unset")
-        if skip_alerted and kind != "stories":
+        if (skip_alerted or non_alerted_fields) and kind != "stories":
             raise ValueError("skip_alerted only applies to stories")
-        alerted = {a.story_id for a in self._alerts.values()} if skip_alerted else set()
+        alerted = (
+            {a.story_id for a in self._alerts.values()}
+            if skip_alerted or non_alerted_fields
+            else set()
+        )
         resets: dict[str, Any] = {}
-        for name in unset_fields:
+        for name in fields:
             field = model.model_fields.get(name)
             if field is None:
                 raise ValueError(f"{kind} has no field {name!r}")
@@ -330,10 +343,13 @@ class InMemoryStore:
         for doc_id, doc in coll.items():
             if getattr(doc, tier_field) != from_tier or getattr(doc, age_field) >= older_than:
                 continue
-            if doc_id in alerted:
+            if skip_alerted and doc_id in alerted:
                 continue  # an alerted story keeps its detail until the unconditional step
             data = doc.model_dump()
-            data.update(resets)
+            if doc_id in alerted:
+                data.update({name: resets[name] for name in unset_fields})
+            else:
+                data.update(resets)
             data[tier_field] = to_tier
             updated[doc_id] = model.model_validate(data)  # raises if the result is invalid
         for doc_id, new in updated.items():

@@ -469,6 +469,7 @@ async def test_alert_write_with_mongo_hanging_does_not_wait(tmp_path: Path) -> N
     db = LocalDB(tmp_path / "l.sqlite3")
     store, _ = durable(fake, db, clock, remote_timeout_s=5)
     await store.init()
+    await store.wait_for_recovery()
     hang = asyncio.Event()
 
     async def never(*a: Any, **k: Any) -> None:
@@ -665,6 +666,7 @@ async def test_old_alert_keys_of_live_stories_survive_a_restart(tmp_path: Path) 
     db2 = LocalDB(tmp_path / "l.sqlite3")  # the restart: a new process, an empty hot store
     again, _ = durable(fake, db2, clock, hot_window_h=24)
     await again.init()
+    await again.wait_for_recovery()
     assert await again.hot.alerts() == []  # the old row itself is outside the window
     dup = alert(1, id="later", created_at=clock.now(), updated_at=clock.now())
     assert dup.dedupe_key == alert(1).dedupe_key
@@ -720,6 +722,7 @@ async def test_alert_keys_are_kept_in_sqlite_and_pruned(tmp_path: Path) -> None:
     db.execute_sync("DELETE FROM outbox")  # as if it had drained before the restart
     third, _ = durable(fake, db, clock)
     await third.init()
+    await third.wait_for_recovery()
     assert await third.hot.alerts() == []
     assert await third.add_alert(alert(1)) is False  # same id, as the gates make it
     assert await third.add_alert(alert(1, id="dup")) is False
@@ -831,6 +834,7 @@ async def test_shutdown_preserves_acknowledged_offline_copies(
     fake.server.down = True
     offline, _ = durable(fake, db, clock)
     await offline.init()
+    await offline.wait_for_recovery()
     recovered = await offline.get_ingest_state(FUTURE_REJECTS_KEY)
     assert recovered is not None and recovered.cursor == state.cursor
     assert await offline.alerts() == [group]
@@ -881,6 +885,7 @@ async def test_cancel_during_reject_write_keeps_queue_and_offline_copy(
     fake.server.down = True
     offline, _ = durable(fake, db, clock)
     await offline.init()
+    await offline.wait_for_recovery()
     assert await offline.get_ingest_state(FUTURE_REJECTS_KEY) == state
     await offline.close()
     db.close()

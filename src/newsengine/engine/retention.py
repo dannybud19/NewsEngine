@@ -146,17 +146,14 @@ class RetentionJob:
         for kind, tiers in TIER_FIELDS.items():
             total = 0
             for to_tier in sorted(tiers):
-                if kind == "stories" and to_tier == 3:
-                    total += await self.store.compact(
-                        kind,
-                        to_tier - 1,
-                        to_tier,
-                        now - TIER_AGES[to_tier],
-                        [*tiers[to_tier], *NON_ALERTED_T3_STORY_FIELDS],
-                        skip_alerted=True,
-                    )
+                extra = NON_ALERTED_T3_STORY_FIELDS if kind == "stories" and to_tier == 3 else ()
                 total += await self.store.compact(
-                    kind, to_tier - 1, to_tier, now - TIER_AGES[to_tier], list(tiers[to_tier])
+                    kind,
+                    to_tier - 1,
+                    to_tier,
+                    now - TIER_AGES[to_tier],
+                    list(tiers[to_tier]),
+                    non_alerted_fields=extra,
                 )
             report.compacted[kind] = total
         report.expired = await self.store.expire(now)
@@ -204,7 +201,7 @@ class RetentionJob:
             return 0  # a read went degraded midway: these bars may be partial, write none
         if bars:
             await self.store.upsert_bars(bars)
-        flush = getattr(self.store, "flush", None)  # DurableStore: are the bars in Mongo?
+        flush = getattr(self.store, "flush_primary", None) or getattr(self.store, "flush", None)
         if flush is not None and not await flush():
             log.info("retention.watermark_held", res=res.value, reason="bars not in Mongo yet")
             return len(bars)

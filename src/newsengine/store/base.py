@@ -155,6 +155,8 @@ class Store(Protocol):
     async def latest_digest(self) -> Digest | None: ...
 
     # ingest state
+    def cached_rejects(self) -> IngestState | None: ...
+    def queue_rejects(self, state: IngestState) -> None: ...
     async def get_ingest_state(self, key: str) -> IngestState | None: ...
     async def set_ingest_state(self, s: IngestState) -> None: ...
 
@@ -168,9 +170,11 @@ class Store(Protocol):
         unset_fields: Sequence[str],
         *,
         skip_alerted: bool = False,
+        non_alerted_fields: Sequence[str] = (),
     ) -> int:
         """``skip_alerted`` (stories only): leave every story that has an alert row untouched,
-        at its old tier, for a later unconditional step [O-74]."""
+        at its old tier, for a later unconditional step [O-74]. With
+        ``non_alerted_fields``, perform both steps as one queued operation."""
         ...
 
     async def expire(self, now: datetime) -> int: ...  # memory emulates TTL; Mongo no-op

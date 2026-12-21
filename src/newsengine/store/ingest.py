@@ -60,6 +60,28 @@ def merge_rejects(a: dict[str, datetime], b: dict[str, datetime]) -> dict[str, d
     return out
 
 
+def combine_rejects(
+    current: IngestState | None, incoming: IngestState, now: datetime
+) -> IngestState:
+    """A delayed load or pending write cannot replace newer in-memory sightings."""
+    merged: dict[str, datetime] = {}
+    for state in (current, incoming):
+        if state is not None:
+            try:
+                merged = merge_rejects(merged, parse_rejects(state.cursor))
+            except ValueError:
+                log.warning("store.reject_cursor_unreadable")
+    prune_rejects(merged, now)
+    latest = incoming
+    if (
+        current
+        and current.last_success
+        and (not incoming.last_success or current.last_success > incoming.last_success)
+    ):
+        latest = current
+    return latest.model_copy(update={"cursor": dump_rejects(merged)})
+
+
 class RejectWriter(ABC):
     """Serialize optional cursor writes outside ingestion for stores that perform I/O."""
 
@@ -67,7 +89,7 @@ class RejectWriter(ABC):
     _next_rejects: IngestState | None = None
 
     @abstractmethod
-    async def set_ingest_state(self, s: IngestState) -> None: ...
+    async def _save_rejects(self, state: IngestState) -> None: ...
 
     def queue_rejects(self, state: IngestState) -> None:
         # Each snapshot includes all earlier sightings. Keep only the latest
@@ -89,7 +111,7 @@ class RejectWriter(ABC):
         while self._next_rejects is not None:
             state = self._next_rejects
             try:
-                await self.set_ingest_state(state)
+                await self._save_rejects(state)
             except Exception as exc:
                 # The poller retains the sightings and retries on its next poll.
                 log.warning("store.reject_save_failed", error=type(exc).__name__)

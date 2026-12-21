@@ -158,6 +158,7 @@ async def test_slow_reject_writer_keeps_latest_poll_through_shutdown(tmp_path):
             finally:
                 resume.set()
             await engine.stop()
+            await store._wait_for_rejects()
             assert len(inserts) == 2
     fake.server.down = True
     async with durable(*args) as engine:

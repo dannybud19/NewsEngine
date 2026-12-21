@@ -55,10 +55,7 @@ from newsengine.store.base import AlertKeyConflict, Store
 from newsengine.store.ingest import (
     FUTURE_REJECTS_KEY,
     RejectWriter,
-    dump_rejects,
-    merge_rejects,
-    parse_rejects,
-    prune_rejects,
+    combine_rejects,
 )
 from newsengine.store.memory import InMemoryStore, _alert_order
 
@@ -214,12 +211,17 @@ class DurableStore(RejectWriter):
         self._last_evict: datetime | None = None
         self._wake: Any = None  # asyncio.Event, created inside the loop
         self._drain_lock = asyncio.Lock()
-        self.recovery = localdb.recovery
+        self._loading: asyncio.Task[None] | None = None
+        self._history: asyncio.Task[None] | None = None
+        self._maintenance: asyncio.Task[None] | None = None
+        self._maintenance_lock = asyncio.Lock()
+        self._copies: list[Alert | IngestState] = []
+        self._prune_due = False
+        self._recovery_open = False
+        self.recovered_groups: list[Alert] = []
         self._reject_lock = asyncio.Lock()
         # Health reads must never wait on the recovery writer.
         self._pending_rejects = 0
-        # Load recovery state before polling, but leave all maintenance writes
-        # to the first drain (or close, if shutdown wins the race).
         self._expired: list[str] = []
         self._startup_copies: list[tuple[Alert | IngestState, bool]] = []
 
@@ -294,24 +296,43 @@ class DurableStore(RejectWriter):
         starting degraded with a status event; the drainer retries the connect with backoff
         until the warm-up succeeds (O-25). Engine.start never fails because of Mongo."""
         await self.hot.init()
-        await self._prune_alert_keys(load=True)
-        cached = await self._cached(FUTURE_REJECTS_KEY)
-        if cached:
-            try:
-                state = IngestState.model_validate_json(cached)
-            except ValueError:
-                log.warning("store.reject_cache_unreadable")
-            else:
-                await self._cache_rejects(state)
         try:
             await self._connect()
         except Exception as exc:
             self._degrade(exc)
         await self._replay_pending_into_hot()
-        # Mongo and pending updates win. With just a drained SQLite outbox left,
-        # the minute in the key alone cannot reconstruct the group's covered steps.
-        for group in await self._prune_groups(load=True):
-            await self.hot.restore_alert(group)
+        self._loading = asyncio.create_task(self._load_recovery())
+
+    @property
+    def recovery(self) -> LocalDB:
+        return self.localdb.recovery
+
+    async def _load_recovery(self) -> None:
+        """Publish recovered data only after reading the entire optional file."""
+        with self._recovery_write():
+            await self.localdb.open_recovery()
+            self._recovery_open = True
+            cached = await self._cached(FUTURE_REJECTS_KEY)
+            groups = await self._prune_groups(load=True)
+            rejects = await self.recovery.read_cache("SELECT id, op, doc FROM outbox ORDER BY id")
+            await self._prune_alert_keys(load=True)
+            if cached:
+                try:
+                    self._cache_rejects(IngestState.model_validate_json(cached))
+                except ValueError:
+                    log.warning("store.reject_cache_unreadable")
+            self._pending_rejects = len(rejects)
+            await self._replay_rows(rejects)
+            # Hot rows, including any new deliveries during the read, win.
+            for group in sorted(groups, key=lambda a: a.created_at):
+                if await self.hot.restore_alert(group):
+                    self.recovered_groups.append(group)
+
+    async def wait_for_recovery(self) -> None:
+        """Explicit maintenance barrier. Engine lifecycle and polls never join it."""
+        for task in (self._loading, self._history):
+            if task is not None:
+                await asyncio.shield(task)
 
     async def _connect(self) -> None:
         """Index check + warm-up; ``_remote_ready`` only once BOTH succeeded, so a failed or
@@ -337,13 +358,9 @@ class DurableStore(RejectWriter):
         if list_states is not None:
             for st in await list_states():
                 if st.key == FUTURE_REJECTS_KEY:
-                    self._startup_copies.append((await self._cache_rejects(st), False))
+                    self._startup_copies.append((self._cache_rejects(st), False))
                 elif await self.hot.get_ingest_state(st.key) is None:
                     await self.hot.set_ingest_state(st)
-        else:
-            rejects = await r.get_ingest_state(FUTURE_REJECTS_KEY)
-            if rejects is not None:
-                self._startup_copies.append((await self._cache_rejects(rejects), False))
         d = await r.latest_digest()
         if d is not None and await self.hot.latest_digest() is None:
             await self.hot.add_digest(d)
@@ -355,7 +372,6 @@ class DurableStore(RejectWriter):
         for s in stories:
             if await self.hot.get_story(s.id) is None:
                 await self.hot.upsert_story(s)
-        await self._retire_old_alert_keys(stories, cutoff)
         tickers = set(self.tickers) | {s.ticker for s in stories}
         tickers |= {t for a in alerts for t in a.tickers}
         for t in sorted(tickers):
@@ -364,30 +380,26 @@ class DurableStore(RejectWriter):
                     await self.hot.upsert_article(art)
             await self.hot.add_ticks(await r.ticks(t, cutoff, now))
         self._warmed = list_states is not None
+        if not self._closed and (stories or not self._warmed):
+            self._history = asyncio.create_task(self._load_history(stories, cutoff))
         log.info("store.warmed", alerts=len(alerts), stories=len(stories), tickers=len(tickers))
 
-    async def _cache_rejects(self, incoming: IngestState) -> IngestState:
-        """Each row may have been written without seeing the others. Union sightings before
-        replacing the local copy, even for old pending writes replayed after warm-up."""
-        current = await self.hot.get_ingest_state(FUTURE_REJECTS_KEY)
-        merged: dict[str, datetime] = {}
-        for state in (current, incoming):
-            if state is not None:
-                try:
-                    merged = merge_rejects(merged, parse_rejects(state.cursor))
-                except ValueError:
-                    log.warning("store.reject_cursor_unreadable")
-        prune_rejects(merged, self.clock.now())
-        latest = incoming
-        if (
-            current
-            and current.last_success
-            and (not incoming.last_success or current.last_success > incoming.last_success)
-        ):
-            latest = current
-        row = latest.model_copy(update={"cursor": dump_rejects(merged)})
-        await self.hot.set_ingest_state(row)
+    def cached_rejects(self) -> IngestState | None:
+        return self.hot.cached_rejects()
+
+    def _cache_rejects(self, incoming: IngestState) -> IngestState:
+        row = combine_rejects(self.cached_rejects(), incoming, self.clock.now())
+        self.hot.queue_rejects(row)
         return row
+
+    async def _load_history(self, stories: Sequence[Story], cutoff: datetime) -> None:
+        if not self._warmed:
+            with self._recovery_write():
+                rejects = await self.remote.get_ingest_state(FUTURE_REJECTS_KEY)
+                if rejects is not None:
+                    self._startup_copies.append((self._cache_rejects(rejects), False))
+        with self._recovery_write():
+            await self._retire_old_alert_keys(stories, cutoff)
 
     async def _retire_old_alert_keys(self, stories: Sequence[Story], cutoff: datetime) -> None:
         """A story still inside the window can have alerted before it (a story that runs for
@@ -424,7 +436,7 @@ class DurableStore(RejectWriter):
         """Keep offline recovery copies during replay and drain, never on enqueue."""
         if isinstance(row, IngestState):
             with self._recovery_write():
-                await asyncio.to_thread(self.recovery.kv_set, row.key, row.model_dump_json())
+                await self.recovery.save_cache(row.key, row.model_dump_json())
             return
         # A deferred alert can be updated on every poll. Its key only
         # needs one copy, even if the observed price keeps changing.
@@ -441,7 +453,7 @@ class DurableStore(RejectWriter):
                 saved = await self._cached(key)
                 value = row.model_dump_json()
                 if saved is None or (local and saved != value):
-                    await asyncio.to_thread(self.recovery.kv_set, key, value)
+                    await self.recovery.save_cache(key, value)
 
     async def _forget(self, key: str, *, defer: bool = False) -> None:
         if defer:
@@ -493,10 +505,9 @@ class DurableStore(RejectWriter):
 
     async def _replay_pending_into_hot(self) -> None:
         query = "SELECT id, op, doc FROM outbox ORDER BY id"
-        rows = self.localdb.fetch_sync(query)
-        rejects = await self.recovery.read_cache(query)
-        self._pending_rejects = len(rejects)
-        rows.extend(rejects)
+        await self._replay_rows(self.localdb.fetch_sync(query))
+
+    async def _replay_rows(self, rows: Sequence[tuple[Any, ...]]) -> None:
         for _, op, doc in rows:
             try:
                 copy = await self._apply(self.hot, op, json.loads(doc), hot=True)
@@ -513,10 +524,11 @@ class DurableStore(RejectWriter):
         if self._closed:
             return
         self._closed = True
+        for task in (self._loading, self._history, self._maintenance):
+            if task is not None:
+                task.cancel()
         try:
-            # Finish the local queue even if Mongo is unavailable during drain.
-            await self._wait_for_rejects()
-            await self.drain()
+            await self._drain_primary()
         except Exception as exc:
             log.warning("store.final_drain_failed", error=type(exc).__name__)
         try:
@@ -547,7 +559,7 @@ class DurableStore(RejectWriter):
             model = _MODEL_OPS[op][1].model_validate(data)
             if isinstance(model, IngestState) and model.key == FUTURE_REJECTS_KEY:
                 # Never send an older partial cursor over the union loaded at startup.
-                row = await self._cache_rejects(model)
+                row = self._cache_rejects(model)
                 if not hot:
                     await target.set_ingest_state(row)
                 return row
@@ -573,6 +585,7 @@ class DurableStore(RejectWriter):
                 data["older_than"],
                 data["unset_fields"],
                 skip_alerted=bool(data.get("skip_alerted", False)),
+                non_alerted_fields=data.get("non_alerted_fields", ()),
             )
         elif op == "expire":
             await target.expire(data["now"])
@@ -607,20 +620,43 @@ class DurableStore(RejectWriter):
             await asyncio.gather(pending, return_exceptions=True)
             raise
 
-    async def drain(self) -> int:
-        """Replay pending rows in order until the outbox is empty or Mongo fails. Returns how
-        many rows reached Mongo. Never raises: an outage or a systemic refusal (auth, quota,
-        several dead rows in a row) pauses with ``mode`` degraded and keeps the rows; only an
-        error about one document sends that row to ``outbox_dead``."""
+    async def _drain_primary(self) -> int:
+        # Only the original queue can hold the lock needed by final drain.
         async with self._drain_lock:
-            copies: list[Alert | IngestState] = []
+            return await self._drain()
+
+    async def _maintain(self) -> int:
+        async with self._maintenance_lock:
+            await self.wait_for_recovery()
+            if not self._recovery_open or self._closed:
+                return 0
+            await self._wait_for_rejects()
+            copies, self._copies = self._copies, []
             try:
-                return await self._drain(copies)
+                if self._remote_ready and self.mode is StoreMode.MONGO:
+                    return await self._drain_rejects(copies)
+            except Exception as exc:
+                log.warning("store.reject_drain_failed", error=type(exc).__name__)
             finally:
-                # Shutdown can cancel a later Mongo request or the copying
-                # itself. Finish acknowledged rows before releasing the lock.
-                if copies or self._startup_copies or self._expired:
-                    await self._finish_write(self._save_copies(copies))
+                await self._finish_write(self._save_copies(copies))
+                if self._prune_due:
+                    self._prune_due = False
+                    with self._recovery_write():
+                        await self._prune_alert_keys()
+                        await self._prune_groups()
+            return 0
+
+    async def drain(self) -> int:
+        """Explicit drain includes optional copies. The live drainer schedules them separately."""
+        try:
+            moved = await self._drain_primary()
+        except asyncio.CancelledError:
+            await self._finish_write(self._finish_maintenance())
+            raise
+        return moved + await self._maintain()
+
+    async def _finish_maintenance(self) -> None:
+        await self._maintain()
 
     async def _save_copies(self, copies: list[Alert | IngestState]) -> None:
         # Delete stale keys before installing their replacements. Replay
@@ -652,8 +688,10 @@ class DurableStore(RejectWriter):
         self._pending_rejects -= 1
         self.drained += 1
 
-    async def _drain(self, copies: list[Alert | IngestState]) -> int:
+    async def _drain(self) -> int:
         moved = 0
+        deferred = 0
+        defer_stories = False
         dead_run = 0
         try:
             try:
@@ -661,23 +699,31 @@ class DurableStore(RejectWriter):
             except Exception as exc:
                 raise _Pause(exc) from exc
             while True:
-                rows = self.localdb.fetch_sync(
-                    "SELECT id, collection, op, doc, created FROM outbox ORDER BY id LIMIT ?",
-                    (self.batch,),
-                )
+                query = "SELECT id, collection, op, doc, created FROM outbox ORDER BY id LIMIT ?"
+                if deferred:
+                    rows = self.localdb.fetch_sync(query + " OFFSET ?", (self.batch, deferred))
+                else:
+                    rows = self.localdb.fetch_sync(query, (self.batch,))
                 if not rows:
                     break
                 for row in rows:
                     try:
-                        copy = await self._call(
-                            self._apply(self.remote, row[2], json.loads(row[3]))
-                        )
-                    except asyncio.CancelledError:
-                        # A cancelled primary request must not strand the independent
-                        # reject queue. Leave any failed reject in SQLite for retry.
-                        with self._recovery_write():
-                            await self._drain_rejects(copies)
-                        raise
+                        op, raw = row[2], json.loads(row[3])
+                        # A previous version could queue a rejected URL here. Leave it
+                        # and T3's ordered story compactions for the live drainer. The
+                        # final drain still delivers later alert rows in this batch.
+                        story_step = op == "compact" and row[1] == "stories"
+                        if story_step and (
+                            raw.get("skip_alerted") or raw.get("non_alerted_fields")
+                        ):
+                            defer_stories = True
+                        if self._closed and (
+                            (story_step and defer_stories)
+                            or (op == "set_ingest_state" and raw.get("key") == FUTURE_REJECTS_KEY)
+                        ):
+                            deferred += 1
+                            continue
+                        copy = await self._call(self._apply(self.remote, op, raw))
                     except Exception as exc:
                         if is_systemic(exc) or dead_run + 1 >= DEAD_RUN_PAUSE:
                             raise _Pause(exc) from exc
@@ -687,15 +733,9 @@ class DurableStore(RejectWriter):
                     dead_run = 0
                     self.localdb.execute_sync("DELETE FROM outbox WHERE id = ?", (row[0],))
                     if copy is not None:
-                        copies.append(copy)
+                        self._copies.append(copy)
                     moved += 1
                     self.drained += 1
-            # A failed reject copy must leave acknowledged alert rows drained.
-            try:
-                await self._wait_for_rejects()
-                moved += await self._drain_rejects(copies)
-            except Exception as exc:
-                raise _Pause(exc) from exc
         except _Pause as pause:
             self._degrade(pause.cause)
             return moved
@@ -704,6 +744,11 @@ class DurableStore(RejectWriter):
         else:  # nothing was written: only a real answer from Mongo ends an outage
             await self._probe()
         return moved
+
+    async def flush_primary(self) -> bool:
+        """Retention depends only on bar delivery. Cancellation must release the drainer."""
+        await self._drain_primary()
+        return self.mode is StoreMode.MONGO and self.outbox_depth() == 0
 
     async def flush(self) -> bool:
         """Drain now; True only if every queued row (so far) is in Mongo."""
@@ -729,7 +774,10 @@ class DurableStore(RejectWriter):
         while True:
             self._wake.clear()
             had_rows = self.outbox_depth() > 0
-            await self.drain()
+            await self._drain_primary()
+            self._evict_hot()
+            if self._maintenance is None or self._maintenance.done():
+                self._maintenance = asyncio.create_task(self._finish_maintenance())
             if self.mode is StoreMode.DEGRADED:
                 if not had_rows:
                     await self._probe()
@@ -737,7 +785,6 @@ class DurableStore(RejectWriter):
                     await self.clock.sleep(self._backoff)
                     self._backoff = min(self._backoff * 2, self.backoff_max_s)
                     continue
-            await self._maybe_evict()
             try:
                 await self.clock.wait_for(self._wake.wait(), self.idle_s)
             except TimeoutError:
@@ -745,6 +792,11 @@ class DurableStore(RejectWriter):
                     await self._probe()
 
     async def _maybe_evict(self) -> None:
+        self._evict_hot()
+        if self._prune_due:
+            await self._maintain()
+
+    def _evict_hot(self) -> None:
         now = self.clock.now()
         if self._last_evict is not None and now - self._last_evict < EVICT_EVERY:
             return
@@ -754,8 +806,7 @@ class DurableStore(RejectWriter):
         removed = self.hot.evict_before(now - self.hot_window - EVICT_SLACK)
         if removed:
             log.info("store.hot_evicted", rows=removed)
-        await self._prune_alert_keys()
-        await self._prune_groups()
+        self._prune_due = True
 
     # ================================================================ read helpers
     def _in_window(self, since: datetime | None) -> bool:
@@ -967,6 +1018,8 @@ class DurableStore(RejectWriter):
 
     # ================================================================ ingest state
     async def get_ingest_state(self, key: str) -> IngestState | None:
+        if key == FUTURE_REJECTS_KEY:
+            return self.cached_rejects()
         got = await self.hot.get_ingest_state(key)
         if got is not None or self._warmed:
             return got  # after warm-up the hot store holds every watermark
@@ -975,7 +1028,14 @@ class DurableStore(RejectWriter):
             await self.hot.set_ingest_state(remote)  # cache, not a write
         return remote
 
+    async def _save_rejects(self, state: IngestState) -> None:
+        await self.set_ingest_state(state)
+
     async def _enqueue_reject(self, s: IngestState) -> None:
+        if self._loading is not None:
+            await asyncio.shield(self._loading)
+        if not self._recovery_open:
+            return
         payload = json.dumps(_enc(s.model_dump(mode="python")))
         async with self._reject_lock:
             await self.recovery.execute(
@@ -985,7 +1045,7 @@ class DurableStore(RejectWriter):
             self._pending_rejects += 1
         if self._wake is not None:
             self._wake.set()
-        await self._cache_rejects(s)
+        self._cache_rejects(s)
 
     async def set_ingest_state(self, s: IngestState) -> None:
         if s.key == FUTURE_REJECTS_KEY:
@@ -1005,11 +1065,18 @@ class DurableStore(RejectWriter):
         unset_fields: Sequence[str],
         *,
         skip_alerted: bool = False,
+        non_alerted_fields: Sequence[str] = (),
     ) -> int:
         """Compacts the hot rows now (the count returned) and queues the same step for
-        Mongo, where it runs as one ``update_many`` when the row drains."""
+        Mongo. Both T3 passes share the original story compaction row."""
         n = await self.hot.compact(
-            kind, from_tier, to_tier, older_than, unset_fields, skip_alerted=skip_alerted
+            kind,
+            from_tier,
+            to_tier,
+            older_than,
+            unset_fields,
+            skip_alerted=skip_alerted,
+            non_alerted_fields=non_alerted_fields,
         )
         self._enqueue(
             kind,
@@ -1021,6 +1088,7 @@ class DurableStore(RejectWriter):
                 "older_than": older_than,
                 "unset_fields": list(unset_fields),
                 "skip_alerted": skip_alerted,
+                "non_alerted_fields": list(non_alerted_fields),
             },
         )
         return n
