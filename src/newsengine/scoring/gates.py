@@ -309,7 +309,7 @@ class AlertGates:
 
     # ------------------------------------------------------------ history across sources
     def apply_reset(self, ticker: str, at: datetime | None) -> bool:
-        """The one place where a fired step or a standing hold ends [O-51, D-24].
+        """The one place where a fired step or a standing hold ends [O-51, O-77].
 
         ``at`` is the date of a live quote under the re-arm level. It ends only what is
         dated strictly before it (a quote dated exactly at an alert is the one that made it,
@@ -369,7 +369,7 @@ class AlertGates:
         """With known history, a step delivered on the current arm at or above a hold, on
         the same side, stands in for it: the hold ends. True when one did. The engine
         calls this at every join of the sources and after every poll, so the hold ends at
-        the same point whether Mongo came back before or after that step [D-24]."""
+        the same point whether Mongo came back before or after that step [O-77]."""
         released = False
         for tk, dirs in list(self.standing.items()):
             for d in [d for d, (level, _) in dirs.items() if self.step_fired(tk, level, d)]:

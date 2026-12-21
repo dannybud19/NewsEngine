@@ -44,7 +44,7 @@ MONGO: dict[str, dict[float, bool]] = {
 }
 # late: no quote succeeds in the first three minutes. The reference price is then
 # provisional for some minutes more, so the move starts at minute 10 instead of 4: a move
-# already there on the first quote that can be judged is a D-24 hold, not this rule.
+# already there on the first quote that can be judged is a O-77 hold, not this rule.
 QUOTES = {"live": 4, "late": 10}
 TITLES = (
     ("Reuters", "reuters.com", "Nvidia preliminary quarterly revenue misses estimates"),

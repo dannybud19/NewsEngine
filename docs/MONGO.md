@@ -137,11 +137,11 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   Mongo is down, the engine holds that price-only step until a live reset or
   reconciliation (a change of sign alone is not a reset, as in normal running). `/health` lists it under `held_moves` (ticker and signed ladder step)
   and the log has `engine.initial_move_held`. The hold is saved in `state/local.sqlite3`,
-  so restarts during the outage keep it. Only the step present on the first quote is held: a higher step, or the other side, seen being crossed live always alerts, with known or unknown history, also while the lower step is still held (D-24, owner ruling of round 10). Live means between two quotes of the same process run: while Mongo has not answered, the first quote of every run is judged again, so a move that climbed to a higher step while the engine was stopped is held at that step, not alerted. If local state was lost, that live crossing can repeat an alert sent before the loss; this is accepted. News always uses the usual gates. An alert made before Mongo history is read gets its own key (a raised
+  so restarts during the outage keep it. Only the step present on the first quote is held: a higher step, or the other side, seen being crossed live always alerts, with known or unknown history, also while the lower step is still held (O-77, Devin run round 10, not yet confirmed by Danny). Live means between two quotes of the same process run: while Mongo has not answered, the first quote of every run is judged again, so a move that climbed to a higher step while the engine was stopped is held at that step, not alerted. If local state was lost, that live crossing can repeat an alert sent before the loss; this is accepted. News always uses the usual gates. An alert made before Mongo history is read gets its own key (a raised
   re-arm counter), so it is stored next to any earlier alert, never over it. A step
   that the SQLite alert cache shows as already sent stays sent until the move really
   drops under the re-arm level; a drop seen during the outage is saved in SQLite and
-  still counts after Mongo history is read (owner decision D-24 for the hold). When
+  still counts after Mongo history is read (O-77 for the hold, made by the Devin run and not yet confirmed by Danny). When
   Mongo returns with the alert for a held move, the hold ends. When it returns without
   one, the hold stays in `held_moves` until a live quote under the re-arm level: the
   alert may have been sent by a run whose local files are gone. A price only resets
@@ -181,7 +181,7 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   Mongo came back before or after the crossing. A step on the other side never ends it.
   A step first seen on the first quote of a run is not a live crossing, also after
   several degraded starts and above a held or recorded lower step: it is held. If the local state was lost, that
-  crossing can repeat an alert sent before the loss (accepted by the owner, D-24); it
+  crossing can repeat an alert sent before the loss (O-77: made by the Devin run, not yet confirmed by Danny); it
   is not suppressed. A move that already stands at a step on the first quote is held
   at that step and not alerted, and a step that the snapshot, SQLite or Mongo has as
   delivered is never alerted again. State written by `main` is read as main wrote it:
@@ -205,7 +205,7 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   sent: the first start after upgrading from a version without the history mark, if
   Mongo is down at that moment, and a restart during an outage after the session day
   has changed. Both clear on the first start or recovery that reaches Mongo, except for
-  a move already standing with no Mongo row, which waits for a live reset (D-24). A
+  a move already standing with no Mongo row, which waits for a live reset (O-77). A
   first quote under the first step but at or over the re-arm level holds the first
   step, since such a move has not reset. A failed
   or timed-out seed query does not extend the startup budget. The outbox

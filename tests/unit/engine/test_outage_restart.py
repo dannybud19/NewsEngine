@@ -244,7 +244,7 @@ async def test_hold_is_dropped_when_restart_finds_mongo(tmp_path: Path) -> None:
 
 
 async def test_hold_without_a_mongo_row_waits_for_a_live_reset(tmp_path: Path) -> None:
-    """D-24 as extended in round 6. Until then this case expected a push once a restart
+    """O-77 as extended in round 6. Until then this case expected a push once a restart
     found Mongo with no row. The engine cannot tell a really new move from one whose
     alert was pushed by a run whose files are gone and never reached Mongo, so the hold
     stays, saved and visible, until a live reset; the next crossing then alerts."""

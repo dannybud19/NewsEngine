@@ -308,7 +308,7 @@ class Engine:
         self._fsp_at: dict[str, datetime] = {}  # story id -> first_seen its price belongs to
         self._stale: dict[str, bool] = {}
         # Tickers whose first live quote is still to be judged: no source knew their
-        # history when the engine started [O-41, D-24]. The holds are in the gates.
+        # history when the engine started [O-41, O-77]. The holds are in the gates.
         self._pending: set[str] = set()
         self._history_day: date | None = None
         self._snapshot_history: dict[str, Any] | None = None
@@ -467,7 +467,7 @@ class Engine:
 
     async def _merge_history(self, store: Store, *, mongo: bool) -> None:
         """The one place where what was delivered and what is held is put together, at
-        every start and at every recovery [O-41, O-51, D-24].
+        every start and at every recovery [O-41, O-51, O-77].
 
         Sources: the snapshot, the event log and the SQLite alert cache (all three are in
         ``store`` by now), Mongo once it has been read (``mongo``), the hold and reset
@@ -479,7 +479,7 @@ class Engine:
         - History is known when one source vouches for it: Mongo, or a SQLite file that
           has seen Mongo history or carries today's record. Only when none does is every
           ticker unknown: its first live quote is judged and a move standing on it is
-          held [D-24]. A missing snapshot alone changes nothing.
+          held [O-77]. A missing snapshot alone changes nothing.
         - Nothing is cleared here except through ``AlertGates.settle_history``: the saved
           resets, by the normal reset rule, and a hold whose own alert turned up."""
         day = self.calendar.session_day(self.clock.now())
@@ -494,7 +494,7 @@ class Engine:
         self._pending |= set(local.get("pending", ())) & set(self.symbols)
         if mongo:
             # Mongo has answered: history is known for every ticker, so a first quote
-            # still to come is an ordinary quote. Holds already made stay [D-24].
+            # still to come is an ordinary quote. Holds already made stay [O-77].
             self._pending.clear()
             self._unreconciled.clear()
             self._mark_history_known()
@@ -503,7 +503,7 @@ class Engine:
             # "Live" is one rule: a step is crossed live only between two quotes of this
             # run. A ticker whose history is still unknown has its first quote of every
             # run judged, whatever an earlier run held or recorded: what moved while the
-            # engine was stopped was not seen, so it is held, not alerted [D-24]. A reset
+            # engine was stopped was not seen, so it is held, not alerted [O-77]. A reset
             # this file saw makes the ticker's history known from there on: every alert
             # since is in this file, so it is not judged again.
             reset_seen = {sym for sym, _ in _resets_of(resets)}
@@ -1013,7 +1013,7 @@ class Engine:
 
     def _judge_first_quotes(self, now: datetime) -> None:
         """Without history a move on the first quote could already have alerted: hold it
-        up to its step [D-24]. A hold ends only in ``AlertGates.apply_reset``."""
+        up to its step [O-77]. A hold ends only in ``AlertGates.apply_reset``."""
         for sym in sorted(self._pending & self._quoted):
             # a snapshot price is not a first quote: only a live one is judged
             state = self._states[sym]
@@ -1148,11 +1148,11 @@ class Engine:
                 and c.ladder_level is not None
                 and c.ladder_level <= held
             ):
-                continue  # this step may already have alerted before the loss [D-24]
+                continue  # this step may already have alerted before the loss [O-77]
             # Only the step present on the first quote is held. A higher step, or one on
             # the other side, is seen being crossed between two live quotes: it always
             # alerts, with known or unknown history, accepting that it may repeat an alert
-            # sent before the local state was lost [D-24, owner ruling, PR #25 round 10].
+            # sent before the local state was lost [O-77, Devin run, not confirmed by Danny].
             if is_backfill:
                 c = c.with_(is_backfill=True)
             if divert is not None and divert(c):

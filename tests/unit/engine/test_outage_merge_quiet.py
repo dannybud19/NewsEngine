@@ -63,7 +63,7 @@ async def test_without_a_reset_recovery_never_repeats_the_stored_alert(
         if dip is not None and how == "crash_wipe":
             # Nothing local survived: this is a first start whose first quote is +3.2%.
             # That is under the first step but not under the re-arm level, so (as in
-            # normal running) it is no reset: the 4% step is held [D-24] and the return
+            # normal running) it is no reset: the 4% step is held [O-77] and the return
             # to +4.6% is not alerted again, whenever Mongo returns. Until round 6 this
             # case expected a second alert under a new id when Mongo was still away.
             del rows[prior.id]

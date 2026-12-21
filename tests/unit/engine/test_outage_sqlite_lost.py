@@ -4,7 +4,7 @@ file is lost between two degraded starts, nothing local can vouch for what was s
 
 One rule, tested through ``Engine.start()`` with the real ``DurableStore``: a SQLite file
 that has neither seen Mongo history nor carries this outage's records makes every ticker's
-history unknown, whatever the snapshot says. A standing move is held [D-24], a new crossing
+history unknown, whatever the snapshot says. A standing move is held [O-77], a new crossing
 gets its own id, and no Mongo row is ever rewritten.
 """
 
@@ -278,7 +278,7 @@ async def test_older_snapshot_hold_cannot_let_a_higher_step_repeat(
 ) -> None:
     """Mongo is down with nothing local and NVDA stands at +4.5%: the 4% step is held and
     the snapshot is saved. The move then reaches +7.5%, a higher step crossed live, and
-    the 7% step alerts (owner ruling of round 10; round 9 expected it held). The older
+    the 7% step alerts (O-77, round 10; round 9 expected it held). The older
     snapshot is put back and ``local.sqlite3`` is lost. The snapshot's hold at 4% says
     nothing about what was sent after it, so the first live quote is judged afresh: the
     7% step is held, not pushed a second time, also after Mongo returns without a row."""

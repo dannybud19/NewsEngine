@@ -6,7 +6,7 @@ and recovery must keep, each checked as a property over the matrix through
       pushed again, and such an alert missing from Mongo is queued for it.
 (ii)  A Mongo alert row is never overwritten with a different alert.
 (iii) Only a live dated quote can re-arm a fired step: a snapshot or stale price cannot.
-(iv)  Unknown history means held until a live reset, even after Mongo returns [D-24].
+(iv)  Unknown history means held until a live reset, even after Mongo returns [O-77].
 
 Fix round 7 (review of dad06f5) adds the rules of the one merge of all sources:
 
@@ -151,7 +151,7 @@ async def test_alert_known_to_a_surviving_source_reaches_mongo_once(
     """Reviewer probes 2 and 3. Empty state, Mongo down, one +7.5% push, then a restart
     that keeps or loses the snapshot and the shared SQLite file. While any local source
     still knows the alert it is queued for Mongo and never repeated, here or after a
-    later start from clean state. With both files gone the move stays held [D-24]."""
+    later start from clean state. With both files gone the move stays held [O-77]."""
     clock = FakeClock(day)
     fake = FakeMongo()
     fake.down = True
@@ -222,7 +222,7 @@ async def test_mongo_rows_are_never_rewritten(
         await box.stop()
 
 
-# ------------------------------- (iv) unknown history: held until a live reset [D-24]
+# ------------------------------- (iv) unknown history: held until a live reset [O-77]
 @pytest.mark.parametrize(
     ("day", "how", "pushed_before", "direction"),
     spread(DAYS[1:], ["none", "stop", "crash"], [True, False], [1, -1], fast=3),
@@ -273,7 +273,7 @@ async def test_unknown_history_is_held_until_a_live_reset(
 
 @pytest.mark.parametrize("day", DAYS[1:])
 async def test_recovery_that_finds_the_row_ends_the_hold(tmp_path: Path, day: datetime) -> None:
-    """The other half of D-24: when Mongo returns WITH the row, the hold is answered and
+    """The other half of O-77: when Mongo returns WITH the row, the hold is answered and
     the stored alert takes over. Nothing is pushed and nothing stays held."""
     clock = FakeClock(day)
     fake, prior = await mongo_with_nvda_alert(clock, market_at(clock, day, MOVE))

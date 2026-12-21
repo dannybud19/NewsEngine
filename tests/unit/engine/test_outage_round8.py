@@ -90,7 +90,7 @@ async def test_r8_1_snapshot_between_two_steps(tmp_path: Path, day: datetime) ->
         await clock.run_until(again + 10 * MIN)
         # No id twice and no Mongo row rewritten (``Watch``). The engine restarted without
         # the 7% alert in any local source, so it holds the first quote at the 4% step
-        # [D-24]. The rise to +7.8% is a higher step crossed live: by the owner's ruling
+        # [O-77]. The rise to +7.8% is a higher step crossed live: by O-77
         # of round 10 it always alerts, once, under an id of its own, accepting that it
         # repeats the 7% alert sent before the loss (round 9 expected it held).
         during = await watch.check()

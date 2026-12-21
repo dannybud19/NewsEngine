@@ -52,7 +52,7 @@ async def test_a_delivered_or_held_step_is_never_pushed_again(
     While any source still knows the step as delivered or held, it is not pushed again
     and the hold is never lowered. Only when the second restart leaves nothing at all is
     the return a step crossed live over a held first quote: it alerts, under a new id
-    [D-24, owner ruling of round 10]."""
+    [O-77, round 10, not confirmed by Danny]."""
     clock = FakeClock(day)
     fake = FakeMongo()
     fake.down = True
@@ -70,7 +70,7 @@ async def test_a_delivered_or_held_step_is_never_pushed_again(
         known = first != NOTHING_LEFT  # some local source still has the alert as delivered
         before = await held(box)
         # Held when nothing knows the step, and next to the snapshot's delivered step when
-        # the SQLite file is new and Mongo has not answered yet (history unknown, D-24).
+        # the SQLite file is new and Mongo has not answered yet (history unknown, O-77).
         unanswered = first == "wipe" and outages == 1
         assert before == ({} if known and not unanswered else {"NVDA": 7})
         market.set_move("NVDA", day + 16 * MIN, mid)
@@ -87,7 +87,7 @@ async def test_a_delivered_or_held_step_is_never_pushed_again(
         if second == NOTHING_LEFT:
             # Nothing knew the step. The first quote of that run is held at the first
             # step (on either side); the return to +7.5% is a higher step crossed live,
-            # which always alerts, under an id of its own (owner ruling, round 10; in
+            # which always alerts, under an id of its own (O-77, round 10; in
             # round 9 this test expected no second push here).
             assert pushes[:1] == [push] and len(pushes) == 2
             assert pushes[1].payload["ladder_level"] == 7

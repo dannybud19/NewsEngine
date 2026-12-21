@@ -214,7 +214,7 @@ class InMemoryStore:
 
         Copies of one alert can disagree without one being newer (an outbox row written
         before members joined in the same poll, the cache row after). What any copy says
-        was delivered stays: the members and their dated joins are the union [D-24]."""
+        was delivered stays: the members and their dated joins are the union [O-77]."""
         current = self._alerts.get(a.id)
         if current is None:
             return self._add_alert(a, own=own)

@@ -148,7 +148,7 @@ async def test_r10_2_known_history_lets_a_further_step_alert(
     """The 4% step is held with unknown history. Mongo then answers without a row, so
     history is known (``mongo``), also after a second outage and a restart, where the
     SQLite file vouches (``sqlite``). No source has the 7% step as delivered: a live
-    crossing of it, on either side, alerts once. The 4% hold itself stays [D-24]."""
+    crossing of it, on either side, alerts once. The 4% hold itself stays [O-77]."""
     box, fake, clock, market = await held_at_four(tmp_path, day)
     watch = Watch(box, fake)
     try:
@@ -187,7 +187,7 @@ async def test_r10_2_unknown_history_a_step_crossed_live_always_alerts(
     tmp_path: Path, day: datetime, case: str
 ) -> None:
     """Owner ruling of round 10: Mongo never answers, so history stays unknown. The step
-    present on the first quote is held [D-24]. A higher step, or the other side, crossed
+    present on the first quote is held [O-77]. A higher step, or the other side, crossed
     live six minutes later alerts once under its own id; the first-quote hold stays, and
     recovery stores the alert and nothing else. Nothing alerts again afterwards."""
     first, then, levels, holds = UNKNOWN_HISTORY[case]
@@ -264,7 +264,7 @@ async def test_r10_2_mongo_back_without_a_row_then_two_live_steps(
     tmp_path: Path, day: datetime
 ) -> None:
     """The full reviewer's fourth sequence: the 4% step is held, Mongo is back at minute
-    5 with no row, so the hold stays [D-24] and history is known. The live 7% and 10%
+    5 with no row, so the hold stays [O-77] and history is known. The live 7% and 10%
     crossings both interrupt and both are stored. The 7% step delivered on the same side
     then stands in for the 4% hold, as it does when Mongo comes back after the crossing
     (round 11: the same point in both orders; round 10 left the hold until a restart)."""

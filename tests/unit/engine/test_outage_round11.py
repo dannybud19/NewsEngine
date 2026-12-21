@@ -165,7 +165,7 @@ def main_shape(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
 # The one sequence where this version deliberately alerts differently from main. NVDA
 # re-crosses while AAPL, MSFT and GOOGL still stand at +4.5%. Main opens a second
 # market-wide interrupt naming all four, which repeats three delivered steps without a
-# reset [D-24]. Here NVDA's crossing goes out alone, on the same re-arm counter.
+# reset [O-77]. Here NVDA's crossing goes out alone, on the same re-arm counter.
 #
 # In ``member_joined_after_its_reset`` AAPL alerted alone, reset, and crossed again with
 # NVDA and MSFT as a group. Main's row does not say AAPL's step is on counter 1, so main
