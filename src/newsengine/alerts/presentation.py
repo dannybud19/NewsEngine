@@ -7,28 +7,7 @@ from datetime import datetime
 from newsengine.config import Settings
 from newsengine.models import Alert, AlertKind, Direction, Tier
 from newsengine.scoring.candidates import direction_of, level_int
-from newsengine.scoring.gates import OBSERVATION_CROSSING
-
-_PEER_ARMS = "presentation:peer_arms="
-
-
-def record_peer_arms(group: Alert, arms: dict[str, int]) -> None:
-    """A later update or wake must compare against the original crossings."""
-    if any(arms.values()):
-        group.gate_trace.append(_PEER_ARMS + json.dumps(arms, sort_keys=True))
-
-
-def _original_arms(group: Alert) -> dict[str, int]:
-    # A later join has already passed the fired-step check, so it cannot
-    # duplicate a previous individual crossing. The original trace already
-    # identifies the founding members when all their arms are zero.
-    for tag in reversed(group.gate_trace):
-        if tag.startswith(_PEER_ARMS):
-            arms: dict[str, int] = json.loads(tag.removeprefix(_PEER_ARMS))
-            return arms
-        if tag.startswith("market_wide:"):
-            return dict.fromkeys(tag.removeprefix("market_wide:").split("+"), 0)
-    return dict.fromkeys(group.members, 0)
+from newsengine.scoring.gates import OBSERVATION_CROSSING, original_peer_arms
 
 
 def _displayed_crossing(row: Alert, first: int) -> tuple[int, datetime, bool]:
@@ -49,7 +28,7 @@ def present_group(group: Alert, delivered: Iterable[Alert], cfg: Settings) -> Al
     if group.kind is not AlertKind.MARKET_WIDE or not group.members:
         return group
     first = level_int(cfg.price.trigger_pct)
-    arms = _original_arms(group)
+    arms = original_peer_arms(group)
     covered = set()
     for row in delivered:
         if (

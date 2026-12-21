@@ -320,3 +320,45 @@ def test_peers_on_another_reference_do_not_make_a_group() -> None:
         "MSFT",
     ]
     assert g._peers_with("NVDA", Direction.UP, now, ReferenceType.SESSION_CLOSE) == []
+
+
+def test_late_group_respects_live_reference_and_first_bell_switch() -> None:
+    from dataclasses import replace
+
+    from newsengine.models import ReferenceType
+    from tests.fakes.scenarios import bare_gates, price_state
+
+    rig = run_scenario(dict.fromkeys(("AAPL", "NVDA", "MSFT"), [4.5] * 4), T)
+    [group] = [r.alert for r in rig.pushes() if r.alert]
+    gates = bare_gates()
+    gates.rebuild_from_alerts([], group.session_day)
+    now = et(2026, 12, 17, 16, 5)
+    after = replace(price_state("AAPL", 4.5, now), reference_type=ReferenceType.SESSION_CLOSE)
+    gates.observe("AAPL", after, now)
+    gates.recover_group(group)
+    apple = gates.ladders["AAPL"]
+    assert apple.ref_type == ReferenceType.SESSION_CLOSE.value
+    assert apple.arm == 0 and not apple.fired
+    # NVDA has no live reference yet. Its first live switch must still rearm.
+    assert gates.observe("NVDA", replace(after, ticker="NVDA"), now)
+    assert gates.ladders["NVDA"].arm == 1
+
+
+def test_late_group_cannot_reserve_a_future_cycle() -> None:
+    from tests.fakes.scenarios import bare_gates, price_state
+
+    paths = dict.fromkeys(("AAPL", "NVDA"), [4.5] * 4 + [0.0] * 4 + [4.5] * 4)
+    paths["MSFT"] = [0.0] * 8 + [4.5] * 4
+    rig = run_scenario(paths, T)
+    [group] = [r.alert for r in rig.new() if r.alert and r.alert.kind is AlertKind.MARKET_WIDE]
+    # The earlier reset already drained to Mongo, now unreachable. Apple
+    # started polling before the group copy loaded. NVDA has no live state.
+    gates = bare_gates()
+    gates.rebuild_from_alerts([], group.session_day)
+    now = T + timedelta(hours=1)
+    gates.observe("AAPL", price_state("AAPL", -4.5, now), now)
+    gates.recover_group(group)
+    apple = gates.ladders["AAPL"]
+    assert apple.arm == 0 and not apple.fired
+    nvda = gates.ladders["NVDA"]
+    assert nvda.arm == 1 and nvda.alert_ids[4, "up", 1] == group.id

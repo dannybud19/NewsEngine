@@ -1113,6 +1113,50 @@ async def test_offline_group_without_snapshot_or_event_log(tmp_path: Path, pendi
         assert remote.id == original.id and remote.members == original.members
 
 
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("original_arm", [0, 1])
+@pytest.mark.parametrize("late_join", [False, True])
+async def test_late_offline_group_preserves_new_price_cycle(
+    tmp_path, sign, original_arm, late_join
+):
+    clock = FakeClock(et(*DAY, 10))
+    fake = FakeMongo()
+    price = 100 + sign * 4.5
+    async with _restart(tmp_path, fake, clock, "first") as (engine, store):
+        if original_arm:
+            await _poll_group(engine, clock, {"AAPL": price}, 4)
+            await _poll_group(engine, clock, {"AAPL": 100}, 1)
+            clock.advance(3600)
+        prices = dict.fromkeys(("NVDA", "GOOGL", "MSFT"), price)
+        if late_join:
+            await _poll_group(engine, clock, prices, 4)
+        prices["AAPL"] = price
+        await _poll_group(engine, clock, prices, 4)
+        [group] = [a for a in await store.hot.alerts() if a.kind is AlertKind.MARKET_WIDE]
+        assert "AAPL" in group.members
+        assert engine.gates.ladders["AAPL"].arm == original_arm
+        assert await store.flush()
+        fake.server.down = True
+        # Only the reset survives in the primary outbox. The group is in the
+        # recovery file, with no event log or snapshot in the next process.
+        await _poll_group(engine, clock, {"AAPL": 100}, 1)
+        assert engine.gates.ladders["AAPL"].arm == original_arm + 1
+
+    clock.advance(3600)
+    async with _restart(tmp_path, fake, clock, "fresh") as (engine, store):
+        ladder = engine.gates.ladders["AAPL"]
+        assert ladder.arm == original_arm + 1
+        assert group.id not in engine.gates.alerts
+        assert [a.id for a in store.recovered_groups] == [group.id]
+        await _poll_group(engine, clock, {"AAPL": price}, 5)
+        [event] = await bus_events(engine, "alert", "alert_deferred")
+        assert event.type == "alert" and event.payload["tickers"] == ["AAPL"]
+        assert event.payload["arm"] == original_arm + 1
+        direction = "up" if sign > 0 else "down"
+        assert ladder.alert_ids[4, direction, original_arm] == group.id
+        assert ladder.alert_ids[4, direction, original_arm + 1] == event.payload["id"]
+
+
 async def test_failed_story_attachment_keeps_story_in_gates(tmp_path: Path) -> None:
     clock = FakeClock(et(*DAY, 10, 0))
     async with _restart(tmp_path, FakeMongo(), clock, "attach") as (engine, store):

@@ -107,6 +107,23 @@ class GateResult:
     story_attachment: bool = False
 
 
+_JOIN_ARM = "group:join_arm="
+_PEER_ARMS = "presentation:peer_arms="
+
+
+def original_peer_arms(group: Alert) -> dict[str, int]:
+    # A later join has already passed the fired-step check, so it cannot
+    # duplicate a previous individual crossing. The original trace already
+    # identifies the founding members when all their arms are zero.
+    for tag in reversed(group.gate_trace):
+        if tag.startswith(_PEER_ARMS):
+            arms: dict[str, int] = json.loads(tag.removeprefix(_PEER_ARMS))
+            return arms
+        if tag.startswith("market_wide:"):
+            return dict.fromkeys(tag.removeprefix("market_wide:").split("+"), 0)
+    return dict.fromkeys(group.members, 0)
+
+
 @dataclass
 class _Ladder:
     arm: int = 0
@@ -780,6 +797,9 @@ class AlertGates:
             alert.members.append(ticker)
         alert.tickers = list(alert.members)
         alert.updated_at = now
+        # Late joiners can be on a different cycle from the founding peers.
+        if c.arm:
+            alert.gate_trace.append(_JOIN_ARM + json.dumps([ticker, c.arm]))
         alert.gate_trace.append(f"member joined {ticker}")
         return GateResult(
             "update", alert, [*trace, f"market_wide:joined by {ticker}"], group_join=True
@@ -841,6 +861,12 @@ class AlertGates:
             updated_at=now,
             is_backfill=c.is_backfill,
         )
+        if alert.kind is AlertKind.MARKET_WIDE:
+            # The first insert can be the only durable copy. Capture the
+            # founding crossings before composition or any further polls.
+            arms = {t: self.ladders[t].arm if t in self.ladders else 0 for t in alert.members}
+            if any(arms.values()):
+                alert.gate_trace.append(_PEER_ARMS + json.dumps(arms, sort_keys=True))
         alert.id = "al_" + sha1_hex(alert.dedupe_key)[:20]
         return alert
 
@@ -867,9 +893,33 @@ class AlertGates:
             for a in self.alerts.values()
         ):
             return
-        self._record(group)
+        self._record(group, late_group=True)
 
-    def _record(self, alert: Alert, c: AlertCandidate | None = None) -> None:
+    def _recover_crossings(self, group: Alert, members: list[str], direction: str) -> None:
+        arms = original_peer_arms(group)
+        for tag in group.gate_trace:
+            if tag.startswith(_JOIN_ARM):
+                ticker, arm = json.loads(tag.removeprefix(_JOIN_ARM))
+                arms[ticker] = arm
+        for tk in members:
+            # Seed missing state only. A drained reset may be unavailable
+            # offline, so never reserve a future arm on a live ladder.
+            arm = arms.get(tk, 0)
+            lad = self.ladders.setdefault(tk, _Ladder(arm=arm))
+            if arm > lad.arm:
+                continue
+            if lad.ref_type is None:
+                lad.ref_type = group.reference_type.value
+            if lad.ref_type == group.reference_type.value:
+                self._fire_ladder(lad, self.first_rung, direction, group.id, arm)
+
+    def _record(
+        self,
+        alert: Alert,
+        c: AlertCandidate | None = None,
+        *,
+        late_group: bool = False,
+    ) -> None:
         """Remember a new (or stored, on rebuild) alert in every piece of gate state."""
         self.keys.add(alert.dedupe_key)
         self.alerts[alert.id] = alert
@@ -880,6 +930,8 @@ class AlertGates:
             self.groups[d] = _Group(d, alert.window_start, alert.id, members)
             if c is not None:
                 self._fire_ladder(self._lad(c.ticker), self.first_rung, d, alert.id)
+            elif late_group:
+                self._recover_crossings(alert, members, d)
             else:  # rebuild: a group only covers the first step
                 for tk in members:
                     lad = self._lad(tk)

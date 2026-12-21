@@ -46,7 +46,7 @@ import httpx
 
 from newsengine import __version__
 from newsengine.alerts.composer import AlertComposer, PriceStateLike
-from newsengine.alerts.presentation import original_alert, present_event, record_peer_arms
+from newsengine.alerts.presentation import original_alert, present_event
 from newsengine.bus.bus import EventBus
 from newsengine.bus.log import EventLog, MemoryEventLog, SqliteEventLog
 from newsengine.clock import Clock
@@ -960,11 +960,6 @@ class Engine:
     async def _on_new(
         self, alert: Alert, c: AlertCandidate, story: Story | None, now: datetime
     ) -> None:
-        if alert.kind is AlertKind.MARKET_WIDE:
-            ladders = self.gates.ladders
-            record_peer_arms(
-                alert, {t: ladders[t].arm if t in ladders else 0 for t in alert.members}
-            )
         composed = await self._compose(alert, c, story)
         alert.updated_at = now
         await self._write(alert)
