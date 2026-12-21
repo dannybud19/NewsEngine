@@ -37,12 +37,16 @@ REJECTS = "poller:future_rejects"
 
 
 @asynccontextmanager
-async def running(path, fake, clock, backend, order):
+async def running(path, fake, clock, backend, order, trigger=4):
     db = LocalDB(path)
     remote = MongoStore("mongodb://fake", "newsengine", client_factory=fake)
     store = remote if backend == "mongo" else DurableStore(remote, InMemoryStore(), db, clock)
     engine = make_engine(
-        clock, FakeMarket(clock), store=store, cfg=settings(order, 4), event_log=SqliteEventLog(db)
+        clock,
+        FakeMarket(clock),
+        store=store,
+        cfg=settings(order, trigger),
+        event_log=SqliteEventLog(db),
     )
     try:
         await engine.start(run_children=False)

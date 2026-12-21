@@ -437,10 +437,12 @@ async def test_only_persisted_rejection_prevents_confirmation(tmp_path, failed):
 
 
 @pytest.mark.parametrize("sign", [-1, 1])
-async def test_group_update_keeps_same_poll_push_after_mongo_restart(tmp_path, sign):
+@pytest.mark.parametrize("lose_apple", [False, True])
+async def test_group_update_keeps_same_poll_push_after_mongo_restart(tmp_path, sign, lose_apple):
     order = ("AAPL", "MSFT", "NVDA", "GOOGL")
     clock = FakeClock(et(*DAY, 10).replace(microsecond=123456))
-    args = (tmp_path / "db", FakeMongo(), clock, settings(order, 3))
+    fake = FakeMongo()
+    args = (tmp_path / "db", fake, clock, settings(order, 3))
     prices = {"AAPL": 100 + sign * 4.5, "MSFT": 100 + sign * 3.5, "NVDA": 100 + sign * 3.5}
     async with durable(*args, sql_log=True) as engine:
         await poll_group(engine, clock, dict.fromkeys(order, 100), 1)
@@ -450,8 +452,14 @@ async def test_group_update_keeps_same_poll_push_after_mongo_restart(tmp_path, s
         assert apple.ts == group.ts and apple.ts.microsecond == 123456
         assert set(group.payload["members"]) == {"MSFT", "NVDA"}
         assert await engine.store.flush()
+        if lose_apple:
+            # Rehydrate just the individual push from the full-precision event
+            # log. Rounding both rows can hide the faulty comparison.
+            del fake.db()["alerts"].docs[apple.payload["id"]]
 
     async with durable(*args, sql_log=True) as engine:
+        if lose_apple:
+            assert engine.gates.alerts[apple.payload["id"]].created_at == apple.ts
         stored = engine.gates.alerts[group.payload["id"]]
         assert stored.created_at.microsecond == 123000
         await poll_group(engine, clock, {**prices, "GOOGL": 100 + sign * 3.5}, 4)
