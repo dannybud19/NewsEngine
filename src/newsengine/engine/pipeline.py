@@ -113,8 +113,6 @@ log = get_logger(__name__)
 INITIAL_MOVES_KEY = "engine:initial_moves"  # SQLite kv: holds awaiting Mongo history
 # SQLite kv: set once this file has seen Mongo history, so it knows every alert since.
 HISTORY_KNOWN_KEY = "engine:history_known"
-# Owner decision pending (PR #25 round 10): see ``Engine._further_step_of_unknown_history``.
-HOLD_FURTHER_STEPS_WHILE_UNKNOWN = True
 RESETS_KEY = "engine:resets"
 PRICE_WATERMARK_KEY = "price:poll"
 NAP_CHUNK_S = 5.0  # O-30: sleeps never longer than 5 s
@@ -1140,22 +1138,10 @@ class Engine:
                 and c.ladder_level <= held
             ):
                 continue  # this step may already have alerted before the loss [D-24]
-            if self._further_step_of_unknown_history(ticker, c):
-                d = "up" if (c.move_day or 0) > 0 else "down"
-                self.gates.merge_history(
-                    self.calendar.session_day(now),
-                    holds=[(ticker, d, c.ladder_level or 0, ps.observed_at or now)],
-                )
-                self._save_history()
-                log.warning(
-                    "engine.initial_move_held",
-                    ticker=ticker,
-                    step=c.ladder_level,
-                    move=round(c.move_day or 0.0, 3),
-                    reason="another step of a held ticker; may already have alerted",
-                    until="Mongo returns with its alert, or a live quote under the re-arm level",
-                )
-                continue
+            # Only the step present on the first quote is held. A higher step, or one on
+            # the other side, is seen being crossed between two live quotes: it always
+            # alerts, with known or unknown history, accepting that it may repeat an alert
+            # sent before the local state was lost [D-24, owner ruling, PR #25 round 10].
             if is_backfill:
                 c = c.with_(is_backfill=True)
             if divert is not None and divert(c):
@@ -1165,24 +1151,6 @@ class Engine:
             for s in open_:
                 self.enrichment.submit(s, judge(s, self.settings, stories).n, ps)
         return out
-
-    def _further_step_of_unknown_history(self, ticker: str, c: AlertCandidate) -> bool:
-        """The one case left to the owner (PR #25 round 10): a ticker is held, its
-        history is still unknown (Mongo has not answered since the start and the SQLite
-        file cannot vouch), and it now reaches another price step (a higher one, or one
-        on the other side without a quote under the re-arm level).
-
-        True holds that step as well: what alerted before the loss is unknown, so the
-        move is not pushed under a new id [D-24]. With known history the same step is an
-        ordinary crossing and alerts unless a stored row has it. To alert here too, set
-        ``HOLD_FURTHER_STEPS_WHILE_UNKNOWN`` to False; both sides are tested."""
-        return (
-            HOLD_FURTHER_STEPS_WHILE_UNKNOWN
-            and ticker in self._unreconciled
-            and bool(self.gates.standing.get(ticker))
-            and c.kind is AlertKind.PRICE_ONLY
-            and (c.ladder_level or 0) >= self.gates.first_rung
-        )
 
     async def submit(
         self, c: AlertCandidate, now: datetime, story: Story | None = None

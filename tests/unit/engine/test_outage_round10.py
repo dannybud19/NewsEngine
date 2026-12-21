@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,6 @@ from typing import Any
 import pytest
 
 from newsengine.clock import FakeClock
-from newsengine.engine import pipeline as pipeline_mod
 from newsengine.scoring import gates as gates_mod
 from newsengine.store.snapshot import SNAPSHOT_FILE
 from tests.fakes.fake_mongo import FakeMongo
@@ -174,31 +174,87 @@ async def test_r10_2_known_history_lets_a_further_step_alert(
         await box.stop()
 
 
+UNKNOWN_HISTORY = {  # the full reviewer's three sequences: first quote, live move, pushes, holds
+    "up_4_then_7": (4.5, 7.5, [7], {"NVDA": 4}),
+    "up_7_then_10": (7.5, 10.5, [10], {"NVDA": 7}),
+    "up_4_then_down_7": (4.5, -7.5, [7], {"NVDA": 4}),
+}
+
+
 @pytest.mark.parametrize("day", DAYS[1:])
-@pytest.mark.parametrize("hold", [True, False])
-async def test_r10_2_unknown_history_further_step_is_the_one_named_branch(
-    tmp_path: Path, day: datetime, hold: bool, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("case", list(UNKNOWN_HISTORY))
+async def test_r10_2_unknown_history_a_step_crossed_live_always_alerts(
+    tmp_path: Path, day: datetime, case: str
 ) -> None:
-    """The case left to the owner: Mongo never answers, so history stays unknown, and
-    the held move goes on through the 7% step. As decided for now it is held and shown
-    (``hold``). The other side of the one branch, ready for the owner's answer: the step
-    alerts under its own id and is stored next to nothing else."""
-    monkeypatch.setattr(pipeline_mod, "HOLD_FURTHER_STEPS_WHILE_UNKNOWN", hold)
-    box, fake, clock, market = await held_at_four(tmp_path, day)
+    """Owner ruling of round 10: Mongo never answers, so history stays unknown. The step
+    present on the first quote is held [D-24]. A higher step, or the other side, crossed
+    live six minutes later alerts once under its own id; the first-quote hold stays, and
+    recovery stores the alert and nothing else. Nothing alerts again afterwards."""
+    first, then, levels, holds = UNKNOWN_HISTORY[case]
+    clock = FakeClock(day)
+    fake = FakeMongo()
+    fake.down = True
+    market = FakeMarket(clock)
+    market.set_move("NVDA", day, first)
+    market.set_move("NVDA", day + 6 * MIN, then)
+    box = Box(tmp_path, fake, clock, market)
     watch = Watch(box, fake)
+    await box.start()
     try:
-        market.set_move("NVDA", day + 10 * MIN, 7.5)
+        await clock.run_until(day + 5 * MIN)
+        assert await watch.check() == [] and await held(box) == holds
         await clock.run_until(day + 14 * MIN)
         pushes = await watch.check()
-        if hold:
-            assert pushes == [] and await held(box) == {"NVDA": 7}
-        else:
-            assert [p.payload["ladder_level"] for p in pushes] == [7]
-            assert await held(box) == {"NVDA": 4}
+        assert [p.payload["ladder_level"] for p in pushes] == levels
+        assert (pushes[0].payload["move_pct"] > 0) == (then > 0)
+        assert await held(box) == holds
         fake.down = False
         await clock.run_until(day + 20 * MIN)
         assert await watch.settled() == pushes
-        assert len(await remote_on(fake).alerts()) == len(pushes)
+        assert [a.id for a in await remote_on(fake).alerts()] == [pushes[0].payload["id"]]
+        # the stored higher step on the same side now stands in for the lower hold
+        assert await held(box) == (holds if then < 0 else {})
+    finally:
+        await box.stop()
+
+
+@pytest.mark.parametrize("day", DAYS[1:])
+async def test_r10_2_a_move_standing_on_the_first_quote_stays_held(
+    tmp_path: Path, day: datetime
+) -> None:
+    """What the ruling leaves as it was: after the 4% and 7% alerts the run dies between
+    snapshots, SQLite is lost and Mongo is down. The move still stands at +7.5% on the
+    first quote of the new run: no crossing was seen live, so it is held at the 7% step
+    and never pushed again, under any id; recovery finds its row and ends the hold."""
+    clock = FakeClock(day)
+    fake = FakeMongo()
+    market = FakeMarket(clock)
+    market.set_move("NVDA", day, 4.5)
+    market.set_move("NVDA", day + 5 * MIN, 7.5)
+    box = Box(tmp_path, fake, clock, market)
+    watch = Watch(box, fake)
+    await box.start()
+    try:
+        await clock.run_until(day + 4 * MIN)
+        await box.eng.save_snapshot()
+        shutil.copy(box.state / SNAPSHOT_FILE, tmp_path / "between.json")
+        await clock.run_until(day + 9 * MIN)
+        first = await watch.settled()
+        assert [p.payload["ladder_level"] for p in first] == [4, 7]
+        await box.stop(crash=True)
+        shutil.copy(tmp_path / "between.json", box.state / SNAPSHOT_FILE)
+        box.lose_sqlite()
+        fake.down = True
+        again = clock.now()
+        await box.start()
+        await clock.run_until(again + 10 * MIN)
+        assert await watch.check() == first
+        assert await held(box) == {"NVDA": 7}
+        fake.down = False
+        await clock.run_until(again + 16 * MIN)
+        assert await watch.settled() == first
+        assert len(await remote_on(fake).alerts()) == 2
+        assert await held(box) == {}
     finally:
         await box.stop()
 
@@ -233,11 +289,9 @@ async def test_r10_2_mongo_back_with_the_earlier_alert_then_a_live_step(
 ) -> None:
     """The full reviewer's fifth sequence: an earlier run alerted the 4% step, the local
     files are gone and Mongo is down. The first quote is held at 4%. Mongo returns with
-    the 4% row: the row takes over, the hold ends, history is known, and the live 10%
-    crossing alerts and is stored next to it.
-
-    The 7% crossing happens during the outage, while history is still unknown: that is
-    the case left to the owner, and as decided for now it is held and not alerted."""
+    the 4% row: the row takes over and the hold ends. The live 7% crossing during the
+    outage and the live 10% crossing after it both alert, and Mongo ends with the rows
+    for 4%, 7% and 10%."""
     clock = FakeClock(day)
     market = FakeMarket(clock)
     market.set_move("NVDA", day, 4.5)
@@ -252,17 +306,13 @@ async def test_r10_2_mongo_back_with_the_earlier_alert_then_a_live_step(
     try:
         await clock.run_until(began + 12 * MIN)
         during = await watch.check()
-        assert [p.payload["ladder_level"] for p in during] == (
-            [] if pipeline_mod.HOLD_FURTHER_STEPS_WHILE_UNKNOWN else [7]
-        )
+        assert [p.payload["ladder_level"] for p in during] == [7]
         fake.down = False
         await clock.run_until(began + 28 * MIN)
         pushes = await watch.settled()
-        assert [p.payload["ladder_level"] for p in pushes][-1] == 10
-        assert len(pushes) == len(during) + 1
+        assert [p.payload["ladder_level"] for p in pushes] == [7, 10]
         stored = sorted(a.id for a in await remote_on(fake).alerts())
         assert stored == sorted([prior.id, *(p.payload["id"] for p in pushes)])
-        # the 4% hold ended with its row; a 7% hold made while unknown has no row and stays
-        assert await held(box) == ({} if during else {"NVDA": 7})
+        assert await held(box) == {}  # the 4% hold ended with its row
     finally:
         await box.stop()

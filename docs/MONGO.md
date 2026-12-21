@@ -137,7 +137,7 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   Mongo is down, the engine holds that price-only step until a live reset or
   reconciliation (a change of sign alone is not a reset, as in normal running). `/health` lists it under `held_moves` (ticker and signed ladder step)
   and the log has `engine.initial_move_held`. The hold is saved in `state/local.sqlite3`,
-  so restarts during the outage keep it. A hold covers only steps whose history is unknown: once Mongo has answered or the SQLite file vouches, new crossings and higher steps that no stored row has use the usual gates, also while a lower step is still held. While history is still unknown, a further step of a held ticker is held too (D-24; owner answer pending). News always uses the usual gates. An alert made before Mongo history is read gets its own key (a raised
+  so restarts during the outage keep it. Only the step present on the first quote is held: a higher step, or the other side, seen being crossed live always alerts, with known or unknown history, also while the lower step is still held (D-24, owner ruling of round 10). If local state was lost, that live crossing can repeat an alert sent before the loss; this is accepted. News always uses the usual gates. An alert made before Mongo history is read gets its own key (a raised
   re-arm counter), so it is stored next to any earlier alert, never over it. A step
   that the SQLite alert cache shows as already sent stays sent until the move really
   drops under the re-arm level; a drop seen during the outage is saved in SQLite and
@@ -171,14 +171,16 @@ The retention job runs at start and every 15 minutes (`[retention] interval_min`
   The start loads only the hot window of the cache, so it stays quick with a large
   cache (D-02). The outbox is read the same way at the start: pending writes are
   replayed in pages, and old cached alerts on their way to Mongo are left in the outbox
-  to drain in their turn. A hold covers only steps whose history is unknown. While a
-  ticker is held and its history is still unknown (Mongo has not answered since the
-  start and the SQLite file cannot vouch), every further price step of it is held too
-  (a higher step, or one on the other side reached without a quote under the re-arm
-  level): it may be the same standing move, so it is not alerted under a new id, and
-  it shows in `/health` `held_moves` until a live reset or a matching Mongo row. Once
-  history is known, a live crossing of a higher step that no stored row has alerts as
-  usual, also while the lower step is still held. A member of a market-wide row made
+  to drain in their turn. A hold covers only the step present on the first
+  quote of a run with unknown history (Mongo has not answered since the start and the
+  SQLite file cannot vouch). A higher step, or one on the other side, that the engine
+  sees being crossed between two live quotes always alerts under its own id, with known
+  or unknown history, and the hold on the first step stays in `/health` `held_moves`
+  until a live reset or a stored row that covers it. If the local state was lost, that
+  crossing can repeat an alert sent before the loss (accepted by the owner, D-24); it
+  is not suppressed. A move that already stands at a step on the first quote is held
+  at that step and not alerted, and a step that the snapshot, SQLite or Mongo has as
+  delivered is never alerted again. A member of a market-wide row made
   before members were dated is dated when another member joins later, so a reset it
   had before that join still counts after a restart; a recorded reset ends such a
   member's step once, however many starts read it. The

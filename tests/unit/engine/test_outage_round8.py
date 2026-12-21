@@ -88,16 +88,21 @@ async def test_r8_1_snapshot_between_two_steps(tmp_path: Path, day: datetime) ->
         market.set_move("NVDA", again + 5 * MIN, 7.8)
         await box.start()
         await clock.run_until(again + 10 * MIN)
-        # Fix round 9: the engine restarted without the 7% alert in any local source and
-        # holds the move at the 4% step [D-24]. While its history is unknown the rise to
-        # the 7% step is the same standing move, so it is held too and never pushed again
-        # (until round 9 this test expected a third push under a new id).
-        assert await watch.check() == first
-        assert (await box.eng.health())["held_moves"] == {"NVDA": 7}
+        # No id twice and no Mongo row rewritten (``Watch``). The engine restarted without
+        # the 7% alert in any local source, so it holds the first quote at the 4% step
+        # [D-24]. The rise to +7.8% is a higher step crossed live: by the owner's ruling
+        # of round 10 it always alerts, once, under an id of its own, accepting that it
+        # repeats the 7% alert sent before the loss (round 9 expected it held).
+        during = await watch.check()
+        assert during[:2] == first and len(during) == 3
+        assert (await box.eng.health())["held_moves"] == {"NVDA": 4}
         fake.down = False
         await clock.run_until(again + 16 * MIN)
-        assert await watch.settled() == first
-        assert len(await remote_on(fake).alerts()) == 2
+        pushes = await watch.settled()
+        assert pushes == during
+        assert pushes[2].payload["ladder_level"] == 7
+        assert pushes[2].payload["id"] not in {p.payload["id"] for p in first}
+        assert len(await remote_on(fake).alerts()) == 3
         assert (await box.eng.health())["held_moves"] == {}
     finally:
         await box.stop()
