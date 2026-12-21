@@ -11,6 +11,7 @@ import httpx
 import pytest
 import respx
 from asgi_lifespan import LifespanManager
+from httpx_sse import aconnect_sse
 
 from newsengine.api.app import create_app
 from newsengine.clock import FakeClock
@@ -283,6 +284,43 @@ async def test_events_endpoint_lists_bus_events(news_engine: Engine) -> None:
     assert "alert" in {e["type"] for e in all_}
     assert len(tail) == 1
     assert gap.status_code == 410
+
+
+ALERT_TYPES = ("alert", "alert_deferred", "alert_updated")
+
+
+async def test_alert_payloads_carry_their_seq(news_engine: Engine) -> None:
+    """O-72(n): an alert's ``seq`` is the bus seq of its first event, on the REST row and
+    on every SSE alert frame (an ``alert_updated`` keeps the original cursor)."""
+    app = create_app(news_engine.settings, engine=news_engine, test_mode=True)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ne") as c:
+        events = (await c.get("/events")).json()
+        rows = (await c.get("/alerts")).json()["items"]
+        async with aconnect_sse(
+            c, "GET", f"/stream?limit={len(events)}", headers={"Last-Event-ID": "0"}
+        ) as es:
+            frames = [e async for e in es.aiter_sse() if e.data]
+    first: dict[str, int] = {}
+    for e in events:
+        if e["type"] in ALERT_TYPES:
+            first.setdefault(e["payload"]["id"], e["seq"])
+    assert first, "the scenario must publish at least one alert"
+
+    # REST: every alert that went on the bus carries that first seq
+    by_id = {r["id"]: r for r in rows}
+    assert set(first) <= set(by_id)
+    for alert_id, seq in first.items():
+        assert by_id[alert_id]["seq"] == seq
+
+    # SSE: every alert frame's payload carries the same seq, and the first frame of an
+    # alert has it as its event id
+    sse = [f for f in frames if f.event in ALERT_TYPES]
+    assert {f.json()["id"] for f in sse} == set(first)
+    for f in sse:
+        body = f.json()
+        assert body["seq"] == first[body["id"]]
+        if f.event == "alert":
+            assert int(f.id) == body["seq"]
 
 
 async def test_lifespan_builds_and_stops_engine(
