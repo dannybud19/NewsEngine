@@ -227,6 +227,7 @@ def test_digest_shows_what_was_pushed_and_held_back(engine: FakeEngine, open_pag
     assert group.id in rows and "al_1" not in rows, "GOOGL is not told twice"
     page.click(f".row[data-id={pair.id}] .open")
     links = page.locator(f".row[data-id={pair.id}] a")
+    links.nth(1).wait_for()
     assert links.all_inner_texts() == ["First story", "Second story"]
     assert "beats estimates / Apple revenue" in page.inner_text(f".row[data-id={pair.id}]")
     page.click("text=Mark all read")
@@ -356,6 +357,7 @@ def test_the_engines_reason_is_printed_as_it_is(
         wording.no_cause_text(timedelta(hours=2)),
         "No clear news yet.",
         f"Market-wide: {wording.market_wide_text(3, 5, Direction.DOWN)}",
+        "Market-wide move: AAPL, GOOGL, MSFT down together.",
     ]
     page = open_page(engine)
     got = page.evaluate(

@@ -130,6 +130,18 @@ def test_second_alert_while_open(engine: FakeEngine, open_page: Open) -> None:
     assert "2 alerts" in page.inner_text("#pill")
 
 
+def test_a_group_names_its_stocks(engine: FakeEngine, open_page: Open) -> None:
+    page = open_page(engine, PILL)
+    group = engine.alert(
+        "AAPL", -4.3, 0.1, kind="market_wide", tickers=["AAPL", "GOOGL", "MSFT"], cause="none",
+        members=["AAPL", "GOOGL", "MSFT"], window_start=engine.at(-5),
+        reason="Market-wide: 3 of your 5 fell together",
+    )  # fmt: skip
+    engine.push("alert", group)
+    page.wait_for_selector("#pill >> text=Market-wide: 3 of your 5 fell together")
+    assert "AAPL, GOOGL and MSFT" in page.inner_text("#pill")
+
+
 def test_old_alerts_never_grow(engine: FakeEngine, open_page: Open) -> None:
     page = open_page(engine, PILL)
     engine.push("alert", engine.alert("AMZN", -4.5, 45))

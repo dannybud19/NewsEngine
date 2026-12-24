@@ -96,6 +96,7 @@ def test_words_match_the_engine() -> None:
     """The page prints the engine's reason. These are the few words it has to know itself."""
     text = js("text.js")
     assert f'NO_CAUSE = "{wording.NO_CAUSE_YET}"' in text
+    assert 'NO_STORY = "No clear news yet."' in text  # O-92
     assert f'unit: "{wording.NO_LIVE_PRICE}"' in text
     assert keys_of(text, "EVENT") == {e.value for e in EventType}
     assert keys_of(text, "SESSION") == {s.value for s in Session}

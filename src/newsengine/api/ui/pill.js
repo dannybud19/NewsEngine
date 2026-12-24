@@ -70,6 +70,7 @@ function alertBody(notch) {
   const outlets = story?.outlets?.length ?? a.sources?.length ?? 0;
   const qualifier = [m.unit, m.rest].filter(Boolean).join(" ");
   const facts = [
+    t.symbols(a).length > 1 ? t.list(t.symbols(a)) : "", // the engine's sentence only counts them
     notch ? qualifier : "",
     a.story_id && a.kind !== "market_wide"
       ? t.outletCount(outlets, story ? story.unconfirmed : a.corroboration === "single_source")

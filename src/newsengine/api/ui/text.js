@@ -112,8 +112,9 @@ export const shortSymbols = (a) => {
 };
 
 // ------------------------------------------------------------------ the reason
-export const NO_CAUSE = "No clear cause yet.";
-const ENGINE_TEXT = /^(Likely cause:|Possible cause \(|No clear (cause|news|catalyst)|Market-wide:)/;
+export const NO_CAUSE = "No clear cause yet."; // only weak stories
+export const NO_STORY = "No clear news yet."; // no story at all [O-92]
+const ENGINE_TEXT = /^(Likely cause:|Possible cause \(|No clear (cause|news|catalyst)|Market-wide)/;
 
 /**
  * Label and text of the reason line. A headline is never presented as the cause unless the
@@ -124,17 +125,16 @@ const ENGINE_TEXT = /^(Likely cause:|Possible cause \(|No clear (cause|news|cata
 export function why(a) {
   const reason = clean(a.reason);
   const by = a.reason_status === "summarised" ? "WHY · written by Claude" : "WHY";
-  if (a.cause || ENGINE_TEXT.test(reason)) return { label: by, text: reason || NO_CAUSE };
+  if (a.cause || ENGINE_TEXT.test(reason)) return { label: by, text: reason || (a.story_id ? NO_CAUSE : NO_STORY) };
   // Below: rows from before the engine graded causes.
   if (a.kind === "market_wide") {
     const verb = a.direction === "up" ? "rose" : "fell";
-    return { label: "WHY", text: `${list(symbols(a))} ${verb} together.` };
+    return { label: "WHY", text: `Market-wide: ${list(symbols(a))} ${verb} together.` };
   }
   if (a.reason_status === "summarised") return { label: by, text: reason };
   if (a.reason_status === "pending") return { label: "CHECKING", text: "Looking for the cause." };
-  if (a.reason_status === "no_catalyst" || !a.story_id || !reason) {
-    return { label: "WHY", text: NO_CAUSE };
-  }
+  if (!a.story_id) return { label: "WHY", text: NO_STORY };
+  if (a.reason_status === "no_catalyst" || !reason) return { label: "WHY", text: NO_CAUSE };
   if (a.kind === "critical_news" || a.kind === "early_move") return { label: "NEWS", text: reason };
   return { label: "WHY", text: `${NO_CAUSE} Latest headline: ${reason}` };
 }
