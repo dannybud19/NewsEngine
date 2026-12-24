@@ -34,7 +34,7 @@ NAMED_TYPES: Final = frozenset(
     }
 )
 NEVER_QUOTED: Final = frozenset({_E.OPINION, _E.PRICE_EXPLAINER, _E.INSIDER})
-DOUBT_FLAGS: Final = frozenset({"denial", "about_other"})
+DOUBT_FLAGS: Final = frozenset({"denial", "about_other", "claude_questioned"})
 _GRADE_RANK: Final = {Cause.NONE: 0, Cause.POSSIBLE: 1, Cause.LIKELY: 2}
 
 

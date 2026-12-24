@@ -310,6 +310,25 @@ class SummariserSettings(_Section):
     retry_backoff_s: float = 0.5  # doubles per attempt, max 8 s
 
 
+class SecondOpinionSettings(_Section):
+    """One cheap Claude question about unclear news (``summarise.second_opinion``) [O-95].
+    Its spend also counts towards ``summariser.monthly_budget_usd``."""
+
+    enabled: bool = False  # Danny's decision [D-13]: run `make score-news` first
+    model: str = "claude-haiku-5-5"
+    max_tokens: int = 100
+    deadline_s: float = Field(default=4.0, ge=0, le=10)  # how long an interrupt may wait for it
+    timeout_s: float = 10.0  # when the call itself is given up
+    retry_attempts: int = 1
+    daily_budget_usd: float = 0.05
+    max_calls_per_day: int = 400
+    max_per_story_per_day: int = 3
+    # USD per million tokens, Haiku 5.5, prompts up to 100k tokens
+    prices_per_mtok: dict[str, float] = Field(
+        default_factory=lambda: {"input": 0.10, "output": 0.50}
+    )
+
+
 class StorageSettings(_Section):
     # auto: MongoDB (behind the SQLite outbox) when MONGODB_URI is set, else in-memory [P9b]
     backend: Literal["auto", "memory", "mongo"] = "auto"
@@ -387,6 +406,7 @@ class Settings(BaseSettings):
     network: NetworkSettings = Field(default_factory=NetworkSettings)
     clustering: ClusteringSettings = Field(default_factory=ClusteringSettings)
     summariser: SummariserSettings = Field(default_factory=SummariserSettings)
+    second_opinion: SecondOpinionSettings = Field(default_factory=SecondOpinionSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     api: ApiSettings = Field(default_factory=ApiSettings)
     retention: RetentionSettings = Field(default_factory=RetentionSettings)

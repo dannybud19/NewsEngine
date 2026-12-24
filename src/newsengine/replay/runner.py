@@ -161,6 +161,7 @@ def replay_settings(settings: Settings, present: Iterable[str]) -> Settings:
     have = set(present) & set(REPLAYABLE)
     data = settings.model_dump(mode="python", exclude=set(SECRET_FIELDS))
     data["app"] = {**data["app"], "record": False}
+    data["second_opinion"] = {**data["second_opinion"], "enabled": False}  # never calls Claude
     prov = data["providers"]
     prov["price"]["chain"] = [p for p in prov["price"]["chain"] if p in have]
     news = prov["news"]

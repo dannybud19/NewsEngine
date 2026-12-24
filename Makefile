@@ -5,7 +5,7 @@ BIN    := $(VENV)/bin
 PY     := $(BIN)/python
 UV     := $(shell command -v uv 2>/dev/null || echo $(HOME)/.local/bin/uv)
 
-.PHONY: install lint format typecheck test test-fast test-integration check check-all secrets run demo replay-demo compare-demo feed ui-install ui-test ui-demo docker-lint clean
+.PHONY: install lint format typecheck test test-fast test-integration check check-all secrets run demo replay-demo compare-demo score-news feed ui-install ui-test ui-demo docker-lint clean
 
 install:
 	@if [ -x "$(UV)" ]; then \
@@ -96,6 +96,11 @@ replay-demo:
 compare-demo:
 	$(PY) -m newsengine compare --dir tests/fixtures/recorded/fixture-day \
 		--labels tests/fixtures/labels/fixture-day.yaml --set price.trigger_pct=3
+
+# Is the second opinion worth switching on? Needs the Claude key, shows the cost and asks first.
+# Without a key it scores the rules alone [O-95]
+score-news:
+	@$(PY) -m newsengine score-news --with-claude
 
 feed:
 	$(PY) -m newsengine feed

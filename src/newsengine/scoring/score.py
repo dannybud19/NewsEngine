@@ -28,7 +28,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from newsengine.classify.rules import DOUBT_FLAGS
+from newsengine.classify.rules import DOUBT_FLAGS, QUESTIONED_FLAG, RAISED_FLAG
 from newsengine.config import Settings
 from newsengine.models import Story
 from newsengine.news.outlets import velocity
@@ -46,6 +46,11 @@ EARNINGS_FIRST_HOUR = timedelta(hours=1)
 def in_doubt(story: Story) -> bool:
     """A denial, or news that may be about another company [O-83]."""
     return not DOUBT_FLAGS.isdisjoint(story.flags)
+
+
+def _shaky(story: Story) -> bool:
+    """In doubt, or judged by Claude alone: it may not mute a later story as its repeat."""
+    return in_doubt(story) or not {QUESTIONED_FLAG, RAISED_FLAG}.isdisjoint(story.flags)
 
 
 def story_confidence(story: Story, min_tier1: int = 2) -> float:
@@ -79,7 +84,7 @@ def novelty(story: Story, history: Sequence[Story] = ()) -> float:
             continue
         if other.event_type is not story.event_type:
             continue
-        if in_doubt(other) and not in_doubt(story):
+        if _shaky(other) and not _shaky(story):
             continue  # nothing was reported yet that this one could repeat
         gap = story.first_seen - other.first_seen
         if not timedelta(0) < gap <= FOLLOW_UP_LOOKBACK:
@@ -162,7 +167,9 @@ def judge(story: Story, cfg: Settings, history: Sequence[Story] = ()) -> NewsVer
         novelty=nov,
         confidence=story_confidence(story, tier1),
         heavy=sure and is_heavy(n, cfg),
-        critical=sure and is_critical(story, n, cfg, novelty_value=nov),
+        critical=sure
+        and QUESTIONED_FLAG not in story.flags
+        and is_critical(story, n, cfg, novelty_value=nov),
         enrich=is_enrichment_candidate(story, n, cfg),
     )
 

@@ -54,6 +54,9 @@ DENIAL_FLAG: Final[str] = "denial"  # somebody says it is not so
 # may be another company's event, or only the background of this company's story
 ABOUT_OTHER_FLAG: Final[str] = "about_other"
 DOUBT_FLAGS: Final[frozenset[str]] = frozenset({DENIAL_FLAG, ABOUT_OTHER_FLAG})
+# Only with the second opinion on [O-95]: every article of the story's type has it
+RAISED_FLAG: Final[str] = "claude_raised"
+QUESTIONED_FLAG: Final[str] = "claude_questioned"  # no interrupt at a flat price
 
 _E = EventType
 
@@ -916,6 +919,8 @@ class Classification:
     second_type: EventType | None = None
     denial: bool = False
     about_other: bool = False
+    raised: bool = False  # the type comes from Claude, not from the rules [O-95]
+    questioned: bool = False  # Claude does not see a critical event in it [O-95]
 
     @property
     def doubts(self) -> tuple[str, ...]:
