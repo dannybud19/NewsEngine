@@ -29,6 +29,10 @@ Before the engine is built, ``serve`` locks the state folder and takes the port,
 copy ends with one line and touches nothing. Ctrl-C, a bad config and a folder it cannot write
 to end with one line too. The log is plain text on a terminal and JSON everywhere else;
 ``app.log_json`` in config.toml (or ``NE_APP__LOG_JSON``) forces one of them.
+
+``setup``, ``doctor`` and ``service`` (``newsengine.golive``, O-90) are the way to go live: ask
+for the keys and test them, say in plain words what is wrong, and keep the engine running on a
+Mac.
 """
 
 from __future__ import annotations
@@ -52,7 +56,12 @@ from pydantic_settings import SettingsError
 
 from newsengine.clock import Clock, ScaledClock, SystemClock
 from newsengine.config import DEFAULT_CONFIG_PATH, SECRET_FIELDS, Settings, load_settings
-from newsengine.logging import configure_logging, get_logger, route_stdlib_logging
+from newsengine.logging import (
+    RotatingFile,
+    configure_logging,
+    get_logger,
+    route_stdlib_logging,
+)
 
 log = get_logger(__name__)
 
@@ -81,11 +90,15 @@ def _parser() -> argparse.ArgumentParser:
     )
     s.add_argument("--port", type=int, default=None, help="port (default api.port, 8787)")
     s.add_argument("--state-dir", default=None, help="snapshot + SQLite folder (app.state_dir)")
+    s.add_argument(
+        "--log-file", type=Path, default=None, help="log here instead (3 files of 5 MB are kept)"
+    )
     s.add_argument("--demo", action="store_true", help="replay the recorded fixture day")
     s.add_argument("--demo-dir", type=Path, default=DEMO_DIR, help="recordings to replay")
     s.add_argument("--speed", type=float, default=60.0, help="demo clock speed (x real time)")
     c = sub.add_parser("check-config", help="print the effective config, secrets masked")
     c.add_argument("--config", type=Path, default=None)
+    _golive_args(sub)
     r = sub.add_parser("replay", help="replay recorded days on simulated time (D-14)")
     _replay_source_args(r)
     r.add_argument("--config", type=Path, default=None, help="config.toml (default ./config.toml)")
@@ -136,6 +149,24 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
+def _golive_args(sub: Any) -> None:
+    dr = sub.add_parser("doctor", help="check keys, folders and feeds, and say what to do")
+    dr.add_argument("--config", type=Path, default=None)
+    dr.add_argument("--offline", action="store_true", help="only what needs no internet")
+    st = sub.add_parser("setup", help="ask for the keys, test each one and save them in .env")
+    st.add_argument("--offline", action="store_true", help="save the keys without testing them")
+    sv = sub.add_parser("service", help="run in the background on a Mac (not yet tried on a Mac)")
+    ssub = sv.add_subparsers(dest="service_cmd", required=True)
+    ssub.add_parser("install", help="start now and at every login; also restarts it")
+    ssub.add_parser("uninstall", help="stop it and take it out of login")
+    ssub.add_parser("status", help="is it running, and its last warnings")
+    lg = ssub.add_parser("logs", help="the end of the log")
+    lg.add_argument("-n", "--lines", type=int, default=50)
+    lg.add_argument("-f", "--follow", action="store_true", help="keep printing new lines")
+    rn = ssub.add_parser("run", help="what macOS starts; not for the terminal")
+    rn.add_argument("--log-file", type=Path, required=True)
+
+
 def _replay_source_args(p: argparse.ArgumentParser) -> None:
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--day", type=date.fromisoformat, help="one day: <recordings>/YYYY-MM-DD")
@@ -147,6 +178,11 @@ def _replay_source_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--labels", type=Path, default=None, help="labels.yaml of what mattered")
     p.add_argument("--out", type=Path, default=None, help="output folder (default runs/<name>)")
     p.add_argument("--log-level", default="ERROR", help="engine log level during the replay")
+
+
+class NotNow(SystemExit):
+    """``serve`` could not start, but nothing is wrong with the settings: the port or the
+    folder is taken, or the disk is full. The background service tries again."""
 
 
 # ---------------------------------------------------------------- settings
@@ -297,7 +333,7 @@ async def serve(args: argparse.Namespace) -> int:
     )
     from newsengine.engine.pipeline import Engine
     from newsengine.engine.storage import StorageConfigError, store_backend
-    from newsengine.lock import StartError, claim_state_dir
+    from newsengine.lock import BusyError, StartError, claim_state_dir
     from newsengine.market.calendar import StaticCalendar, make_calendar
     from newsengine.recording.replay import ReplayTransport
     from newsengine.replay.runner import recording_lines
@@ -306,10 +342,13 @@ async def serve(args: argparse.Namespace) -> int:
     host = args.host or settings.api.host
     port = settings.api.port if args.port is None else args.port
     check_bind(host, unsafe=args.unsafe_bind)  # before anything else
+    sink = RotatingFile(args.log_file) if args.log_file is not None else None
     asked = "log_json" in settings.app.model_fields_set
-    as_json = settings.app.log_json if asked else not sys.stderr.isatty()
-    configure_logging(settings.app.log_level, json=as_json, known_secrets=known_secrets(settings))
-    route_stdlib_logging(settings.app.log_level, json=as_json)
+    as_json = settings.app.log_json if asked else sink is None and not sys.stderr.isatty()
+    configure_logging(
+        settings.app.log_level, json=as_json, known_secrets=known_secrets(settings), sink=sink
+    )
+    route_stdlib_logging(settings.app.log_level, json=as_json, sink=sink)
     if args.demo:
         state_dir = args.state_dir or tempfile.mkdtemp(prefix="newsengine-demo-")
     else:
@@ -317,6 +356,8 @@ async def serve(args: argparse.Namespace) -> int:
     try:  # before the engine opens a database or calls a provider
         lock = claim_state_dir(Path(state_dir))
         sockets = bind_sockets(host, port)
+    except BusyError as exc:
+        raise NotNow(str(exc)) from None
     except StartError as exc:
         raise SystemExit(str(exc)) from None
     log_paths(args.config, settings, state_dir)
@@ -360,7 +401,7 @@ async def serve(args: argparse.Namespace) -> int:
             transport=transport,
         )
     except (sqlite3.Error, OSError) as exc:
-        raise SystemExit(f"cannot use the state folder {state_dir}: {exc}") from None
+        raise NotNow(f"cannot use the state folder {state_dir}: {exc}") from None
     app = create_app(settings, engine=engine, manage_engine=True)
     config = uvicorn.Config(
         app,
@@ -371,9 +412,10 @@ async def serve(args: argparse.Namespace) -> int:
         lifespan="on",
         timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_S,
     )
-    await EngineServer(config, sockets, engine.bus.close_subscribers).serve()
+    server = EngineServer(config, sockets, engine.bus.close_subscribers)
+    await server.serve()
     os.close(lock)
-    return 0
+    return 1 if server.failed else 0
 
 
 def log_paths(config: Path | None, settings: Settings, state_dir: str) -> None:
@@ -575,6 +617,18 @@ def _run(args: argparse.Namespace) -> int:
         return feed(args)
     if args.cmd == "serve":
         return asyncio.run(serve(args))
+    if args.cmd == "doctor":
+        from newsengine.golive import doctor
+
+        return asyncio.run(doctor.main(args.config, offline=args.offline))
+    if args.cmd == "setup":
+        from newsengine.golive import setup
+
+        return asyncio.run(setup.main(offline=args.offline))
+    if args.cmd == "service":
+        from newsengine.golive import service
+
+        return service.main(args)
     if args.cmd in ("replay", "compare"):
         from newsengine.replay.labels import LabelError
 

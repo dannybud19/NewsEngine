@@ -25,6 +25,10 @@ class StartError(RuntimeError):
     """The engine cannot start. The message is one line for the person at the keyboard."""
 
 
+class BusyError(StartError):
+    """The folder or the port is taken: trying again later can work."""
+
+
 def claim_state_dir(state_dir: Path) -> int:
     """Create the folder and lock it. Returns the open lock file: keep it until exit."""
     path = state_dir / LOCK_FILE
@@ -40,7 +44,7 @@ def claim_state_dir(state_dir: Path) -> int:
             pid = os.read(fd, 32).decode("ascii", "replace").strip()
             os.close(fd)
             who = f" (process {pid})" if pid else ""
-            raise StartError(
+            raise BusyError(
                 f"NewsEngine is already running{who} on the state folder {state_dir}. "
                 "Stop it first, or use another folder with --state-dir."
             ) from exc
