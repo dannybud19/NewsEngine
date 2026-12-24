@@ -42,7 +42,7 @@ from datetime import datetime, time, timedelta
 from typing import Any
 
 from newsengine.clock import Clock
-from newsengine.logging import get_logger
+from newsengine.logging import get_logger, mask_text
 from newsengine.models import Article, IngestState, NewsItem, Session, url_key_for
 from newsengine.news.normalise import (
     MAX_FIRST_SIGHT_AGE,
@@ -262,7 +262,7 @@ class NewsPoller:
                 watermark=st.watermark if st else None,
                 cursor=self._cursor_of(name, st.cursor if st else None),
                 consecutive_failures=(st.consecutive_failures if st else 0) + 1,
-                last_error=f"{type(exc).__name__}: {exc}"[:200],
+                last_error=mask_text(f"{type(exc).__name__}: {exc}")[:200],
             )
         )
 

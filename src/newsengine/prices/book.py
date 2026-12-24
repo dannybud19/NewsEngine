@@ -550,6 +550,18 @@ class PriceBook:
         i = bisect.bisect_right(st.times, t)
         return st.prices[i - 1] if i else None
 
+    def history(
+        self, ticker: str, since: datetime | None = None, *, limit: int
+    ) -> list[tuple[datetime, float]]:
+        """(provider time, price) at or after ``since``, oldest first, at most the newest
+        ``limit`` (72 h are kept). Read only: an unknown ticker is empty, not created."""
+        st = self._t.get(ticker.upper())
+        if st is None:
+            return []
+        lo = 0 if since is None else bisect.bisect_left(st.times, since)
+        lo = max(lo, len(st.times) - limit)
+        return list(zip(st.times[lo:], st.prices[lo:], strict=True))
+
     def move_since(self, ticker: str, t: datetime, window_min: float = 60) -> float:
         """Largest move (signed, by absolute size) vs ``price_at(t)`` over the ``window_min``
         after ``t``. 0.0 when there is no price at ``t``. Drives the 1.5% early bar [O-35]."""

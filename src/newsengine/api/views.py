@@ -13,7 +13,14 @@ from typing import TYPE_CHECKING
 
 from newsengine.alerts.composer import SESSION_SHORT
 from newsengine.alerts.presentation import present_direction
-from newsengine.api.schemas import DigestView, StoryView, TickerDetail, TickerView
+from newsengine.api.schemas import (
+    DigestView,
+    PriceHistory,
+    SessionPrice,
+    StoryView,
+    TickerDetail,
+    TickerView,
+)
 from newsengine.digest.builder import DigestBuilder
 from newsengine.models import (
     Alert,
@@ -33,6 +40,7 @@ STORY_WINDOW = timedelta(hours=24)
 HISTORY_WINDOW = timedelta(days=7)
 WHY_WINDOW = timedelta(hours=24)
 TOP_STORIES = 3
+MAX_PRICE_POINTS = 5000  # 72 h at one poll a minute is 4320
 
 
 class Views:
@@ -100,6 +108,18 @@ class Views:
         now = now or self.clock.now()
         return [await self.ticker_view(sym, now) for sym in self.engine.symbols]
 
+    def price_history(self, sym: str, since: datetime | None) -> PriceHistory | None:
+        sym = sym.upper()
+        if sym not in self.engine.symbols:
+            return None
+        rows = self.engine.book.history(sym, since, limit=MAX_PRICE_POINTS + 1)
+        session_at = self.engine.calendar.session_at
+        return PriceHistory(
+            symbol=sym,
+            points=[SessionPrice(t=t, p=p, s=session_at(t)) for t, p in rows[-MAX_PRICE_POINTS:]],
+            truncated=len(rows) > MAX_PRICE_POINTS,
+        )
+
     # ------------------------------------------------------------ stories
     def story_view(self, s: Story, history: list[Story]) -> StoryView:
         v = judge(s, self.settings, history)
@@ -117,6 +137,7 @@ class Views:
             first_seen=s.first_seen,
             last_seen=s.last_seen,
             outlets=list(s.outlets),
+            sources=list(s.sources),
             corroboration=s.corroboration,
             unconfirmed=s.corroboration.value == "single_source",
             score=round(v.n, 2),

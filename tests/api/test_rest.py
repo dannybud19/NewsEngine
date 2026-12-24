@@ -36,7 +36,7 @@ START = et(*D1, 9, 40)
 
 def _client(eng: Engine) -> httpx.AsyncClient:
     app = create_app(eng.settings, engine=eng)
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ne")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost")
 
 
 async def _running(
@@ -293,7 +293,9 @@ async def test_alert_payloads_carry_their_seq(news_engine: Engine) -> None:
     """O-72(n): an alert's ``seq`` is the bus seq of its first event, on the REST row and
     on every SSE alert frame (an ``alert_updated`` keeps the original cursor)."""
     app = create_app(news_engine.settings, engine=news_engine, test_mode=True)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ne") as c:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as c:
         events = (await c.get("/events")).json()
         rows = (await c.get("/alerts")).json()["items"]
         async with aconnect_sse(
@@ -334,7 +336,7 @@ async def test_lifespan_builds_and_stops_engine(
         eng = app.state.engine
         assert isinstance(eng, Engine) and eng.running
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://ne"
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
         ) as c:
             rows = (await c.get("/state")).json()
         assert len(rows) == 5 and all(r["price"] is None and r["stale"] for r in rows)
