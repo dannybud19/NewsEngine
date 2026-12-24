@@ -53,6 +53,15 @@ async def test_perfect_answers_are_worth_it(capsys: Any, monkeypatch: Any) -> No
     assert "Cost: $0.0" in out
 
 
+async def test_taking_right_alerts_away_is_never_worth_it(capsys: Any, monkeypatch: Any) -> None:
+    """It finds every missed event of the fresh set, but calls the tuned set's events talk."""
+    answers = labels()
+    for line in (REPO_ROOT / HEADLINES / TUNED).read_text("utf-8").splitlines():
+        answers[json.dumps(json.loads(line)["headline"])]["happened"] = False
+    out = await run(capsys, monkeypatch, FakeClaude(answers), with_claude=True)
+    assert "right alerts lost" in out and "Leave it off: it takes away" in out
+
+
 @pytest.mark.parametrize(
     ("client", "verdict"),
     [(FakeClaude(), "Leave it off"), (FakeClaude({"Headlines": "what?"}), "No verdict")],

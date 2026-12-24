@@ -94,8 +94,8 @@ shows a quiet dot, and the name of a stock you missed until you choose **Mark se
 `AMZN ▼4.5%` an alert you have not seen. `NE off` the engine is not running. The menu bar and the
 web page do not know what you read in the other one.
 
-**A second opinion from Claude** (optional, off). The news rules are careful: on headlines they had
-never seen, 9 in 10 of their alerts were right, but they missed about 6 in 10 big events. Those
+**A second opinion from Claude** (optional, off). The news rules are careful: on 72 headlines
+written for this test (not real news), 9 in 10 of their alerts were right, but they missed about 6 in 10 big events. Those
 stay quiet until the price moves. Claude can read the headlines the rules are unsure about. See
 first whether that helps:
 
@@ -107,8 +107,9 @@ It shows the cost (a few cents), asks before it spends, and ends with "Worth swi
 "Leave it off". To switch it on, set `enabled = true` under `[second_opinion]` in `config.toml`, then
 `make service`. Expect about $0.40 a month, never more than $0.05 a day.
 
-- It can find an event the rules missed. Two major newsrooms or the company must still report it.
-- It can move an alert to the digest when it is only talk. It never hides anything.
+- It can find an event the rules missed. Two major newsrooms or the company's
+  own newsroom must still report it. A press release elsewhere only reaches the digest.
+- It can move an alert to the digest when it is only talk or about another company. It never hides anything.
 - An alert waits 4 seconds at most for it. No answer means the rules decide.
 
 **Change what matters.** Edit `config.toml`: the stocks, the 4% bar, the hours, the budget.

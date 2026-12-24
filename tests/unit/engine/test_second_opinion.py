@@ -12,9 +12,11 @@ from newsengine.bus.log import MemoryEventLog
 from newsengine.clock import FakeClock
 from newsengine.cluster.embedder import HashingEmbedder
 from newsengine.engine.pipeline import Engine
-from newsengine.models import AlertKind, Tier
+from newsengine.models import AlertKind, NewsItem, Tier
+from newsengine.news.normalise import to_article
 from newsengine.store.memory import InMemoryStore
 from newsengine.summarise import FakeSummariser
+from newsengine.taxonomy import SourceKind
 from tests.fakes.market import FakeMarket, FakeNews, bus_events, engine_settings, uk
 from tests.fakes.opinions import GUIDANCE, NOTHING, TALK, FakeClaude
 
@@ -64,6 +66,9 @@ class Run:
             await self.start()
         await self.clock.run_until(t)
         return [e.payload for e in await bus_events(self.eng, "alert")]
+
+    async def sent(self) -> list[datetime]:
+        return [e.ts for e in await bus_events(self.eng, "alert")]
 
     async def rows(self) -> list[Any]:
         return list(await self.eng.store.alerts(limit=100))
@@ -134,7 +139,7 @@ async def test_without_an_answer_the_rules_push_in_seconds(tmp_path: Path, bad: 
     if bad == "budget":
         r.eng.second_opinion.budget.cfg.daily_budget_usd = 0.0
     [push], [want] = await r.until(AT + 10 * MIN), await plain.until(AT + 10 * MIN)
-    late = datetime.fromisoformat(push["created_at"]) - datetime.fromisoformat(want["created_at"])
+    late = (await r.sent())[0] - (await plain.sent())[0]  # when it left, not when it was made
     assert timedelta(0) <= late <= timedelta(seconds=5)
     assert push["kind"] == want["kind"] == "critical_news" and push["reason"] == want["reason"]
     assert len(await r.until(AT + 40 * MIN)) == 1
@@ -149,9 +154,11 @@ async def test_the_waits_for_five_stocks_do_not_add_up(tmp_path: Path) -> None:
     for sym, name in names.items():
         cut = (f"{name} cuts full-year revenue forecast", f"{name} lowers its revenue outlook")
         r.say(AT, *cut, ticker=sym)
-    got = await r.until(AT + 10 * MIN)
-    news = [datetime.fromisoformat(e["created_at"]) for e in got]
-    assert len(news) == 4 and max(news) - min(news) <= timedelta(seconds=5)
+    await r.until(AT + 10 * MIN)
+    asked = r.eng.second_opinion._asked.values()
+    news = await r.sent()
+    assert len(news) == 4
+    assert max(news) - min(a.sent_at for a in asked) <= timedelta(seconds=5)
     await r.eng.stop()
 
 
@@ -170,8 +177,51 @@ async def test_a_restart_repeats_nothing(tmp_path: Path, answers: dict[str, Any]
     await r.eng.stop()
 
 
+@pytest.mark.parametrize(
+    ("where", "kind"),
+    [("https://www.prnewswire.com/a", None), ("https://nvidianews.nvidia.com/a", "critical_news")],
+)
+async def test_a_press_release_wire_does_not_confirm_claude(
+    tmp_path: Path, where: str, kind: str | None
+) -> None:
+    ban = {**GUIDANCE, "event_type": "gov_action"}
+    r = Run(tmp_path, FakeClaude({"Inception": ban}))
+    await r.start()
+    title = "Acme Robotics joins Nvidia Inception to speed up warehouse automation"
+    own = "nvidia.com" in where
+    item = NewsItem(
+        provider="ir_rss" if own else "finnhub_news",
+        url=where,
+        headline=title,
+        outlet_label="NVIDIA" if own else "PR Newswire",
+        published_at=AT,
+        first_seen_at=AT,
+        tickers=("NVDA",),
+        source_kind=SourceKind.COMPANY if own else SourceKind.WIRE,
+    )
+    await r.until(AT)
+    a = to_article(item, r.clock)
+    assert a is not None
+    a.tickers = ["NVDA"]
+    async with r.eng._lock:
+        await r.eng.on_news([a])
+    got = await r.until(AT + 20 * MIN)
+    assert [p["kind"] for p in got] == ([kind] if kind else [])
+    [row] = await r.rows()
+    assert row.unconfirmed is not own
+    await r.eng.stop()
+
+
+async def test_guidance_that_claude_calls_earnings_still_pushes(tmp_path: Path) -> None:
+    earnings = {**GUIDANCE, "event_type": "earnings"}
+    r = Run(tmp_path, FakeClaude({"Apple": earnings}))
+    r.say(AT, "Apple cuts full-year revenue forecast", "Apple lowers its revenue outlook")
+    assert [p["kind"] for p in await r.until(AT + 10 * MIN)] == ["critical_news"]
+    await r.eng.stop()
+
+
 @pytest.mark.slow  # two simulated days
-@pytest.mark.parametrize("then", [GUIDANCE, NOTHING])
+@pytest.mark.parametrize("then", [GUIDANCE, TALK])
 async def test_a_wrong_raise_cannot_mute_later_real_news(tmp_path: Path, then: Any) -> None:
     """A type only Claude gave does not make the next day's real news a mere repeat. If Claude
     also doubts the real news, it is in the digest."""

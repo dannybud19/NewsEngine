@@ -5,7 +5,8 @@ newsrooms carried it, first by the rules alone, then with Claude's answer where 
 would ask for one. Two sets:
 
 - ``fresh.jsonl``: written before anybody looked at how the rules do on it. **Never tune the
-  rules on it**, or it stops showing anything. The recommendation uses only this set.
+  rules on it**, or it stops showing anything. What Claude finds is
+  judged on this set only.
 - ``headlines.jsonl``: the rules were tuned on most of it, so they look near perfect there.
 """
 
@@ -35,6 +36,7 @@ AT_ONCE = 5
 MIN_RECOVERED = 5
 MIN_PRECISION = 0.80
 MAX_FAILED = 0.10
+MAX_LOST = 2  # right alerts of the rules that Claude may take away, per set
 
 
 @dataclass
@@ -114,6 +116,10 @@ async def run(name: str, cfg: Settings, clock: Clock, so: SecondOpinion, call: b
     return list(await asyncio.gather(*(one(i, line) for i, line in enumerate(lines))))
 
 
+def lost(rows: list[Row]) -> int:
+    return sum(r.label and r.rules and not r.claude for r in rows)
+
+
 def table(title: str, rows: list[Row], *, claude: bool) -> list[str]:
     a = score([(r.label, r.rules) for r in rows])
     b = score([(r.label, r.claude) for r in rows])
@@ -125,6 +131,7 @@ def table(title: str, rows: list[Row], *, claude: bool) -> list[str]:
         ("recall", f"{a.recall:.2f}", f"{b.recall:.2f}"),
         ("missed", str(a.missed), str(b.missed)),
         ("missed, now found", "", str(recovered)),
+        ("right alerts lost", "", str(lost(rows))),
         ("false alarms", str(a.wrong), str(b.wrong)),
         ("false alarms added", "", str(added)),
     ]
@@ -136,11 +143,14 @@ def table(title: str, rows: list[Row], *, claude: bool) -> list[str]:
     return [f"{title} ({len(rows)} headlines)", *lines, ""]
 
 
-def recommend(rows: list[Row], answers: int) -> str:
-    """From the fresh set only."""
-    asked = sum(r.ask for r in rows)
+def recommend(rows: list[Row], tuned: list[Row], answers: int) -> str:
+    """What it finds: from the fresh set only. What it breaks: from both."""
+    asked = sum(r.ask for r in [*rows, *tuned])
     if asked - answers > MAX_FAILED * asked:
         return f"No verdict: only {answers} of {asked} questions got a usable answer. Try again."
+    gone = lost(rows), lost(tuned)
+    if max(gone) > MAX_LOST:
+        return f"Leave it off: it takes away {sum(gone)} right alerts of the rules."
     a = score([(r.label, r.rules) for r in rows])
     b = score([(r.label, r.claude) for r in rows])
     found = a.missed - b.missed
@@ -189,8 +199,8 @@ async def score_news(
             print("" if with_claude else "Nothing spent. The rules alone:\n")
         if with_claude:
             fresh = await run(FRESH, cfg, clock, so, True)
-            verdict = recommend(fresh, so.answers)
             tuned = await run(TUNED, cfg, clock, so, True)
+            verdict = recommend(fresh, tuned, so.answers)
         lines = table("New wording, never used to tune the rules", fresh, claude=with_claude)
         lines += table("Wording the rules were tuned on", tuned, claude=with_claude)
         if with_claude:

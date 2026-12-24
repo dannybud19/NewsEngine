@@ -46,6 +46,7 @@ from newsengine.classify.rules import (
     ABOUT_OTHER_FLAG,
     DENIAL_FLAG,
     DOUBT_FLAGS,
+    OWN_FEED_FLAG,
     QUESTIONED_FLAG,
     RAISED_FLAG,
     RUMOUR_FLAG,
@@ -794,6 +795,9 @@ class Clusterer:
         ]
         s.confidence = max(same) if same else None
         s.flags = self._story_doubts(s, members)
+        if RAISED_FLAG in s.flags and OWN_FEED_FLAG not in s.flags and count.tier1_total < 2:
+            # a press-release wire does not confirm a type that only Claude gave [O-96]
+            s.corroboration = corroboration(dataclasses.replace(count, has_primary_source=False))
 
     def _confidence(self, a: Article, ticker: str) -> float | None:
         c = self._class.get((a.id, ticker))
@@ -822,6 +826,8 @@ class Clusterer:
             ]
             if judged and all(c is not None and c.raised for c in judged):
                 out.append(RAISED_FLAG)
+                if any(c is not None and c.own_feed for c in judged):
+                    out.append(OWN_FEED_FLAG)
             if judged and all(c is not None and c.questioned for c in judged):
                 out.append(QUESTIONED_FLAG)
         return out

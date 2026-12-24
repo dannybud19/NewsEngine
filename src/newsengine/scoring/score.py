@@ -28,7 +28,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from newsengine.classify.rules import DOUBT_FLAGS, QUESTIONED_FLAG, RAISED_FLAG
+from newsengine.classify.rules import (
+    DOUBT_FLAGS,
+    OWN_FEED_FLAG,
+    QUESTIONED_FLAG,
+    RAISED_FLAG,
+)
 from newsengine.config import Settings
 from newsengine.models import Story
 from newsengine.news.outlets import velocity
@@ -169,8 +174,9 @@ def judge(story: Story, cfg: Settings, history: Sequence[Story] = ()) -> NewsVer
     n = news_score(story, novelty_value=nov, velocity_k=cfg.scoring.velocity_k, min_tier1=tier1)
     if RAISED_FLAG in story.flags and nov > 0:  # a better type may be a repeat, never silent
         n = max(n, min(n / nov, cfg.scoring.digest_news))
-    confirmed = story.has_primary_source or story.tier1_outlets_30m >= tier1
-    # one newsroom plus Claude's word never interrupts, not even with a small price move
+    # one newsroom, or a press release anybody can pay for, plus Claude's word never
+    # interrupts, not even with a small price move
+    confirmed = OWN_FEED_FLAG in story.flags or story.tier1_outlets_30m >= tier1
     sure = not in_doubt(story) and (confirmed or RAISED_FLAG not in story.flags)
     return NewsVerdict(
         n=n,
