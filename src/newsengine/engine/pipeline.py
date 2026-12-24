@@ -1603,8 +1603,11 @@ class Engine:
     def _digest_since(self, now: datetime) -> datetime:
         # As far back as a catch-up reads: its rows carry the time of the news, and another
         # digest check may have run between the wake and the catch-up. Delivered rows are stamped.
+        # Not past the rows kept in memory: the price loop asks this, and it never waits for
+        # Mongo. Only after days away does the last digest reach further back than that.
         base = self.last_digest_at or now
-        return base - max(self.backfiller.cap, timedelta(days=1))
+        hot = timedelta(hours=self.settings.storage.hot_window_h)
+        return min(base - timedelta(days=1), now - min(self.backfiller.cap, hot))
 
     async def build_digest(self, reason: str | DigestReason) -> Digest:
         now = self.clock.now()
