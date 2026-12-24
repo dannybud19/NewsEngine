@@ -157,7 +157,7 @@ def recommend(rows: list[Row], tuned: list[Row], answers: int) -> str:
     if found >= MIN_RECOVERED and b.precision >= max(MIN_PRECISION, a.precision - 0.05):
         return (
             f"Worth switching on: it finds {found} of the {a.missed} missed events and stays "
-            "precise.\nSet `enabled = true` under [second_opinion] in config.toml, then restart."
+            "precise.\nPut NE_SECOND_OPINION__ENABLED=true in .env, then run `make service`."
         )
     return f"Leave it off: it finds {found} of the {a.missed} missed events, precision " + (
         f"{a.precision:.2f} becomes {b.precision:.2f}."
