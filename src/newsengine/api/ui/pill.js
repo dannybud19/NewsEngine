@@ -69,8 +69,10 @@ function alertBody(notch) {
   const m = t.alertMove(a);
   const outlets = story?.outlets?.length ?? a.sources?.length ?? 0;
   const qualifier = [m.unit, m.rest].filter(Boolean).join(" ");
+  const said = t.why(a).text;
+  const group = t.symbols(a); // named below when the sentence only counts them
   const facts = [
-    t.symbols(a).length > 1 ? t.list(t.symbols(a)) : "", // the engine's sentence only counts them
+    group.length > 1 && !group.every((s) => said.includes(s)) ? t.list(group) : "",
     notch ? qualifier : "",
     a.story_id && a.kind !== "market_wide"
       ? t.outletCount(outlets, story ? story.unconfirmed : a.corroboration === "single_source")
@@ -93,7 +95,7 @@ function alertBody(notch) {
     "button",
     { class: "face alert", "data-act": "pill", "data-key": "alert" },
     h("span", { class: "top" }, top),
-    h("bdi", { class: "say clamp2" }, t.why(a).text),
+    h("bdi", { class: "say clamp2" }, said),
     h("span", { class: "facts" }, facts.map((f, i) => h("span", {}, f, i < facts.length - 1 ? " ·" : ""))),
   );
 }
