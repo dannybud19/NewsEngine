@@ -185,7 +185,7 @@ def make_embedder(cfg: ClusteringSettings) -> Embedder:
             "cluster.embedder_fallback",
             wanted="minilm",
             using="hashing",
-            reason="sentence-transformers not installed (pip install -e '.[ml]')",
+            reason="sentence-transformers not installed, which is the normal setup",
             mode="lexical",
         )
         return HashingEmbedder()
