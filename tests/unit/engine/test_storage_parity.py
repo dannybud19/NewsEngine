@@ -39,6 +39,7 @@ def primary(name, now, headlines):
     return SimpleNamespace(name=name, capabilities=True, get_news=AsyncMock(return_value=items))
 
 
+@pytest.mark.usefixtures("stuck_thread")
 @pytest.mark.parametrize("start", [et(*DAY, 10), et(*DAY, 12, 59, 56)])
 @pytest.mark.parametrize("shutdown", [False, True])
 async def test_second_primary_during_rejected_url_write(tmp_path, start, shutdown):
