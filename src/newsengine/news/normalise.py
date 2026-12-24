@@ -3,6 +3,7 @@
 - ``canonical_url``: lower-case host, drop ``www.``/``m.``/``amp.``, force https, drop the
   fragment, tracking params and AMP forms, sort params, strip the trailing slash.
   ``url_key = sha1(canonical_url)``.
+- ``clean_title``: the headline Danny reads, without control or text-direction characters.
 - ``normalise_title``: NFKC, strip wire prefixes, datelines, outlet suffixes and ticker tags,
   lower-case; returns flags (update, correction, exclusive).
 - ``parse_ts``: every provider time format to UTC.
@@ -254,11 +255,24 @@ _SUFFIX = re.compile(
     re.IGNORECASE,
 )
 _WS = re.compile(r"\s+")
+# Text from a feed ends up in a terminal, a web page and a push. Terminal escape sequences,
+# control characters, the marks that reverse the reading direction and invisible spaces have no
+# place in a headline. Tabs and line breaks stay for ``_WS`` to fold into a space, and the
+# joiners used inside emoji and some scripts stay as they are.
+_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-_])")
+_UNSAFE = re.compile(
+    r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]"
+)
+
+
+def strip_unsafe(text: str) -> str:
+    """Drop control, bidi and invisible characters; an ordinary headline comes back as it was."""
+    return _UNSAFE.sub("", _ESCAPE.sub("", text))
 
 
 def clean_title(title: str) -> str:
-    """Display form: NFKC and collapsed whitespace only."""
-    return _WS.sub(" ", unicodedata.normalize("NFKC", title)).strip()
+    """Display form: NFKC, no control or bidi characters, collapsed whitespace."""
+    return _WS.sub(" ", strip_unsafe(unicodedata.normalize("NFKC", title))).strip()
 
 
 def normalise_title(title: str) -> tuple[str, TitleFlags]:
@@ -328,7 +342,8 @@ def to_article(item: NewsItem, clock: Clock, outlet_id: str | None = None) -> Ar
             now=now.isoformat(),
         )
         return None
-    if not item.headline.strip() or not item.url.strip():
+    title = clean_title(item.headline)
+    if not title or not item.url.strip():
         log.info("news.rejected", provider=item.provider, reason="empty headline or url")
         return None
     seen_at = item.first_seen_at
@@ -341,9 +356,8 @@ def to_article(item: NewsItem, clock: Clock, outlet_id: str | None = None) -> Ar
         from newsengine.news.outlets import outlet_id_for
 
         outlet_id = outlet_id_for(item)
-    title = clean_title(item.headline)
     title_norm, flags = normalise_title(title)
-    snippet = trim_snippet(item.snippet)
+    snippet = trim_snippet(strip_unsafe(item.snippet)) if item.snippet else None
     flag_list = flags.as_list()
     credit = wire_credit(item.snippet) or wire_credit(item.headline)
     if credit is not None and credit != outlet_id:

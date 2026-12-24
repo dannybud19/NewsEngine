@@ -42,7 +42,14 @@ from typing import Any
 
 import numpy as np
 
-from newsengine.classify.rules import RUMOUR_FLAG, classify
+from newsengine.classify.rules import (
+    ABOUT_OTHER_FLAG,
+    DENIAL_FLAG,
+    DOUBT_FLAGS,
+    RUMOUR_FLAG,
+    Classification,
+    classify,
+)
 from newsengine.clock import Clock
 from newsengine.cluster.embedder import Embedder, HashingEmbedder, embed_text
 from newsengine.cluster.guards import Features, hard_conflict, is_roundup, money_match
@@ -136,17 +143,20 @@ class Clusterer:
         clock: Clock,
         *,
         aliases: Mapping[str, Sequence[str]] | None = None,
+        executives: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
         self.store = store
         self.embedder = embedder
         self.cfg = cfg
         self.clock = clock
         self.aliases = {k.upper(): list(v) for k, v in (aliases or {}).items()}
+        self.executives = {k.upper(): list(v) for k, v in (executives or {}).items()}
         self._stories: dict[str, _Live] = {}
         self._by_ticker: dict[str, list[str]] = {}
         self._articles: dict[str, Article] = {}
         self._features: dict[str, Features] = {}
-        self._ptype: dict[tuple[str, str], EventType] = {}  # (article id, ticker) -> type
+        # (article id, ticker) -> what the article says about that ticker
+        self._class: dict[tuple[str, str], Classification] = {}
         self._vectors: dict[str, np.ndarray] = {}
         self._vec_cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self._roundups: dict[date, list[str]] = {}
@@ -217,8 +227,10 @@ class Clusterer:
 
     async def attach(self, story_id: str, articles: Iterable[Article]) -> list[StoryUpdate]:
         """Add enrichment articles (P6b, ARCH 10.4) to a known story as members, skipping
-        the matching layers: the enricher searched for this story, so its results belong to
-        it. Outlet stats are rebuilt through ``count_outlets()`` as for any member [O-23].
+        the matching layers, but only those that classify to the story's own event type: a
+        search for "Nvidia forecast" also finds unrelated Nvidia news, which must neither
+        confirm the story nor become its reason [O-86]. The merge guards stay out of it.
+        Outlet stats are rebuilt through ``count_outlets()`` as for any member [O-23].
         Articles already known are ignored. Returns the story update (empty if unknown)."""
         lv = self._stories.get(story_id)
         if lv is None:
@@ -228,6 +240,14 @@ class Clusterer:
             if a.id in self._articles:
                 continue
             a = a.model_copy(deep=True)
+            self._classify(a)
+            if self._type(a.id, lv.story.ticker) is not lv.story.event_type or self._separate(
+                a, lv.story
+            ):
+                log.debug("cluster.lookup_other_event", story=story_id, headline=a.title)
+                for key in [k for k in self._class if k[0] == a.id]:
+                    del self._class[key]
+                continue
             self._articles[a.id] = a
             self._features[a.id] = Features.of_article(a)
             self._join(lv, a, touched, layer="enrich")
@@ -294,8 +314,8 @@ class Clusterer:
             for aid in [i for i in self._articles if i not in keep]:
                 self._articles.pop(aid, None)
                 self._features.pop(aid, None)
-                for key in [k for k in self._ptype if k[0] == aid]:
-                    del self._ptype[key]
+                for key in [k for k in self._class if k[0] == aid]:
+                    del self._class[key]
                 self._vectors.pop(aid, None)
         for day in [d for d in self._roundups if d < ny_date(horizon)]:
             del self._roundups[day]
@@ -304,11 +324,40 @@ class Clusterer:
     # ------------------------------------------------------------ batch steps
     def _type(self, aid: str, ticker: str) -> EventType | None:
         """Event type of one article for one ticker's story."""
-        t = self._ptype.get((aid, ticker))
-        if t is not None:
-            return t
+        c = self._class.get((aid, ticker))
+        if c is not None:
+            return c.event_type
         a = self._articles.get(aid)
         return a.event_type if a is not None else None
+
+    def _doubts(self, aid: str, ticker: str) -> frozenset[str]:
+        """``denial`` and ``about_other``, for one ticker [O-83]."""
+        c = self._class.get((aid, ticker))
+        return frozenset(c.doubts) if c is not None else frozenset()
+
+    def _separate(self, a: Article, s: Story) -> bool:
+        """Same type, but not the same event [O-83]:
+
+        - another company's guidance never confirms the watched company's own (who is bought
+          in a takeover is left to the counterparty guard, as before);
+        - a report published after the denial is new information, so it starts a new story. A
+          denial itself does join the story it denies."""
+        mine = self._doubts(a.id, s.ticker)
+        if s.event_type is not EventType.TAKEOVER_TARGET and (ABOUT_OTHER_FLAG in mine) != (
+            ABOUT_OTHER_FLAG in s.flags
+        ):
+            return True
+        if DENIAL_FLAG in mine or DENIAL_FLAG not in s.flags:
+            return False
+        denied_at = max(
+            (
+                m.published_at
+                for m in (self._articles.get(i) for i in s.article_ids)
+                if m is not None and DENIAL_FLAG in self._doubts(m.id, s.ticker)
+            ),
+            default=None,
+        )
+        return denied_at is not None and a.published_at > denied_at
 
     def _feat(self, aid: str, ticker: str) -> Features | None:
         base = self._features.get(aid)
@@ -321,17 +370,30 @@ class Clusterer:
         MA_ACQUIRER for MSFT and TAKEOVER_TARGET for NVDA [review #17]. The article-level
         ``event_type`` is the one for its first ticker."""
         tickers = list(dict.fromkeys(t.upper() for t in a.tickers))
-        per = {t: classify(a, aliases=[t, *self.aliases.get(t, [])]) for t in tickers}
+        per = {
+            t: classify(
+                a,
+                # a symbol alone cannot tell whose news it is: then the wording decides
+                aliases=[t, *self.aliases[t]] if self.aliases.get(t) else [],
+                executives=self.executives.get(t, []),
+            )
+            for t in tickers
+        }
         for t, ct in per.items():
-            self._ptype[(a.id, t)] = ct.event_type
+            self._class[(a.id, t)] = ct
         if a.event_type is not None and a.source_kind is not SourceKind.FILING:
             return
         c = per[tickers[0]] if tickers else classify(a)
         a.event_type = c.event_type
         a.type_confidence = c.confidence
-        flags = [f for f in a.flags if not f.startswith(SECOND_TYPE_PREFIX) and f != RUMOUR_FLAG]
+        flags = [
+            f
+            for f in a.flags
+            if not f.startswith(SECOND_TYPE_PREFIX) and f != RUMOUR_FLAG and f not in DOUBT_FLAGS
+        ]
         if c.rumour:
             flags.append(RUMOUR_FLAG)
+        flags += c.doubts
         if c.second_type is not None:
             flags.append(SECOND_TYPE_PREFIX + c.second_type.value)
         a.flags = flags
@@ -429,6 +491,8 @@ class Clusterer:
                 fm = self._feat(m.id, ticker)
                 if fm is None or hard_conflict(fa, fm, self.cfg.money_tolerance) is not None:
                     continue
+                if self._separate(a, s):
+                    continue
                 if best is None or (sim, -rank) > (best[0], -best[1]):
                     best = (sim, rank, lv, m)
         return (best[2], best[3]) if best is not None else None
@@ -443,6 +507,8 @@ class Clusterer:
         for lv in sorted(active, key=lambda lv: (lv.story.last_seen, lv.story.id), reverse=True):
             s = lv.story
             if s.event_type is not et or self._story_conflict(fa, s) is not None:
+                continue
+            if self._separate(a, s):
                 continue
             if et is EventType.MA_ACQUIRER:
                 seed = self._feat(s.seed_article_id, ticker)
@@ -498,6 +564,8 @@ class Clusterer:
         th = self.thresholds
         fa = self._feat(a.id, ticker)
         if fa is None or self._story_conflict(fa, lv.story) is not None:
+            return None
+        if self._separate(a, lv.story):
             return None
         if lv.vec_sum is None or _cos(vec, lv.vec_sum) < th.t_low - self.cfg.centroid_margin:
             return None  # anti-chaining
@@ -680,6 +748,22 @@ class Clusterer:
             if m.type_confidence is not None and self._type(m.id, s.ticker) is s.event_type
         ]
         s.confidence = max(same) if same else None
+        s.flags = self._story_doubts(s, members)
+
+    def _story_doubts(self, s: Story, members: Sequence[Article]) -> list[str]:
+        """What the articles of the story's own type leave in doubt. One denial is enough;
+        "about another company" needs all of them."""
+        own = [
+            self._doubts(m.id, s.ticker)
+            for m in members
+            if self._type(m.id, s.ticker) is s.event_type
+        ]
+        out = []
+        if any(DENIAL_FLAG in d for d in own):
+            out.append(DENIAL_FLAG)
+        if own and all(ABOUT_OTHER_FLAG in d for d in own):
+            out.append(ABOUT_OTHER_FLAG)
+        return out
 
     @staticmethod
     def _headline_rank(m: Article) -> tuple[int, int, datetime, str]:

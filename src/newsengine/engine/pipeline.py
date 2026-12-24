@@ -257,7 +257,14 @@ class Engine:
             seed=settings.app.seed,
         )
         aliases = {t.symbol: [t.company, *t.aliases] for t in settings.tickers}
-        self.clusterer = Clusterer(store, embedder, settings.clustering, clock, aliases=aliases)
+        self.clusterer = Clusterer(
+            store,
+            embedder,
+            settings.clustering,
+            clock,
+            aliases=aliases,
+            executives={t.symbol: t.executives for t in settings.tickers},
+        )
 
         # ---- decisions [O-38, O-40, O-41]
         split = SplitGuard(settings)
