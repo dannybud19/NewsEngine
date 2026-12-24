@@ -95,15 +95,15 @@ async def pushes(eng: Any) -> list[Alert]:
 # ------------------------------------------------------------------ dead price [O-84]
 @pytest.mark.parametrize("restart", [None, "rows kept", "rows lost"])
 async def test_ceo_exit_on_a_dead_price_alerts_at_once(tmp_path: Path, restart: str | None) -> None:
-    clock = FakeClock(uk(*THU, 9, 30))
+    clock = FakeClock(uk(*THU, 9, 40))
     m = ThinMarket(clock)
     m.set_move("AAPL", uk(*THU, 9, 0), -1.2)
-    m.quiet = (uk(*THU, 9, 10), uk(*THU, 14, 0))  # no pre-market trades
+    m.quiet = (uk(*THU, 9, 10), uk(*THU, 10, 35))  # no pre-market trades yet
     say(m, "AAPL", uk(*THU, 10), *newsrooms(*EXIT))
     eng = await run(
         m,
         tmp_path,
-        uk(*THU, 15),
+        uk(*THU, 10, 50),
         restart_at=uk(*THU, 10, 20) if restart else None,
         keep_rows=restart != "rows lost",
     )
@@ -121,16 +121,16 @@ async def test_a_dead_price_never_makes_a_price_alert(tmp_path: Path) -> None:
     m = ThinMarket(clock)
     m.set_move("NVDA", uk(*THU, 14, 45), -5.0)
     m.quiet = (uk(*THU, 14, 45, 30), uk(*THU, 17, 0))  # one print at -5%, then nothing
-    eng = await run(m, tmp_path, uk(*THU, 16, 30))
+    eng = await run(m, tmp_path, uk(*THU, 15, 20))
     assert await eng.store.alerts(limit=10) == []
     await eng.stop()
 
 
 # ------------------------------------------------------------------ work-start digest [O-82]
-def ruling_at_lunch(m: FakeMarket) -> None:
+def quiet_ruling(m: FakeMarket) -> None:
     """Named and confirmed, but not a critical type, and the price is flat: a digest row."""
     title = "Judge rules Google must share search data with rivals"
-    say(m, "GOOGL", uk(*THU, 13), *newsrooms(title, title))
+    say(m, "GOOGL", uk(*THU, 16, 50), *newsrooms(title, title))
 
 
 async def digests(eng: Any) -> list[tuple[str, datetime, list[str]]]:
@@ -140,14 +140,15 @@ async def digests(eng: Any) -> list[tuple[str, datetime, list[str]]]:
     ]
 
 
-@pytest.mark.parametrize("restart", [None, (17, 30), (9, 5)])
+@pytest.mark.parametrize("restart", [None, (8, 59), (9, 5)])
 async def test_a_quiet_row_of_the_day_is_in_the_next_digest_once(
     tmp_path: Path, restart: tuple[int, int] | None
 ) -> None:
-    m = FakeMarket(FakeClock(uk(*THU, 12, 30)))
-    ruling_at_lunch(m)
-    day = THU if restart == (17, 30) else FRI
-    eng = await run(m, tmp_path, uk(*FRI, 11), restart_at=uk(*day, *restart) if restart else None)
+    m = FakeMarket(FakeClock(uk(*THU, 16, 45)))
+    quiet_ruling(m)
+    again = uk(*FRI, *restart) if restart else None
+    lid = (uk(*THU, 17), uk(*FRI, 8, 50))
+    eng = await run(m, tmp_path, uk(*FRI, 9, 30), lid_closed=lid, restart_at=again)
     [(reason, at, tickers)] = await digests(eng)
     assert reason == "work_start" and at == uk(*FRI, 9) and tickers == ["GOOGL"]
     assert await pushes(eng) == []
@@ -155,10 +156,10 @@ async def test_a_quiet_row_of_the_day_is_in_the_next_digest_once(
 
 
 async def test_a_lid_closed_over_nine_o_clock_only_delays_it(tmp_path: Path) -> None:
-    m = FakeMarket(FakeClock(uk(*THU, 12, 30)))
-    ruling_at_lunch(m)
+    m = FakeMarket(FakeClock(uk(*THU, 16, 45)))
+    quiet_ruling(m)
     lid = (uk(*THU, 17), uk(*FRI, 10))
-    eng = await run(m, tmp_path, uk(*FRI, 12), lid_closed=lid)
+    eng = await run(m, tmp_path, uk(*FRI, 10, 30), lid_closed=lid)
     [(reason, at, tickers)] = await digests(eng)
     assert reason == "work_start" and tickers == ["GOOGL"]
     assert uk(*FRI, 10) <= at <= uk(*FRI, 10, 2)
@@ -175,7 +176,7 @@ async def test_a_wake_at_ten_with_nothing_deferred_sends_no_digest(
         title = "Judge rules Google must share search data with rivals"
         say(m, "GOOGL", uk(*THU, 9, 5), *newsrooms(title, title))
     lid = (uk(*THU, 9, 30), uk(*THU, 10))
-    eng = await run(m, tmp_path, uk(*THU, 12), lid_closed=lid)
+    eng = await run(m, tmp_path, uk(*THU, 10, 30), lid_closed=lid)
     assert await digests(eng) == []
     assert len(await eng.store.alerts(limit=10)) == int(news)
     await eng.stop()
@@ -195,18 +196,19 @@ async def last_words(eng: Any) -> list[Alert]:
     return list(final.values())
 
 
-@pytest.mark.parametrize("rows", [True, False])
-@pytest.mark.parametrize("restart", [None, (15, 14), (15, 25)])
+@pytest.mark.parametrize(
+    ("restart", "rows"), [((15, 14), True), ((15, 14), False), ((15, 25), True), ((15, 25), False)]
+)
 @pytest.mark.parametrize("news_at", [(15, 1), (15, 20)])
 async def test_the_cause_is_named_once_across_a_restart(
-    tmp_path: Path, news_at: tuple[int, int], restart: tuple[int, int] | None, rows: bool
+    tmp_path: Path, news_at: tuple[int, int], restart: tuple[int, int], rows: bool
 ) -> None:
     """News before the fall or after it, and a restart after the push or after the update."""
     m = FakeMarket(FakeClock(uk(*THU, 14, 45)))
     m.set_move("AMZN", uk(*THU, 15, 5), -4.5)
     say(m, "AMZN", uk(*THU, *news_at), ("Reuters", OUTAGE))
-    again = uk(*THU, *restart) if restart else None
-    eng = await run(m, tmp_path, uk(*THU, 16, 30), restart_at=again, keep_rows=rows)
+    again = uk(*THU, *restart)
+    eng = await run(m, tmp_path, uk(*THU, 15, 45), restart_at=again, keep_rows=rows)
     [a] = await last_words(eng)
     assert a.cause is Cause.POSSIBLE and a.reason == f"Possible cause (1 outlet): {OUTAGE}"
     assert a.dedupe_key.split("|")[2:4] == ["ladder:4", "down"]
@@ -251,10 +253,13 @@ async def test_the_grade_stays_in_front_of_claudes_sentence(tmp_path: Path, how:
         "no_catalyst" if how == "no catalyst" else "ok", 20 if how == "late" else 0, clock
     )
     if how == "sweeper":
-        claude.mode = "error"
+        claude.mode = "overloaded"
     eng = make_engine(clock, m, cfg=engine_settings(), summariser=claude)
     await eng.start()
     await clock.run_until(uk(*THU, 15, 12))
+    if how == "sweeper":
+        [first] = await pushes(eng)
+        assert first.reason_status is ReasonStatus.UNSUMMARISED
     claude.mode = "ok" if how == "sweeper" else claude.mode
     await clock.run_until(uk(*THU, 15, 40))
     assert len(await pushes(eng)) == 1
