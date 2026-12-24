@@ -55,6 +55,7 @@ class Check:
     level: Level
     text: str
     refused: bool = False  # the service answered, and it does not accept this value
+    then: str = ""  # the command to run next; ``setup`` leaves it out
 
 
 @dataclass
@@ -89,7 +90,8 @@ def problem(
     bad: Level = "FAIL" if required else "warn"
     if isinstance(exc, AuthError):
         why = f" ({_status(exc)})" if _status(exc) else ""
-        return Check(name, bad, f"{service} refused this{why}. {refused}", refused=True)
+        text = f"{service} refused this{why}. {refused}"
+        return Check(name, bad, text, refused=True, then="Then run `make setup`.")
     if isinstance(exc, RateLimited):
         text = f"{service} says there were too many requests. Wait a minute, then check again."
         return Check(name, "warn", text)
@@ -145,7 +147,7 @@ async def check_alpaca(settings: Settings, net: Net) -> list[Check]:
         except StaleData as exc:  # an old trade: the key works
             quotes = list(exc.data or [])
         except ProviderError as exc:
-            again = f"Make a new key pair at {ALPACA_SITE} and paste both parts in `make setup`."
+            again = f"Make a new key pair at {ALPACA_SITE} and copy both parts."
             return [problem(name, "Alpaca", exc, refused=again, required=True)]
     absent = [s for s in settings.symbols if s not in {q.ticker for q in quotes}]
     dated = [q for q in quotes if q.prev_close_date is not None]
@@ -176,7 +178,7 @@ async def check_finnhub(settings: Settings, net: Net) -> list[Check]:
         except StaleData:
             pass
         except ProviderError as exc:
-            again = f"Copy the key again from {FINNHUB_SITE} into `make setup`."
+            again = f"Copy the key again from {FINNHUB_SITE}."
             return [problem(name, "Finnhub", exc, refused=again)]
     return [Check(name, "ok", "Key works.")]
 
@@ -194,7 +196,7 @@ async def check_massive(settings: Settings, net: Net) -> list[Check]:
         try:
             await adapter.get_news(settings.symbols[:1], since)
         except ProviderError as exc:
-            again = f"Copy the key again from {MASSIVE_SITE} into `make setup`."
+            again = f"Copy the key again from {MASSIVE_SITE}."
             return [problem(name, "Massive", exc, refused=again)]
     return [Check(name, "ok", "Key works.")]
 
@@ -220,7 +222,7 @@ async def check_sec(settings: Settings, net: Net) -> list[Check]:
         try:
             await EdgarFilings(client, contact, {}, clock=net.clock).submissions(cik)
         except ProviderError as exc:
-            again = "It wants a real name and email. Run `make setup` and enter them again."
+            again = "It wants a real name and email."
             return [problem(name, "The SEC", exc, refused=again)]
     return [Check(name, "ok", "The SEC accepts your name and email.")]
 
@@ -243,7 +245,7 @@ async def check_claude(settings: Settings, net: Net) -> list[Check]:
             if _status(exc) == "HTTP 404":
                 text = f"The key works, but it cannot use {model}. Change `model` in config.toml."
                 return [Check(name, "warn", text)]
-            refused = f"Make a new key at {CLAUDE_SITE} and paste it in `make setup`."
+            refused = f"Make a new key at {CLAUDE_SITE}."
             return [problem(name, "Claude", exc, refused=refused)]
     text = f"Key works for {model}. This does not show whether it has credit."
     return [Check(name, "ok", text)]

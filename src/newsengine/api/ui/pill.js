@@ -42,7 +42,7 @@ function ends(kind, notch) {
       if (marks.length > 1) return [mark, [t.plural(marks.length, "alert")]];
       const a = marks[0];
       const m = t.alertMove(a, store.clock.now());
-      const right = store.causeFound(a) ? "cause found" : m.value === null ? m.unit : move(m.value);
+      const right = store.causeFound(a) ? "cause found" : m.value === null ? m.unit : move(m.value, t.upTo(a));
       return [[...mark, h("b", {}, t.shortSymbols(a))], [right]];
     }
     default: {
@@ -74,7 +74,7 @@ function alertBody(notch) {
   const facts = [
     group.length > 1 && !group.every((s) => said.includes(s)) ? t.list(group) : "",
     notch ? qualifier : "",
-    a.story_id && a.kind !== "market_wide" && t.mayName(a)
+    a.story_id && a.kind !== "market_wide" && t.mayName(a) && !t.countsOutlets(said)
       ? t.outletCount(outlets, story ? story.unconfirmed : a.corroboration === "single_source")
       : "",
     a.confidence === "low" ? "low confidence" : "",
@@ -87,7 +87,7 @@ function alertBody(notch) {
     h(
       "span",
       { class: "end right" },
-      m.value === null ? m.unit : move(m.value),
+      m.value === null ? m.unit : move(m.value, t.upTo(a)),
       notch ? null : h("span", { class: "dim unit" }, m.value === null ? m.rest : qualifier),
     ),
   ];

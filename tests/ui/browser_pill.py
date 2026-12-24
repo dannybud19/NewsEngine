@@ -55,7 +55,7 @@ def test_better_cause_changes_the_text_and_never_grows(engine: FakeEngine, open_
     engine.push("alert_updated", found)
     page.wait_for_selector("text=Possible cause (1 outlet)")
     page.wait_for_selector("#pill >> text=found 17 min after the move")
-    assert "1 outlet, unconfirmed" in page.inner_text("#pill")
+    assert page.inner_text("#pill").count("outlet") == 1, "the sentence counts them already"
     assert "latest headline" not in page.inner_text("#app").lower(), "the engine's words only"
 
     page.click("#pill button")  # an open alert goes to its stock and story
@@ -150,7 +150,15 @@ def test_a_group_names_its_stocks(engine: FakeEngine, open_page: Open) -> None:
     )  # fmt: skip
     engine.push("alert", group)
     page.wait_for_selector("#pill >> text=Market-wide: 3 of your 5 fell together")
-    assert "AAPL, GOOGL and MSFT" in page.inner_text("#pill")
+    text = " ".join(page.inner_text("#pill").split())
+    assert "AAPL, GOOGL and MSFT" in text and "up to -4.3%" in text
+    assert str(page.text_content("#say")).startswith("AAPL, GOOGL and MSFT down up to 4.3 percent")
+    page.keyboard.press("Escape")
+    expect_state(page, "missed")
+    page.wait_for_timeout(400)
+    assert "up to -4.3%" in page.inner_text("#pill")
+    ends = "[...document.querySelectorAll('.end')].map(e => e.scrollWidth - e.clientWidth)"
+    assert page.evaluate(ends) == [0, 0], "nothing is cut"
 
 
 def test_old_alerts_never_grow(engine: FakeEngine, open_page: Open) -> None:

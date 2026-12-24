@@ -11,7 +11,7 @@ How the build got here. Where it stands today: [HANDOFF.md](HANDOFF.md).
 | 2 | Research synthesis + architecture + phased build plan (consultant-checked) | done (reviews #10, #11 answered) |
 | 3+ | Build phases P1, P2, P3/P4/P6a/P7, P5, P6b, P8a, P8b/P9a, P9b (docs/BUILD_PLAN.md) | P1-P7, P6b, P8a merged (#20: runnable engine + REST + demo); ALL CORE PHASES MERGED (P1-P9b, 1048 tests) |
 | Hardening | H1 alert quality (#26), H2 runtime and ops (#25) | done, 21 Dec |
-| Run 2 | Audit, council, packages P0 to P7 (O-80 to O-92, issue #28) | 24 Dec, see HANDOFF.md |
+| Run 2 | Audit, council, packages P0 to P7 (O-80 to O-94, issue #28) | 24 Dec, see HANDOFF.md |
 
 ## Log
 

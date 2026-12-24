@@ -168,8 +168,11 @@ function drawWhy(k, now) {
   }
   const w = t.why(a);
   const story = t.mayName(a) ? store.storyById(a.story_id, t.symbols(a)) : undefined;
+  // The number of a group alert is not this stock's: show its own move then, or none.
+  const group = a.kind === "market_wide";
+  const own = group ? store.ownMoveAt(k.symbol, Date.parse(a.created_at)) : null;
   const m = t.alertMove(a, now);
-  const drift = !a.price_stale && typeof a.move_prev_close_pct === "number" && typeof k.move_day_pct === "number";
+  const drift = !group && !a.price_stale && typeof a.move_prev_close_pct === "number" && typeof k.move_day_pct === "number";
   const was =
     drift && !t.otherDay(a.created_at, now) && Math.abs(a.move_prev_close_pct - k.move_day_pct) >= 1
       ? `was ${t.pct(a.move_prev_close_pct)} at ${t.time(a.created_at)}`
@@ -182,18 +185,20 @@ function drawWhy(k, now) {
     h(
       "p",
       { class: "facts" },
-      m.value !== null && m.unit !== "today"
+      own === null ? null : h("span", {}, `${k.symbol} `, move(own), ` at ${t.time(a.created_at)}`),
+      !group && m.value !== null && m.unit !== "today"
         ? h("span", {}, move(m.value), ` ${[m.unit, m.rest].filter(Boolean).join(" ")}`)
         : null,
       lead ? h("span", {}, lead) : null,
       was ? h("span", {}, was) : null,
-      a.kind === "market_wide" ? null : facts(a, story),
+      group ? null : facts(a, story, t.countsOutlets(w.text)),
     ),
   );
 }
 
-/** Outlets with links, how well confirmed, and when it was found. @param {any} a @param {any} story */
-function facts(a, story) {
+/** Outlets with links, how well confirmed, and when it was found.
+ * @param {any} a @param {any} story @param {boolean} [counted] the sentence says how many */
+function facts(a, story, counted = false) {
   const sources = story?.sources?.length ? story.sources : (a?.sources ?? []);
   const outlets = story?.outlets ?? [];
   const count = outlets.length || sources.length;
@@ -203,7 +208,7 @@ function facts(a, story) {
   const named = outletLinks(sources, outlets).slice(0, 4);
   return [
     h("span", { class: "links" }, named),
-    h("span", { class: unconfirmed ? "tag" : "" }, t.outletCount(count, unconfirmed)),
+    counted ? null : h("span", { class: unconfirmed ? "tag" : "" }, t.outletCount(count, unconfirmed)),
     later ? h("span", {}, later) : null,
   ];
 }

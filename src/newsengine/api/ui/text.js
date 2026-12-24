@@ -92,6 +92,10 @@ export const arrow = (v) =>
 /** A step of the price ladder: about the move of the day. @param {Alert} a */
 const isStep = (a) => typeof a.ladder_level === "number";
 
+/** A group alert carries the largest move among its stocks, so the number belongs to none of
+ * them by name. @param {Alert} a */
+export const upTo = (a) => (a.kind === "market_wide" ? "up to" : "");
+
 /** The move of an alert, in the words of the day it is read: "today" only on that day.
  * @param {Alert} a @param {any} now */
 export function alertMove(a, now) {
@@ -210,6 +214,9 @@ const OUTLETS = {
 /** @param {string | null | undefined} id */
 export const outlet = (id) => OUTLETS[id ?? ""] ?? (clean(id) || "source");
 
+/** The engine's sentence already counts the outlets. @param {string} text */
+export const countsOutlets = (text) => /^Possible cause \(\d+ outlets?\)/.test(text);
+
 /** `1 outlet, unconfirmed` or `3 outlets`. @param {number} n @param {boolean} unconfirmed */
 export const outletCount = (n, unconfirmed) =>
   `${plural(Math.max(1, n), "outlet")}${unconfirmed ? ", unconfirmed" : ""}`;
@@ -271,6 +278,6 @@ export function spoken(a, name) {
   const w = why(a);
   const who = symbols(a).length > 1 ? list(symbols(a)) : name;
   if (m.value === null) return `${who}, ${m.unit}. ${w.text}`;
-  const dir = arrow(m.value) === "flat" ? "flat" : `${arrow(m.value)} ${pct(m.value).slice(1, -1)} percent`;
+  const dir = arrow(m.value) === "flat" ? "flat" : `${arrow(m.value)} ${upTo(a) && "up to "}${pct(m.value).slice(1, -1)} percent`;
   return `${who} ${dir} ${m.unit}. ${w.text}`;
 }

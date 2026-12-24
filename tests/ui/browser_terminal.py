@@ -387,6 +387,51 @@ def test_a_hole_in_the_prices_is_a_hole_in_both_charts(engine: FakeEngine, open_
     assert d.count("M") == 2, "two pieces, not one flat line across"
 
 
+def test_a_group_move_is_never_shown_as_one_stocks_own(engine: FakeEngine, open_page: Open) -> None:
+    engine.moves.update({"AAPL": -4.3, "GOOGL": -3.4, "MSFT": -0.5})
+    group: dict[str, Any] = {
+        "kind": "market_wide", "tickers": ["AAPL", "GOOGL", "MSFT"], "cause": "none",
+        "members": ["AAPL", "GOOGL", "MSFT"], "window_start": engine.at(-20),
+        "reason": "Market-wide: 3 of your 5 fell together",
+    }  # fmt: skip
+    engine.alert("AAPL", -4.3, 1.5, **group)
+    page = open_page(engine, "/ui/?s=GOOGL")
+    page.wait_for_selector("#why .facts >> text=GOOGL")
+    why = " ".join(page.inner_text("#why").split())
+    then = [p for p in engine.prices("GOOGL").points if p.t <= engine.at(-1.5)][-1]
+    own = wording.pct((then.p / 300.0 - 1) * 100)
+    assert f"GOOGL down {own} at 16:19" in why, why
+    assert "-4.3%" not in why and "was" not in why
+    page.keyboard.press("3")  # MSFT has recovered since: still no "was -4.3%"
+    page.wait_for_selector("#why .facts >> text=MSFT")
+    assert "-4.3%" not in page.inner_text("#why")
+    page.keyboard.press("d")
+    page.wait_for_selector(".row .head")
+    assert "up to -4.3% today" in " ".join(page.inner_text(".row .head").split())
+
+    # Without a price from that time there is nothing to say about this stock.
+    line = engine.prices("GOOGL")
+    line.points = line.points[-1:]
+    engine.prices = lambda sym: line  # type: ignore[method-assign]
+    again = open_page(engine, "/ui/?s=GOOGL")
+    again.wait_for_selector("#why >> text=Market-wide")
+    assert "%" not in again.inner_text("#why")
+
+
+@pytest.mark.parametrize("outlets", [["bloomberg"], ["fool", "zacks"]])
+def test_outlets_are_counted_once(engine: FakeEngine, open_page: Open, outlets: list[str]) -> None:
+    story = engine.story("AMZN", "Amazon Web Services outage", 20, outlets=outlets)
+    said = wording.cause_text(Cause.POSSIBLE, story.headline, outlets=len(outlets))
+    a = engine.alert("AMZN", -4.5, 15, story=story, cause="possible", reason=said, tier="digest")
+    engine.item(a)
+    page = open_page(engine, "/ui/?s=AMZN")
+    page.wait_for_selector("#why .outlet")
+    page.keyboard.press("d")
+    page.wait_for_selector(".row")
+    for part in ("#why", ".row"):
+        assert page.inner_text(part).count("outlet") == 1, part
+
+
 def test_no_live_price_shows_no_percentage(engine: FakeEngine, open_page: Open) -> None:
     page = open_page(engine)
     story = engine.story("NVDA", "Nvidia chief executive resigns", 1, event_type="exec_exit")

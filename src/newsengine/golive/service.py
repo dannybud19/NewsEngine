@@ -35,6 +35,7 @@ STOP_S = 20  # how long macOS waits before it kills the program
 START_S = 60  # imports, the market calendar and the first answer
 RETRY_S = 30
 RAW_LOG_MAX = 1_000_000
+EXPECTED = "cluster.embedder_"  # no MiniLM, on every start: that is the plan [O-91]
 
 
 def _launchctl(args: list[str]) -> tuple[int, str]:
@@ -168,13 +169,13 @@ async def install(settings: Settings, mac: Mac, root: Path, python: str = sys.ex
     return 0
 
 
-def uninstall(mac: Mac) -> int:
+async def uninstall(mac: Mac) -> int:
     if not_a_mac(mac):
         return 1
     was = mac.plist.exists() or mac.loaded() is not None
     mac.launchctl(["bootout", mac.target])
     mac.plist.unlink(missing_ok=True)
-    if mac.loaded() is not None:
+    if not await _until(mac, STOP_S + 10, lambda: mac.loaded() is None):
         print("macOS did not stop it. Log out and in again: it will not come back.")
         return 1
     print("Stopped. It no longer starts at login." if was else "It was not installed.")
@@ -214,7 +215,8 @@ def status(settings: Settings, mac: Mac) -> int:
     else:
         print("Not running: it stopped and macOS is not going to start it by itself, or not yet.")
         print("After a fix, run `make service`.")
-    trouble = [x for x in _tail(mac.log, 2000) if re.search(r"\[(warning|error|critical)", x)][-3:]
+    lines = [x for x in _tail(mac.log, 2000) if EXPECTED not in x]
+    trouble = [x for x in lines if re.search(r"\[(warning|error|critical)", x)][-3:]
     if trouble:
         print("\nLast warnings in the log:")
         for line in trouble:
@@ -273,7 +275,7 @@ def main(args: argparse.Namespace) -> int:
     if args.service_cmd == "run":
         return run(args.log_file)
     if args.service_cmd == "uninstall":
-        return uninstall(mac)
+        return asyncio.run(uninstall(mac))
     if args.service_cmd == "logs":
         return logs(mac, args.lines, follow=args.follow)
     if not_a_mac(mac):
