@@ -42,8 +42,12 @@ Six audits, two council reports, then one package per area (O-80 to O-98).
 | P1 | News judgement (O-83, O-86) | #34, merged |
 | P2 | Cause of a move, nothing vanishes, dead price (O-80 to O-85) | #36, merged |
 | P7 | `setup`, `doctor`, `service`, menu bar script, these pages (O-90) | #35, merged |
-| Final review | Real server through 12 pretend days (issue #28). Fixes in `run2/f1` (first start, wrong cause) and `run2/f2` (menu bar, pill, README) | open |
-| Second opinion | A Claude check before an interrupt, built and off (O-96) | #37, open |
+| Final review | Real server through 12 pretend days, three rounds (issue #28). First start at any hour, alert decisions part 2, weekend news, menu bar, pill, README | #38 to #42, merged |
+| Second opinion | A Claude check of unclear news, built and **off** (O-96) | #37, merged |
+
+Last checks on the merged code: `make check` 4,769 passed, 44 skipped (they need a real MongoDB or
+MiniLM; earlier that day 43 of them passed against both); slow tests 1,116 passed, 3 known failures (scenarios 12, 44,
+51); replay recall and precision 1.00.
 
 `gh api repos/dannybud19/NewsEngine/pulls` shows what is still open.
 
