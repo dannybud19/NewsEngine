@@ -364,8 +364,13 @@ async def test_news_after_group(headline, quiet, sign):
     if quiet:
         assert group["headline"] == headline and group["story_id"]
         assert not result["pushes"]
-    else:
+    elif headline == PRODUCT:
         assert not result["digest"]
+    else:
+        # O-98: the group never showed this news, so it is one row of the next digest
+        [row] = result["digest"]
+        assert row["tickers"] == ["AAPL"] and row["headline"] == headline
+        assert row["tier"] == "digest"
 
 
 @pytest.mark.parametrize("sign", [-1, 1])

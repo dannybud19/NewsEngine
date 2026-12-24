@@ -10,6 +10,7 @@ House rules: plain words, never "because", and no headline without a grade in fr
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Final
@@ -22,6 +23,7 @@ NO_CAUSE_YET: Final = "No clear cause yet."
 NO_CAUSE_FOUND: Final = "No clear cause found."
 STILL_LOOKING: Final = timedelta(minutes=60)  # "yet" becomes "found" after this long
 NO_LIVE_PRICE: Final = "no live price"
+_POSSIBLE: Final = re.compile(r"^Possible cause \(\d+ outlets?\): ")
 _EXHIBITS: Final = "9.01"  # attached to almost every 8-K and says nothing by itself
 
 
@@ -52,6 +54,11 @@ def cause_text(
         return f"Possible cause ({n} outlet{'' if n == 1 else 's'}): {text}"
     start = no_cause_text(age)
     return f"{start} Latest headline: {text}" if text else start
+
+
+def confirmed_text(reason: str) -> str:
+    """``Possible cause (1 outlet): X`` once X is confirmed: ``Likely cause: X`` [O-97]."""
+    return _POSSIBLE.sub(lambda _: "Likely cause: ", reason, count=1)
 
 
 # ------------------------------------------------------------------ the move

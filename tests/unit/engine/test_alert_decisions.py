@@ -504,3 +504,49 @@ async def test_after_an_overnight_miss_a_listicle_changes_nothing(
     assert a.move_pct == pytest.approx(-7.5)
     assert a.cause is Cause.LIKELY and "misses" in a.reason
     await eng.stop()
+
+
+# ------------------------------------------------------------------ rulings O-97 and O-98
+@pytest.mark.parametrize("restart", [None, (15, 14), (15, 40)])
+@pytest.mark.parametrize("back", [False, True])
+async def test_a_story_confirmed_later_gets_a_new_label_once(
+    tmp_path: Path, back: bool, restart: tuple[int, int] | None
+) -> None:
+    """``back``: the price has already recovered, so no new step carries the label."""
+    m = FakeMarket(FakeClock(uk(*THU, 14, 45)))
+    m.set_move("AAPL", uk(*THU, 15, 5), -4.5)
+    if back:
+        m.set_move("AAPL", uk(*THU, 15, 16), -3.4)
+    for i, room in enumerate(newsrooms(EXIT[0], EXIT[1], "Apple CEO Tim Cook to step down")):
+        say(m, "AAPL", uk(*THU, 15, 1 + 19 * i), room)
+    again = uk(*THU, *restart) if restart else None
+    eng = await run(m, tmp_path, uk(*THU, 16, 15), restart_at=again)
+    [first] = await pushes(eng)
+    assert first.reason.startswith("Possible cause (1 outlet): ") and first.unconfirmed
+    updates = [Alert.model_validate(e.payload) for e in await bus_events(eng, "alert_updated")]
+    assert [(u.id, u.cause) for u in updates] == [(first.id, Cause.LIKELY)]
+    assert updates[0].reason.startswith("Likely cause: ") and not updates[0].unconfirmed
+    assert updates[0].dedupe_key == first.dedupe_key
+    await eng.stop()
+
+
+@pytest.mark.parametrize("restart", [None, (15, 50)])
+async def test_quiet_company_news_during_a_selloff_is_in_the_digest_once(
+    tmp_path: Path, restart: tuple[int, int] | None
+) -> None:
+    m = FakeMarket(FakeClock(uk(*THU, 14, 45)))
+    selloff(m)
+    title = "Apple hit with $8 billion EU antitrust fine"
+    say(m, "AAPL", uk(*THU, 15, 40), *newsrooms(title, title))
+    if restart:
+        eng = await run(m, tmp_path, uk(*THU, 16, 20), restart_at=uk(*THU, *restart))
+        rows = [a for a in await eng.store.alerts(limit=20) if a.kind is not AlertKind.MARKET_WIDE]
+        assert len([a for a in rows if a.story_id]) == 1
+    else:
+        lid = (uk(*THU, 16, 20), uk(*FRI, 8, 50))
+        eng = await run(m, tmp_path, uk(*FRI, 9, 5), lid_closed=lid)
+        items = [i for e in await bus_events(eng, "digest") for i in e.payload["items"]]
+        assert [i["headline"] for i in items if i["story_id"]] == [title]
+    [group] = await pushes(eng)
+    assert group.kind is AlertKind.MARKET_WIDE
+    await eng.stop()

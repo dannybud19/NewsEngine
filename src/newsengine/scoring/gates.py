@@ -929,7 +929,7 @@ class AlertGates:
     def _better_cause(row: Alert, c: AlertCandidate, now: datetime) -> bool:
         """A price step that named a weak cause, and now has a better one [O-81]: another
         story, once per alert, never on a market-wide row. The same story getting confirmed is
-        no replacement: its words stay as they were pushed."""
+        no replacement but a new label (``Engine._confirm_causes``)."""
         if (
             row.kind is AlertKind.MARKET_WIDE
             or row.ladder_level is None
@@ -1090,9 +1090,9 @@ class AlertGates:
 
     def _news_beside_group(self, c: AlertCandidate) -> Tier | None:
         """Company news whose story hangs on a pushed market-wide alert that never showed it:
-        confirmed critical news interrupts, other interrupt-tier news gets a digest row, once
-        each [O-85]. None: the ordinary one-alert-per-story rule decides."""
-        if c.story_id is None or c.origin != "news" or c.tier is not Tier.INTERRUPT:
+        confirmed critical news interrupts [O-85], all other news gets a digest row [O-98],
+        once each. None: the ordinary one-alert-per-story rule decides."""
+        if c.story_id is None or c.origin != "news":
             return None
         st = self.stories.get(c.story_id)
         held = self.story_alerts.get(st.alert_id) if st is not None and st.alert_id else None
@@ -1105,7 +1105,9 @@ class AlertGates:
         ):
             return None
         critical = c.corroboration is Corroboration.CONFIRMED and c.event_type in CRITICAL_TYPES
-        tier = Tier.INTERRUPT if critical else Tier.DIGEST_PRIORITY
+        tier = c.tier
+        if tier is Tier.INTERRUPT and not critical:
+            tier = Tier.DIGEST_PRIORITY
         shown = any(
             a.story_id == c.story_id
             and a.kind is not AlertKind.MARKET_WIDE

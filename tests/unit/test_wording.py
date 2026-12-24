@@ -22,6 +22,7 @@ from newsengine.wording import (
     NO_LIVE_PRICE,
     NO_PRICE_YET,
     cause_text,
+    confirmed_text,
     eight_k_headline,
     eight_k_text,
     market_wide_text,
@@ -171,3 +172,11 @@ def test_on_hold_text() -> None:
     assert on_hold_text([NO_LIVE_PRICE, NO_PRICE_YET], news_waits=True) == (
         "Price alerts on hold: no live price; no price yet. News alerts also need a first price."
     )
+
+
+def test_confirmed_text() -> None:
+    for n in (1, 3):
+        assert (
+            confirmed_text(cause_text(Cause.POSSIBLE, HEAD, outlets=n)) == f"Likely cause: {HEAD}"
+        )
+    assert confirmed_text(HEAD) == HEAD

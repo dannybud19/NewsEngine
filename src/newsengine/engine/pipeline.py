@@ -99,10 +99,10 @@ from newsengine.recording.replay import ReplayTransport
 from newsengine.reliability.netgate import NetworkGate
 from newsengine.scheduling import Cadence
 from newsengine.scoring.candidates import AlertCandidate
-from newsengine.scoring.cause import NAMED_TYPES
+from newsengine.scoring.cause import NAMED_TYPES, grade
 from newsengine.scoring.decide import Decider
 from newsengine.scoring.enrich import EnrichmentTrigger
-from newsengine.scoring.gates import UNRECONCILED_ARM_BASE, AlertGates, GateResult
+from newsengine.scoring.gates import CAUSE_WINDOW, UNRECONCILED_ARM_BASE, AlertGates, GateResult
 from newsengine.scoring.score import judge
 from newsengine.scoring.split_guard import SplitGuard
 from newsengine.store.base import Store
@@ -118,6 +118,7 @@ from newsengine.wording import (
     NO_LIVE_PRICE,
     NO_PRICE_YET,
     STEP_HELD,
+    confirmed_text,
     on_hold_text,
 )
 
@@ -1260,10 +1261,31 @@ class Engine:
             if divert is not None and divert(c):
                 continue
             out.append(await self.submit(c, now, by_id.get(c.story_id or "")))
+        await self._confirm_causes(open_, now)
         if self.enrichment is not None and not is_backfill:
             for s in open_:
                 self.enrichment.submit(s, judge(s, self.settings, stories).n, ps)
         return out
+
+    async def _confirm_causes(self, stories: Sequence[Story], now: datetime) -> None:
+        """The story a price step names was confirmed since: "Possible cause (1 outlet)" is no
+        longer true. A new label on the same alert, once, never a push [O-97]. It does not
+        wait for the next step: the price may have come back in the meantime."""
+        sure = {s.id: s for s in stories if grade(s) is Cause.LIKELY}
+        for row in list(self.gates.story_alerts.values()):
+            story = sure.get(row.story_id or "")
+            if (
+                story is None
+                or row.cause is not Cause.POSSIBLE
+                or row.ladder_level is None
+                or now - row.created_at > CAUSE_WINDOW
+            ):
+                continue
+            row = self.gates.alerts.get(row.id, row)
+            row.cause, row.reason = Cause.LIKELY, confirmed_text(row.reason)
+            row.corroboration, row.updated_at = story.corroboration, now
+            self.gates.story_alerts[row.id] = row
+            await self._updated(row)
 
     def _rejected_causes(self, ticker: str) -> set[str]:
         """Stories Claude read for a price step and found no catalyst in: another story may
