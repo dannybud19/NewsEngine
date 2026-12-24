@@ -20,7 +20,7 @@ function digestRow(row, part) {
   const unread = store.isUnread(a);
   const open = state.expanded.has(row.id);
   const found = a && store.causeFound(a);
-  const m = a ? t.alertMove(a) : { value: item.move_pct, unit: "", rest: "" };
+  const m = a ? t.alertMove(a, now) : { value: item.move_pct, unit: "", rest: "" };
   // Two stories about one event, joined by the engine: "A / B" in one row, two links.
   const paired = Array.isArray(item?.urls);
   const text = !a ? t.tidy(item.one_line) : t.why(paired ? { ...a, reason: item.one_line } : a).text;

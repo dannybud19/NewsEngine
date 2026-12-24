@@ -21,7 +21,7 @@ from newsengine.api.schemas import (
     TickerDetail,
     TickerView,
 )
-from newsengine.digest.builder import DigestBuilder
+from newsengine.digest.builder import SUPERSEDED, DigestBuilder
 from newsengine.models import (
     Alert,
     Freshness,
@@ -169,10 +169,13 @@ class Views:
     # ------------------------------------------------------------ detail
     async def last_alert(self, sym: str, now: datetime) -> Alert | None:
         rows = await self.store.alerts(since=now - WHY_WINDOW, symbol=sym, limit=10_000)
-        rows = [a for a in rows if a.tier is not Tier.AMBIENT]
+        # By when it was made: delivering a digest also stamps ``updated_at`` on its rows, and
+        # those would then hide the newer alert that was pushed. A superseded row is one whose
+        # story was pushed as another alert.
+        rows = [a for a in rows if a.tier is not Tier.AMBIENT and SUPERSEDED not in a.delivered]
         if not rows:
             return None
-        return present_direction(max(rows, key=lambda a: (a.updated_at, a.created_at, a.id)))
+        return present_direction(max(rows, key=lambda a: (a.created_at, a.updated_at, a.id)))
 
     async def ticker_detail(self, sym: str, now: datetime | None = None) -> TickerDetail | None:
         now = now or self.clock.now()

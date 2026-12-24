@@ -161,6 +161,7 @@ h2 b { color: var(--ink); }
 #plot .alert-name { fill: var(--ink3); paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; }
 #plot .grid { stroke: #15181c; }
 #plot .floor, #plot .tick { stroke: #2a2e36; }
+#plot .day { fill: var(--ink); }
 #plot .axis { fill: var(--ink3); }
 #plot .close { stroke: var(--edge); stroke-dasharray: 3 5; }
 #plot .ref { fill: var(--ink2); }

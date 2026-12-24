@@ -104,7 +104,7 @@ def test_one_day(demo: Demo, open_page: Open) -> None:
 
     demo.wait("15:25")
     page.wait_for_selector("#news-list li .headline", timeout=10_000)  # "could double"
-    page.wait_for_selector("#why >> text=/LATEST HEADLINE|QUIET/", timeout=10_000)
+    page.wait_for_selector("#why >> text=Minor stories are in the news list.", timeout=10_000)
     assert "WHY" not in page.inner_text("#why") and len(grown()) == 1
     before = memory()
 
@@ -140,6 +140,13 @@ def test_one_day(demo: Demo, open_page: Open) -> None:
     page.wait_for_timeout(400)
     shot("demo-2235-digest-held-back")
     page.keyboard.press("d")
+
+    # Delivering a digest touches its rows. The reason must stay with the newest alert.
+    demo.wait("00:15", day=17)
+    page.wait_for_timeout(3000)
+    for key, words in (("1", "since the news"), ("3", "+5.5%"), ("4", "Market-wide")):
+        page.keyboard.press(key)
+        page.wait_for_selector(f"#why >> text={words}", timeout=5000)
 
     demo.wait("01:10", day=17)
     page.wait_for_timeout(3000)

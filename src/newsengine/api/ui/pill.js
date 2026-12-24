@@ -33,15 +33,15 @@ function ends(kind, notch) {
   const mark = marks.length ? [dot("unread"), sr(`${t.plural(marks.length, "unread alert")}.`)] : [];
   switch (kind) {
     case "offline":
-      return [[...mark, "offline"], [t.time(state.health?.now)]];
+      return [[...mark, "offline"], [t.when(state.health?.now, now)]];
     case "nonet":
-      return [[...mark, "no internet"], [t.time(state.health?.network?.offline_since ?? now)]];
+      return [[...mark, "no internet"], [t.when(state.health?.network?.offline_since ?? now, now)]];
     case "stale":
-      return [[...mark, "prices old"], [t.time(store.lastPriceAt())]];
+      return [[...mark, "prices old"], [t.when(store.lastPriceAt(), now)]];
     case "missed": {
       if (marks.length > 1) return [mark, [t.plural(marks.length, "alert")]];
       const a = marks[0];
-      const m = t.alertMove(a);
+      const m = t.alertMove(a, store.clock.now());
       const right = store.causeFound(a) ? "cause found" : m.value === null ? m.unit : move(m.value);
       return [[...mark, h("b", {}, t.shortSymbols(a))], [right]];
     }
@@ -66,7 +66,7 @@ function alertBody(notch) {
   const popup = /** @type {{ id: string, more: number }} */ (state.popup);
   const a = state.alerts.get(popup.id);
   const story = t.mayName(a) ? store.storyById(a.story_id, t.symbols(a)) : undefined;
-  const m = t.alertMove(a);
+  const m = t.alertMove(a, store.clock.now());
   const outlets = story?.outlets?.length ?? a.sources?.length ?? 0;
   const qualifier = [m.unit, m.rest].filter(Boolean).join(" ");
   const said = t.why(a).text;

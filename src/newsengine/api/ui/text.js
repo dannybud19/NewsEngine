@@ -18,6 +18,12 @@ const nyFmt = new Intl.DateTimeFormat("en-GB", {
   minute: "2-digit",
 });
 const dayFmt = new Intl.DateTimeFormat("en-GB", { timeZone: UK, day: "numeric", month: "short" });
+const nyDayFmt = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "America/New_York",
+  weekday: "short",
+  day: "numeric",
+  month: "short",
+});
 const weekdayFmt = new Intl.DateTimeFormat("en-GB", { timeZone: UK, weekday: "short" });
 
 /** @param {any} t */
@@ -34,6 +40,11 @@ export const weekday = (t) => (Number.isFinite(ms(t)) ? weekdayFmt.format(ms(t))
 /** `16:03`, or `Fri 16:03` when it was another day. @param {any} t @param {any} now */
 export const when = (t, now) =>
   Number.isFinite(ms(t)) && day(t) !== day(now) ? `${weekday(t)} ${time(t)}` : time(t);
+
+/** Is `t` a day other than the one on the clock, here or in New York? @param {any} t @param {any} now */
+export const otherDay = (t, now) => day(t) !== day(now) || nyDay(t) !== nyDay(now);
+/** The trading day in New York: `Wed 16 Dec`. @param {any} t */
+export const nyDay = (t) => (Number.isFinite(ms(t)) ? nyDayFmt.format(ms(t)).replace(",", "") : "");
 
 /** @param {number} n @param {string} word */
 export const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -74,13 +85,6 @@ export function moveParts(dayMove, sinceNews, early) {
   return { value: d, unit: "today", rest: "" };
 }
 
-/** Same text as wording.move_text. @param {any} d @param {any} n @param {boolean} early */
-export function moveText(d, n, early) {
-  const m = moveParts(d, n, early);
-  if (m.value === null) return "n/a";
-  return [pct(m.value), m.unit, m.rest].filter(Boolean).join(" ");
-}
-
 /** @param {number | null | undefined} v @returns {"up" | "down" | "flat"} */
 export const arrow = (v) =>
   typeof v !== "number" || pct(v) === "0.0%" ? "flat" : v > 0 ? "up" : "down";
@@ -88,8 +92,17 @@ export const arrow = (v) =>
 /** A step of the price ladder: about the move of the day. @param {Alert} a */
 const isStep = (a) => typeof a.ladder_level === "number";
 
+/** The move of an alert, in the words of the day it is read: "today" only on that day.
+ * @param {Alert} a @param {any} now */
+export function alertMove(a, now) {
+  const m = moveOnItsDay(a);
+  if (a.price_stale || !otherDay(a.created_at, now)) return m;
+  const then = (/** @type {string} */ s) => s.replace("today's", "that day's").replace("today", "that day");
+  return { ...m, unit: then(m.unit), rest: then(m.rest) };
+}
+
 /** @param {Alert} a */
-export function alertMove(a) {
+function moveOnItsDay(a) {
   if (a.price_stale) {
     return { value: null, unit: "no live price", rest: a.price ? `last ${price(a.price)}` : "" };
   }
@@ -209,6 +222,8 @@ export const SESSION = {
   post: "After hours",
   closed: "Market closed",
 };
+/** Never shown as a stock's headline: talk about the stock, and routine forms [O-80]. */
+export const NEVER_QUOTED = ["opinion", "price_explainer", "insider"];
 /** @type {Record<string, string>} */
 export const EVENT = {
   takeover_target: "takeover",
@@ -252,7 +267,7 @@ export const noInternetText = (t, now) =>
 
 /** One sentence for screen readers. @param {Alert} a @param {string} name */
 export function spoken(a, name) {
-  const m = alertMove(a);
+  const m = moveOnItsDay(a); // spoken when it arrives
   const w = why(a);
   const who = symbols(a).length > 1 ? list(symbols(a)) : name;
   if (m.value === null) return `${who}, ${m.unit}. ${w.text}`;

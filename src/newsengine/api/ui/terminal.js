@@ -2,6 +2,7 @@
 // The full-screen page: five stocks on the left, one stock in the middle, its news on the right.
 
 import { notice } from "./digest.js";
+import { GAP } from "./chart.js";
 import { byId, h, svg, update } from "./dom.js";
 import { dot, move, outletLinks, sr } from "./parts.js";
 import * as store from "./store.js";
@@ -38,7 +39,9 @@ function spark(sym, ref) {
   const line = state.prices[sym] ?? [];
   if (line.length < 2) return h("span", { class: "spark" });
   const every = Math.max(1, Math.floor(line.length / 90));
-  const some = line.filter((_, i) => i % every === 0 || i === line.length - 1);
+  // Both sides of a hole are always kept, so it shows here as it does on the big chart.
+  const hole = (/** @type {number} */ i) => i > 0 && i < line.length && line[i].t - line[i - 1].t > GAP;
+  const some = line.filter((_, i) => i % every === 0 || i === line.length - 1 || hole(i) || hole(i + 1));
   const base = ref ?? line[0].p;
   let lo = base * 0.99;
   let hi = base * 1.01;
@@ -48,8 +51,9 @@ function spark(sym, ref) {
   }
   const span = Math.max(1, line[line.length - 1].t - line[0].t);
   const x = (/** @type {number} */ at) => (((at - line[0].t) / span) * 100).toFixed(2);
+  const holes = new Set(line.filter((p, i) => i && p.t - line[i - 1].t > GAP));
   const y = (/** @type {number} */ p) => (((hi - p) / (hi - lo)) * 24 + 2).toFixed(2);
-  const d = some.map((p, i) => (i ? `H${x(p.t)}V${y(p.p)}` : `M0 ${y(p.p)}`)).join("");
+  const d = some.map((p, i) => (i && !holes.has(p) ? `H${x(p.t)}V${y(p.p)}` : `M${x(p.t)} ${y(p.p)}`)).join("");
   return svg(
     "svg",
     { class: "spark", viewBox: "0 0 100 28", preserveAspectRatio: "none", "aria-hidden": "true" },
@@ -128,7 +132,7 @@ export function drawStock() {
       { class: `big${k.stale ? " old" : ""}` },
       h("strong", {}, t.price(k.price)),
       move(k.move_day_pct),
-      h("span", { class: "dim" }, "today"),
+      h("span", { class: "dim" }, t.nyDay(k.as_of ?? now) === t.nyDay(now) ? "today" : `on ${t.nyDay(k.as_of)}`),
       h("span", { class: "dim at" }, asOf),
       k.confidence === "low" && k.price !== null ? h("span", { class: "tag" }, "low confidence") : null,
       k.ref_provisional ? h("span", { class: "tag" }, "close not confirmed") : null,
@@ -150,21 +154,24 @@ function drawWhy(k, now) {
   const byAlert = a && (d.why_source === "alert" || a.reason_status === "pending");
   box.dataset.kind = byAlert ? "alert" : "quiet";
   if (!byAlert) {
-    const story = d.why_source === "story" ? d.top_stories?.[0] : null;
+    // The newest story, but never a listicle, a price comment or an insider form [O-80].
+    const news = store.newsFor(k.symbol);
+    const story = news.find((s) => !t.NEVER_QUOTED.includes(s.event_type));
+    const label = !story ? "QUIET" : story === news[0] ? "LATEST HEADLINE" : "LATEST COMPANY NEWS";
     update(
       box,
-      h("p", { class: "label" }, story ? "LATEST HEADLINE" : "QUIET", story ? h("span", {}, t.when(story.first_seen, now)) : null),
-      h("bdi", { class: "text clamp3" }, story ? t.tidy(d.why) : store.newsFor(k.symbol).length ? t.T.onlyMinor : t.T.noNews),
+      h("p", { class: "label" }, label, story ? h("span", {}, t.when(story.first_seen, now)) : null),
+      h("bdi", { class: "text clamp3" }, story ? t.tidy(story.headline) : news.length ? t.T.onlyMinor : t.T.noNews),
       story ? h("p", { class: "facts" }, facts(null, story)) : null,
     );
     return;
   }
   const w = t.why(a);
   const story = t.mayName(a) ? store.storyById(a.story_id, t.symbols(a)) : undefined;
-  const m = t.alertMove(a);
+  const m = t.alertMove(a, now);
   const drift = !a.price_stale && typeof a.move_prev_close_pct === "number" && typeof k.move_day_pct === "number";
   const was =
-    drift && Math.abs(a.move_prev_close_pct - k.move_day_pct) >= 1
+    drift && !t.otherDay(a.created_at, now) && Math.abs(a.move_prev_close_pct - k.move_day_pct) >= 1
       ? `was ${t.pct(a.move_prev_close_pct)} at ${t.time(a.created_at)}`
       : "";
   const lead = m.value === null ? [m.unit, m.rest].filter(Boolean).join(", ") : "";

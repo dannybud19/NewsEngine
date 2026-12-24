@@ -270,8 +270,9 @@ def test_story_later_than_the_move_and_a_changed_move(engine: FakeEngine, open_p
 def test_opinion_on_a_quiet_stock_is_never_the_reason(engine: FakeEngine, open_page: Open) -> None:
     engine.story("AAPL", "Why Apple could double", 60, outlets=["fool"], event_type="opinion")
     page = open_page(engine, "/ui/?s=AAPL")
-    page.wait_for_selector("#why >> text=LATEST HEADLINE")
-    assert "WHY" not in page.inner_text("#why") and pill_state(page) == "rest"
+    page.wait_for_selector("#why >> text=Minor stories are in the news list.")
+    assert "WHY" not in page.inner_text("#why") and "double" not in page.inner_text("#why")
+    assert pill_state(page) == "rest"
 
 
 def test_news_that_is_not_a_price_step_keeps_its_own_words(
@@ -319,6 +320,71 @@ def test_an_opinion_piece_leaves_no_trace_beside_a_move(
     for part in ("#pill", "#why"):
         text = page.inner_text(part)
         assert "No clear cause yet." in text and "Fool" not in text and "outlet" not in text
+
+
+def test_latest_headline_is_the_newest_and_never_a_listicle(
+    engine: FakeEngine, open_page: Open
+) -> None:
+    engine.story("AAPL", "Apple small update", 10, event_type="product", score=10.0)
+    engine.story("AAPL", "Apple big story", 300, event_type="big_deal", score=80.0)
+    page = open_page(engine, "/ui/?s=AAPL")
+    page.wait_for_selector("#why >> text=LATEST HEADLINE")
+    assert "Apple small update" in page.inner_text("#why") and "16:11" in page.inner_text("#why")
+    engine.stories["AAPL"].insert(
+        0, engine.story("AAPL", "Why Apple could double", 1, event_type="opinion", id="op")
+    )
+    engine.stories["AAPL"].pop()
+    page.keyboard.press("2")
+    page.wait_for_selector("#why >> text=LATEST COMPANY NEWS")
+    assert "Apple small update" in page.inner_text("#why")
+
+
+def test_yesterday_is_never_called_today(engine: FakeEngine, open_page: Open) -> None:
+    engine.alert("AMZN", -4.5, 0)
+    engine.item(
+        engine.alert("MSFT", 5.5, -300, tier="digest_priority", kind="news_and_move",
+                     story=engine.story("MSFT", "Microsoft results", -290),
+                     reference_type="session_close", move_prev_close_pct=5.0)
+    )  # fmt: skip
+    old = {"as_of": engine.at(-1), "session": "pre", "stale": True, "freshness": "stale"}
+    engine.ticker_changes = {s: old for s in engine.moves}
+    then = engine.now
+    line = {s: engine.prices(s) for s in engine.moves}
+    engine.now += timedelta(hours=16)  # 08:21 the next morning
+    engine.prices = line.__getitem__  # type: ignore[method-assign]
+    page = open_page(engine, "/ui/?s=AMZN")
+    page.wait_for_selector("#plot >> text=Prices from")
+    day = f"{then:%a} {then.day} {then:%b}"
+    assert f"Prices from {day}" in str(page.text_content("#plot"))
+    hero, why = page.inner_text("#hero"), page.inner_text("#why")
+    assert f"on {day}" in hero and "that day" in why
+    assert f"{then:%a} 16:20" in page.inner_text("#pill"), "prices old carries its day"
+    page.keyboard.press("d")
+    page.wait_for_selector(".row >> text=since that day's close")
+    assert "that day" in page.inner_text(".row >> nth=0")
+    assert "today" not in page.inner_text(".digest") + hero + why
+
+
+def test_alert_names_on_the_chart_do_not_touch(engine: FakeEngine, open_page: Open) -> None:
+    engine.alert("AMZN", -4.5, 100)
+    engine.alert("AMZN", -7.5, 95, ladder_level=7)
+    page = open_page(engine, "/ui/?s=AMZN")
+    page.wait_for_selector("#plot .alert-name >> nth=1", state="attached")
+    boxes = page.evaluate(
+        "[...document.querySelectorAll('.alert-name')].map(e => e.getBoundingClientRect().toJSON())"
+    )
+    a, b = boxes
+    assert a["right"] <= b["left"] or b["right"] <= a["left"] or abs(a["y"] - b["y"]) >= 14
+
+
+def test_a_hole_in_the_prices_is_a_hole_in_both_charts(engine: FakeEngine, open_page: Open) -> None:
+    line = engine.prices("AMZN")
+    line.points = line.points[:60] + line.points[120:]
+    engine.prices = lambda sym: line  # type: ignore[method-assign]
+    page = open_page(engine, "/ui/?s=AMZN")
+    page.wait_for_selector("#watchlist .spark path")
+    d = str(page.get_attribute("#watchlist .spark path", "d"))
+    assert d.count("M") == 2, "two pieces, not one flat line across"
 
 
 def test_no_live_price_shows_no_percentage(engine: FakeEngine, open_page: Open) -> None:
@@ -382,8 +448,10 @@ def test_moves_read_like_the_engine(engine: FakeEngine, open_page: Open) -> None
     cases = [(d, n, e) for d in values for n in values for e in (True, False)]
     got: list[Any] = page.evaluate(
         """async cases => { const t = await import('/ui/text.js');
-          return cases.map(([d, n, e]) =>
-            [t.moveText(d, n, e), t.arrow(t.moveParts(d, n, e).value)]) }""",
+          return cases.map(([d, n, e]) => { const m = t.moveParts(d, n, e);
+            return [m.value === null ? 'n/a'
+              : [t.pct(m.value), m.unit, m.rest].filter(Boolean).join(' '),
+              t.arrow(m.value)] }) }""",
         cases,
     )
     for (d, n, e), (text, arrow) in zip(cases, got, strict=True):

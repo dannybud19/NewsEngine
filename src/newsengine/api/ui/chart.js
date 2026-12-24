@@ -8,7 +8,7 @@ import { state } from "./store.js";
 import * as t from "./text.js";
 
 const MIN = 60_000;
-const GAP = 10 * MIN; // no price for longer than this is a hole in the line
+export const GAP = 10 * MIN; // no price for longer than this is a hole in the line
 const RIGHT = 76; // price labels
 const BOTTOM = 26; // time labels
 const TOP = 26;
@@ -107,15 +107,27 @@ function drawing(m, /** @type {any} */ tick) {
   }
   parts.push(svg("line", { class: "floor", x1: 0, x2: w, y1: bottom, y2: bottom }));
 
-  // Where an alert went out.
+  // Prices of another day say which one.
+  const lineDay = t.nyDay(m.lastT);
+  if (lineDay !== t.nyDay(store.clock.now())) {
+    parts.push(svg("text", { class: "day", x: 0, y: TOP - 10 }, `Prices from ${lineDay}`));
+  }
+
+  // Where an alert went out. Names that would touch go one line up.
+  /** @type {number[][]} */
+  const rows = [];
   for (const a of store.interrupts()) {
     const at = Date.parse(a.created_at);
     if (!t.symbols(a).includes(state.sel) || at < m.first || at > m.end) continue;
     const px = x(at);
     const flip = px > w - 90;
+    const from = flip ? px - 90 : px;
+    let row = rows.findIndex((r) => r.every((x0) => Math.abs(x0 - from) > 96));
+    if (row < 0) row = rows.push([]) - 1;
+    rows[row].push(from);
     parts.push(svg("line", { class: "alert-line", x1: px, x2: px, y1: TOP, y2: bottom }));
     parts.push(
-      svg("text", { class: "alert-name", x: px + (flip ? -6 : 6), y: bottom - 8, "text-anchor": flip ? "end" : "start" }, `alert ${t.time(at)}`),
+      svg("text", { class: "alert-name", x: px + (flip ? -6 : 6), y: bottom - 8 - row * 16, "text-anchor": flip ? "end" : "start" }, `alert ${t.time(at)}`),
     );
   }
 

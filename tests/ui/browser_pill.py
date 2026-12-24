@@ -109,6 +109,17 @@ def test_held_back_in_work_hours_is_named_without_growing(
     assert "NVDA" in page.inner_text("#pill")
 
 
+def test_grows_first_and_marks_after(engine: FakeEngine, open_page: Open) -> None:
+    page = open_page(engine, PILL)
+    page.evaluate("""() => { window.seen = []; const p = document.querySelector('#pill');
+      new MutationObserver(() => seen.push(p.dataset.state)).observe(p,
+        { attributeFilter: ['data-state'] }); }""")
+    engine.slow_once["/health"] = 0.4
+    engine.push("alert", engine.alert("AMZN", -4.5, 0.1))
+    expect_state(page, "alert")
+    assert page.evaluate("seen[0]") == "alert"
+
+
 def test_a_late_answer_does_not_undo_a_newer_one(engine: FakeEngine, open_page: Open) -> None:
     engine.slow_once["/digest"] = 1.5
     page = open_page(engine, PILL)

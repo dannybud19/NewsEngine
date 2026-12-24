@@ -156,12 +156,12 @@ function showConnection() {
 /** @param {any} a */
 async function alertCame(a, /** @type {boolean} */ isNew) {
   recent.set(a.id, { alert: a, at: performance.now() });
-  state.alerts.set(a.id, a);
+  // What time is it for the engine, right now? Asked before anything is drawn, so the pill
+  // grows at once and does not show the mark of a missed alert first.
+  if (isNew) await Promise.race([all(readHealth()), new Promise((r) => setTimeout(r, 1000))]);
+  if (recent.get(a.id)?.alert === a || !state.alerts.has(a.id)) state.alerts.set(a.id, a);
+  if (isNew) grow(a);
   changed();
-  if (isNew) {
-    await all(readHealth()); // what time is it for the engine, right now
-    grow(a);
-  }
   const mine = state.host === "pill" ? symbols(a).slice(0, 1) : symbols(a);
   await all(readAlerts(), ...mine.flatMap((s) => [readStock(s)]));
 }
