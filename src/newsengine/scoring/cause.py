@@ -34,6 +34,7 @@ NAMED_TYPES: Final = frozenset(
     }
 )
 NEVER_QUOTED: Final = frozenset({_E.OPINION, _E.PRICE_EXPLAINER, _E.INSIDER})
+DOUBT_FLAGS: Final = frozenset({"denial", "about_other"})
 _GRADE_RANK: Final = {Cause.NONE: 0, Cause.POSSIBLE: 1, Cause.LIKELY: 2}
 
 
@@ -51,7 +52,10 @@ class Gradable(Protocol):
 def grade(story: Gradable) -> Cause:
     if story.event_type not in NAMED_TYPES:
         return Cause.NONE
-    if story.corroboration is Corroboration.CONFIRMED:
+    # a denial, or news that may be another company's [O-83]: at most possible, however many
+    # newsrooms carry it. getattr: ``Story.flags`` comes with package P1
+    doubt = bool(DOUBT_FLAGS.intersection(getattr(story, "flags", ())))
+    if story.corroboration is Corroboration.CONFIRMED and not doubt:
         return Cause.LIKELY
     return Cause.POSSIBLE
 

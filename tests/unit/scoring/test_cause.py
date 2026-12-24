@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -125,3 +126,15 @@ def test_a_news_row_keeps_its_own_words() -> None:
     a.ladder_level = None
     name_cause(a, story(E.GOV_ACTION, outlets=BOTH), T0)
     assert a.reason == "H" and a.cause is None
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [([], Cause.LIKELY), (["denial"], Cause.POSSIBLE), (["about_other"], Cause.POSSIBLE)],
+)
+def test_a_story_in_doubt_is_at_most_possible(flags: list[str], expected: Cause) -> None:
+    s = story(E.EXEC_EXIT, outlets=BOTH)
+    view = SimpleNamespace(
+        event_type=s.event_type, corroboration=s.corroboration, last_seen=T0, flags=flags
+    )
+    assert grade(view) is expected
