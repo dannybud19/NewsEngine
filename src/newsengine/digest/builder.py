@@ -39,6 +39,7 @@ from newsengine.models import (
     Alert,
     AlertKind,
     Article,
+    Cause,
     Digest,
     DigestItem,
     DigestReason,
@@ -49,9 +50,11 @@ from newsengine.models import (
     Tier,
     sha1_hex,
 )
+from newsengine.scoring.cause import quotable
 from newsengine.scoring.gates import DIGEST_DELIVERED, TIER_RANK, AlertGates
 from newsengine.store.base import Store
 from newsengine.taxonomy import EventType
+from newsengine.wording import NO_CAUSE_YET, no_cause_text
 
 log = get_logger(__name__)
 
@@ -174,7 +177,7 @@ class DigestBuilder:
             except KeyError:
                 log.warning("digest.row_missing", alert_id=a.id)
         picked = await self._pick(rows)
-        items = self._items(picked)
+        items = self._items(picked, now)
         tickers = sorted({t for a, _, _ in picked for t in a.tickers})
         digest = Digest(
             id="dg_" + sha1_hex(f"{why.value}|{now.isoformat()}")[:16],
@@ -263,7 +266,7 @@ class DigestBuilder:
                 window_to=until,
                 reason=DigestReason.ON_DEMAND,
                 alert_ids=[a.id for a, _, _ in picked],
-                items=self._items(picked),
+                items=self._items(picked, until),
                 tickers=sorted({t for a, _, _ in picked for t in a.tickers}),
             )
         )
@@ -277,20 +280,27 @@ class DigestBuilder:
         scored = 0 if a.score is not None else 1
         return (top, priority, scored, -(a.score or 0.0), -abs(a.move_pct or 0.0))
 
-    def _items(self, picked: list[tuple[Alert, list[Alert], Story | None]]) -> list[DigestItem]:
+    def _items(
+        self, picked: list[tuple[Alert, list[Alert], Story | None]], now: datetime
+    ) -> list[DigestItem]:
         selected = [row for row, _, _ in picked]
         return [
-            self._item(present_group(row, selected, self.cfg), story, len(row.members))
+            self._item(present_group(row, selected, self.cfg), story, now, len(row.members))
             for row, _, story in picked
         ]
 
     @staticmethod
-    def _item(a: Alert, story: Story | None, total: int = 0) -> DigestItem:
+    def _item(a: Alert, story: Story | None, now: datetime, total: int = 0) -> DigestItem:
         ticker = a.tickers[0]
         url = a.url
-        if story is not None:
+        move_line = f"{ticker} {_pct(a.move_pct)} ({SESSION_WORD[a.session]})"
+        if a.cause is not None and story is not None and not quotable(story):
+            # a price step with a listicle attached: only the move is news [O-80]
+            headline, one_line = move_line, a.reason
+        elif story is not None:
             headline = story.headline
-            if a.reason_status is ReasonStatus.SUMMARISED and a.reason:
+            graded = a.cause is not None
+            if a.reason and (graded or a.reason_status is ReasonStatus.SUMMARISED):
                 one_line = a.reason
             else:
                 one_line = story.one_line or story.headline
@@ -305,8 +315,10 @@ class DigestBuilder:
                 label = group_label(total or len(members), len(members))
                 headline = f"{label}: {', '.join(members)} {move}".strip()
             else:
-                headline = f"{ticker} {move} ({SESSION_WORD[a.session]})"
+                headline = move_line
             one_line = a.reason
+        if a.cause is Cause.NONE:
+            one_line = one_line.replace(NO_CAUSE_YET, no_cause_text(now - a.created_at), 1)
         if url is None and a.sources:
             url = a.sources[0].url
         return DigestItem(

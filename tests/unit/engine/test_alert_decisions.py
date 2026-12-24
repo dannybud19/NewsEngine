@@ -10,10 +10,12 @@ from typing import Any
 
 import pytest
 
+from newsengine.api.views import Views
 from newsengine.bus.log import MemoryEventLog
 from newsengine.clock import FakeClock
-from newsengine.models import Alert, AlertKind
+from newsengine.models import Alert, AlertKind, Cause, ReasonStatus
 from newsengine.store.memory import InMemoryStore
+from newsengine.summarise import FakeSummariser
 from tests.fakes.market import FakeMarket, FakeNews, bus_events, engine_settings, make_engine, uk
 
 THU, FRI = (2026, 12, 17), (2026, 12, 18)
@@ -176,4 +178,90 @@ async def test_a_wake_at_ten_with_nothing_deferred_sends_no_digest(
     eng = await run(m, tmp_path, uk(*THU, 12), lid_closed=lid)
     assert await digests(eng) == []
     assert len(await eng.store.alerts(limit=10)) == int(news)
+    await eng.stop()
+
+
+# ------------------------------------------------------------------ the named cause [O-80, O-81]
+OUTAGE = "Amazon Web Services outage disrupts major websites"
+LISTICLE = "Should You Buy Amazon Stock Before 2027?"
+
+
+async def last_words(eng: Any) -> list[Alert]:
+    """The final text of each push, after updates."""
+    final = {a.id: a for a in await pushes(eng)}
+    for e in await bus_events(eng, "alert_updated"):
+        if e.payload["id"] in final:
+            final[e.payload["id"]] = Alert.model_validate(e.payload)
+    return list(final.values())
+
+
+@pytest.mark.parametrize("rows", [True, False])
+@pytest.mark.parametrize("restart", [None, (15, 14), (15, 25)])
+@pytest.mark.parametrize("news_at", [(15, 1), (15, 20)])
+async def test_the_cause_is_named_once_across_a_restart(
+    tmp_path: Path, news_at: tuple[int, int], restart: tuple[int, int] | None, rows: bool
+) -> None:
+    """News before the fall or after it, and a restart after the push or after the update."""
+    m = FakeMarket(FakeClock(uk(*THU, 14, 45)))
+    m.set_move("AMZN", uk(*THU, 15, 5), -4.5)
+    say(m, "AMZN", uk(*THU, *news_at), ("Reuters", OUTAGE))
+    again = uk(*THU, *restart) if restart else None
+    eng = await run(m, tmp_path, uk(*THU, 16, 30), restart_at=again, keep_rows=rows)
+    [a] = await last_words(eng)
+    assert a.cause is Cause.POSSIBLE and a.reason == f"Possible cause (1 outlet): {OUTAGE}"
+    assert a.dedupe_key.split("|")[2:4] == ["ladder:4", "down"]
+    await eng.stop()
+
+
+async def test_a_listicle_is_never_quoted_anywhere(tmp_path: Path) -> None:
+    m = FakeMarket(FakeClock(uk(*THU, 14, 45)))
+    m.set_move("AMZN", uk(*THU, 15, 5), -4.5)
+    say(m, "AMZN", uk(*THU, 15, 1), ("Fool", LISTICLE))
+    say(m, "AAPL", uk(*THU, 15, 1), ("Fool", "Should You Buy Apple Stock Before 2027?"))
+    eng = await run(m, tmp_path, uk(*THU, 15, 30))
+    [a] = await last_words(eng)
+    assert a.reason == "No clear cause yet." and a.cause is Cause.NONE and a.story_id
+    assert eng.summary_service.primary.calls == 0  # nothing here for Claude to explain
+    detail = await Views(eng).ticker_detail("AMZN")
+    assert detail.why == a.reason
+    quiet = await Views(eng).ticker_detail("AAPL")
+    assert quiet.top_stories and quiet.why is None and quiet.why_source is None
+    await eng.stop()
+
+
+async def test_a_quiet_stock_quotes_its_best_story_first(tmp_path: Path) -> None:
+    m = FakeMarket(FakeClock(uk(*THU, 14, 45)))
+    say(m, "AAPL", uk(*THU, 15), ("Reuters", "Apple downgraded to underweight at Barclays"))
+    say(m, "AAPL", uk(*THU, 15, 10), ("TechCrunch", "Apple unveils new iPad"))
+    say(m, "AAPL", uk(*THU, 15, 12), ("Fool", "Should You Buy Apple Stock Before 2027?"))
+    eng = await run(m, tmp_path, uk(*THU, 15, 30))
+    d = await Views(eng).ticker_detail("AAPL")
+    assert d.why_source == "story" and "downgraded" in d.why
+    assert d.top_stories[0].headline == d.why and len(d.top_stories) == 3
+    await eng.stop()
+
+
+@pytest.mark.parametrize("how", ["late", "sweeper", "no catalyst"])
+async def test_the_grade_stays_in_front_of_claudes_sentence(tmp_path: Path, how: str) -> None:
+    clock = FakeClock(uk(*THU, 14, 45))
+    m = FakeMarket(clock)
+    m.set_move("AMZN", uk(*THU, 15, 5), -4.5)
+    say(m, "AMZN", uk(*THU, 15, 1), ("Reuters", OUTAGE))
+    claude = FakeSummariser(
+        "no_catalyst" if how == "no catalyst" else "ok", 20 if how == "late" else 0, clock
+    )
+    if how == "sweeper":
+        claude.mode = "error"
+    eng = make_engine(clock, m, cfg=engine_settings(), summariser=claude)
+    await eng.start()
+    await clock.run_until(uk(*THU, 15, 12))
+    claude.mode = "ok" if how == "sweeper" else claude.mode
+    await clock.run_until(uk(*THU, 15, 40))
+    assert len(await pushes(eng)) == 1
+    [a] = await last_words(eng)
+    if how == "no catalyst":
+        assert a.reason == "No clear cause yet." and a.cause is Cause.NONE
+    else:
+        assert a.reason_status is ReasonStatus.SUMMARISED
+        assert a.reason == f"Possible cause (1 outlet): {OUTAGE}" and a.cause is Cause.POSSIBLE
     await eng.stop()

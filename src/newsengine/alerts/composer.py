@@ -28,9 +28,11 @@ from newsengine.models import (
     Alert,
     AlertKind,
     Article,
+    Cause,
     Confidence,
     Corroboration,
     Direction,
+    ReasonStatus,
     ReferenceType,
     Session,
     SourceRef,
@@ -39,6 +41,7 @@ from newsengine.models import (
     ny_date,
     sha1_hex,
 )
+from newsengine.scoring.cause import grade, quotable
 from newsengine.store.base import Store
 from newsengine.summarise.base import (
     MAX_ARTICLES,
@@ -49,7 +52,7 @@ from newsengine.summarise.base import (
 )
 from newsengine.summarise.fallback import HeadlineFallbackSummariser
 from newsengine.summarise.service import SummaryService
-from newsengine.wording import NO_LIVE_PRICE
+from newsengine.wording import NO_LIVE_PRICE, cause_text
 
 NO_CLEAR_NEWS_TEXT = "No clear news yet."
 SESSION_SHORT: dict[Session, str] = {
@@ -151,6 +154,26 @@ def to_summary_articles(
         )
         for a in ranked[:limit]
     )
+
+
+def name_cause(alert: Alert, story: Story, now: datetime) -> None:
+    """Grade the story of a price step and put the grade in front of the reason [O-80].
+
+    Call it once after the reason slot was filled with a headline or a Claude sentence. Only
+    rows of the price ladder are about a move that needs a cause; in a news row the news is
+    the event itself and keeps its own words. The story stays attached whatever its grade."""
+    if alert.ladder_level is None:
+        return
+    text: str | None = alert.reason
+    alert.cause = grade(story)
+    if alert.reason_status is ReasonStatus.NO_CATALYST:  # Claude read it and found nothing
+        alert.cause, text = Cause.NONE, None
+    elif not quotable(story):
+        text = None
+    if text is None:  # no links either: beside a move a link reads like a cause
+        alert.url, alert.sources = None, []
+    age = now - alert.created_at
+    alert.reason = cause_text(alert.cause, text, outlets=len(story.outlets), age=age)
 
 
 class AlertComposer:

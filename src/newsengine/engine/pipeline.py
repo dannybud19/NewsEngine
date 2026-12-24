@@ -46,7 +46,7 @@ from typing import Any, cast
 import httpx
 
 from newsengine import __version__
-from newsengine.alerts.composer import AlertComposer, PriceStateLike
+from newsengine.alerts.composer import AlertComposer, PriceStateLike, name_cause
 from newsengine.alerts.presentation import original_alert, present_event
 from newsengine.bus.bus import EventBus
 from newsengine.bus.log import EventLog, MemoryEventLog, SqliteEventLog
@@ -78,6 +78,7 @@ from newsengine.models import (
     Article,
     BarRes,
     BreakerState,
+    Cause,
     Digest,
     DigestReason,
     Freshness,
@@ -98,6 +99,7 @@ from newsengine.recording.replay import ReplayTransport
 from newsengine.reliability.netgate import NetworkGate
 from newsengine.scheduling import Cadence
 from newsengine.scoring.candidates import AlertCandidate
+from newsengine.scoring.cause import NAMED_TYPES
 from newsengine.scoring.decide import Decider
 from newsengine.scoring.enrich import EnrichmentTrigger
 from newsengine.scoring.gates import UNRECONCILED_ARM_BASE, AlertGates, GateResult
@@ -160,6 +162,7 @@ def _fingerprint(a: Alert) -> tuple[Any, ...]:
         a.reason,
         a.reason_status,
         a.corroboration,
+        a.cause,
     )
 
 
@@ -1247,12 +1250,17 @@ class Engine:
         )
         return [a for a in arts if a.id in ids]
 
-    async def _compose(self, alert: Alert, c: AlertCandidate, story: Story | None) -> Alert | None:
-        """Fill the reason slot (numbers stay the gates'); Claude only for pushed tiers [O-28]."""
+    async def _compose(
+        self, alert: Alert, c: AlertCandidate, story: Story | None, now: datetime
+    ) -> Alert | None:
+        """Fill the reason slot (numbers stay the gates'); Claude only for pushed tiers [O-28],
+        and for a price step only when its story could be the cause at all [O-80]."""
         if alert.kind is AlertKind.MARKET_WIDE or story is None:
             return None
         articles = await self._articles_for(story)
         needs = c.needs_summary and alert.tier in PUBLISHED_TIERS and not alert.is_backfill
+        if alert.ladder_level is not None and story.event_type not in NAMED_TYPES:
+            needs = False
         cand = c.with_(
             tier=alert.tier,
             kind=alert.kind,
@@ -1270,6 +1278,7 @@ class Engine:
         alert.url = composed.url
         if alert.corroboration is None:
             alert.corroboration = story.corroboration
+        name_cause(alert, story, now)
         return composed
 
     def _record_push(self, event_type: str, row: Alert) -> None:
@@ -1302,7 +1311,7 @@ class Engine:
     async def _on_new(
         self, alert: Alert, c: AlertCandidate, story: Story | None, now: datetime
     ) -> None:
-        composed = await self._compose(alert, c, story)
+        composed = await self._compose(alert, c, story, now)
         alert.updated_at = now
         await self._write(alert)
         self._fingerprints[alert.id] = _fingerprint(alert)
@@ -1312,11 +1321,15 @@ class Engine:
             await self._publish(alert, "alert")
         elif alert.tier is Tier.DIGEST_PRIORITY:
             await self._publish(alert, "alert_deferred")
-        if composed is not None and composed.reason_status is ReasonStatus.UNSUMMARISED:
+        if (
+            story is not None
+            and composed is not None
+            and composed.reason_status is ReasonStatus.UNSUMMARISED
+        ):
             # a summary that missed the 8 s deadline may still land: patch it then
-            self._spawn(self._late_patch(alert, composed))
+            self._spawn(self._late_patch(alert, composed, story))
 
-    async def _late_patch(self, alert: Alert, composed: Alert) -> None:
+    async def _late_patch(self, alert: Alert, composed: Alert, story: Story) -> None:
         """A summary that missed the 8 s deadline patches the alert when it lands."""
         patched = await self.composer.late_patch(composed)
         if patched is None:
@@ -1325,6 +1338,7 @@ class Engine:
         alert = self.gates.alerts.get(alert.id, alert)
         alert.reason, alert.reason_status = patched.reason, patched.reason_status
         alert.updated_at = self.clock.now()
+        name_cause(alert, story, alert.updated_at)
         await self._updated(alert)
 
     async def _on_update(
@@ -1337,7 +1351,7 @@ class Engine:
             and alert.kind is AlertKind.PRICE_ONLY
         ):
             # the cause arrived for a price-only alert: same alert, new reason [O-15]
-            await self._compose(alert, c, story)
+            await self._compose(alert, c, story, now)
             alert.updated_at = now
         await self._updated(alert)
 
@@ -1382,17 +1396,18 @@ class Engine:
             if story is None:
                 continue
             articles = await self._articles_for(story)
-            if not articles:
-                continue
+            if not articles or (a.ladder_level is not None and a.cause is Cause.NONE):
+                continue  # nothing Claude could name as the cause of this step [O-80]
             req = self.composer.build_request(_RowCandidate(a), story, articles, None)
             result = await self.summary_service.summarise(req)
             if not result.is_model_output:
                 continue
             a.reason, a.reason_status = result.reason, result.status
             a.updated_at = now
+            name_cause(a, story, now)
             for live in (self.gates.alerts.get(a.id), self.gates.story_alerts.get(a.id)):
                 if live is not None:
-                    live.reason, live.reason_status = a.reason, a.reason_status
+                    live.reason, live.reason_status, live.cause = a.reason, a.reason_status, a.cause
             await self._updated(a)
             patched += 1
         return patched

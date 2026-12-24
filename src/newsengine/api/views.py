@@ -30,6 +30,7 @@ from newsengine.models import (
     Story,
     Tier,
 )
+from newsengine.scoring.cause import cause_order, quotable
 from newsengine.scoring.score import judge
 
 if TYPE_CHECKING:
@@ -183,10 +184,13 @@ class Views:
         top = await self.top_stories(sym, now)
         last = await self.last_alert(sym, now)
         why, src = None, None
+        # the same rules as beside a move: never a listicle, the best graded story first [O-80]
+        lead = max((s for s in top if quotable(s)), key=cause_order, default=None)
         if last is not None and last.reason_status is not ReasonStatus.PENDING:
             why, src = last.reason, "alert"
-        elif top:
-            why, src = top[0].one_line or top[0].headline, "story"
+        elif lead is not None:
+            why, src = lead.one_line or lead.headline, "story"
+            top = [lead, *(s for s in top if s is not lead)]  # ``why`` is about the first one
         return TickerDetail(
             **base.model_dump(),
             why=why,

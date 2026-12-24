@@ -79,6 +79,7 @@ from newsengine.scoring.candidates import (
     direction_of,
     level_int,
 )
+from newsengine.scoring.cause import cause_order
 from newsengine.scoring.score import NewsVerdict, judge, move_since_news
 from newsengine.scoring.split_guard import SplitGuard
 from newsengine.taxonomy import EventType
@@ -187,8 +188,9 @@ class Decider:
         heavy_since: datetime | None = None,
         verdicts: dict[str, NewsVerdict] | None = None,
     ) -> Story | None:
-        """The story a ladder move is attached to [O-15]: the most recently active open story
-        for ``ticker`` seen within the last 60 min; failing that (P6b), the highest-scoring
+        """The story a ladder move is attached to [O-15]: of the open stories for ``ticker``
+        seen within the last 60 min the best possible cause, by grade, then type severity,
+        then newest [O-81]; failing that (P6b), the highest-scoring
         heavy story first seen since ``heavy_since`` (the reference close), so an overnight
         earnings story stays the cause of the pre-market move it explains."""
         live = [
@@ -199,7 +201,7 @@ class Decider:
             and now - STORY_ATTACH_WINDOW <= s.last_seen <= now + timedelta(minutes=5)
         ]
         if live:
-            return max(live, key=lambda s: s.last_seen)
+            return max(live, key=cause_order)
         if heavy_since is None or not verdicts:
             return None
         heavy = [
