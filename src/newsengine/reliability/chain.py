@@ -46,6 +46,7 @@ from newsengine.reliability.errors import (
     StaleData,
     TransientError,
     classify_http,
+    error_text,
 )
 from newsengine.reliability.limiter import ProviderLimiter, QuotaCounter
 from newsengine.reliability.netgate import NetworkGate
@@ -107,6 +108,8 @@ class FailoverChain[P: ChainProvider]:
         self._sticky: dict[Hashable, tuple[str, datetime]] = {}  # need -> (provider, until)
         self._active: str | None = None
         self._last_ok: dict[str, datetime] = {}
+        self._last_error: dict[str, str] = {}  # why a provider is failing; gone once it answers
+        self._failing: dict[str, str] = {}  # error type already logged for it
         self.last_results: list[tuple[str, Exception | None]] = []
 
     # ------------------------------------------------------------ ordering
@@ -208,7 +211,11 @@ class FailoverChain[P: ChainProvider]:
                     if quota is not None and consumed:
                         quota.refund(consumed)
 
-        log.info("provider.failed", provider=p.name, error=type(exc).__name__, detail=str(exc))
+        self._last_error[p.name] = error_text(exc)
+        kind = type(exc).__name__
+        if self._failing.get(p.name) != kind:  # state changes only, not every poll
+            self._failing[p.name] = kind
+            log.info("provider.failed", provider=p.name, error=kind, detail=str(exc))
         self._report(p.name, exc, undo)
 
     def _report(self, name: str, exc: Exception | None, undo: Callable[[], None] | None) -> None:
@@ -297,6 +304,9 @@ class FailoverChain[P: ChainProvider]:
     def _mark_ok(self, name: str) -> None:
         self.breakers[name].record_success()
         self._last_ok[name] = self._clock.now()
+        self._last_error.pop(name, None)
+        if self._failing.pop(name, None) is not None:
+            log.info("provider.recovered", provider=name)
         self._report(name, None, None)
 
     def _on_success(self, name: str, need: Hashable, *, failed_over: bool) -> None:
@@ -335,6 +345,7 @@ class FailoverChain[P: ChainProvider]:
                     quota_used=quota.used if quota else None,
                     quota_left=quota.left if quota else None,
                     sticky_until=self.sticky_until(p.name),
+                    last_error=self._last_error.get(p.name),
                 )
             )
         return out

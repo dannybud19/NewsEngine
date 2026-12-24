@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -155,3 +156,21 @@ async def test_fallback_paced_to_five_minutes() -> None:
         clock.advance(60)
     assert len(calls) == 2  # t = 0 and t = 300 s
     assert chain.breakers["yfinance"].state is BreakerState.CLOSED
+
+
+def test_stopping_does_not_wait_for_a_call_in_progress() -> None:
+    """A Yahoo call cannot be cancelled. With ``asyncio.to_thread`` Python waits for it on
+    exit, so Ctrl-C took up to 30 s. In its own process, because that is what must end."""
+    code = """
+import asyncio, time
+from newsengine.providers.price.yfinance import in_daemon_thread
+
+async def main():
+    call = asyncio.create_task(in_daemon_thread(time.sleep, 60))
+    await asyncio.sleep(0.2)
+    call.cancel()
+    await asyncio.gather(call, return_exceptions=True)
+
+asyncio.run(main())
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)

@@ -5,6 +5,13 @@
   locally to the watched CIKs. 8-K item codes come from the entry summary
   (``Item 2.02: Results of Operations ...``); when the summary has none they are looked up in
   ``https://data.sec.gov/submissions/CIK##########.json`` (``filings.recent.items``).
+- After a gap (``get_gap``) every watched company's own submissions JSON is read instead: the
+  market-wide feed holds only the newest 100 filings, so a busy evening pushes a 16:05 ET 8-K
+  out of it. The two paths give the same filing different links; the accession number is the
+  ``provider_id`` in both, and exact dedupe matches on it [O-87].
+- SEC has served ``acceptanceDateTime`` hours late for whole companies (edgartools GH #1501).
+  A filing we can already read cannot be from the future, so such a time becomes "now"
+  instead of being rejected.
 - 8-K items map through ``taxonomy.EIGHT_K_ITEM_MAP`` (the most severe item wins) into
   ``NewsItem.extra["event_type"]``; Form 4 is ``INSIDER``. ``source_kind="filing"``.
 - SEC requires a declared ``User-Agent`` (name and email) and asks for
@@ -43,6 +50,7 @@ from newsengine.taxonomy import (
     SourceKind,
     event_type_for_8k_item,
 )
+from newsengine.wording import eight_k_headline
 
 log = get_logger(__name__)
 
@@ -72,6 +80,13 @@ def event_type_for_items(items: Sequence[str]) -> EventType:
     if not mapped:
         return event_type_for_8k_item(items[0]) if items else EventType.OTHER
     return max(mapped, key=lambda t: SPEC[t].severity)
+
+
+def _headline(company: str, form: str, items: Sequence[str]) -> str:
+    base, amendment = base_form(form)
+    if base == "8-K":
+        return eight_k_headline(company, items, amendment=amendment)
+    return f"{company} Form {form}: insider transaction{' amendment' if amendment else ''} filed"
 
 
 def disabled_reason(user_agent: str | None) -> str | None:
@@ -196,10 +211,11 @@ class EdgarFilings:
             return None
         acc_match = _ACCESSION.search(entry.guid or "") or _ACCESSION.search(entry.link)
         accession = next((g for g in acc_match.groups() if g), None) if acc_match else None
-        published = entry.published or self._clock.now()
+        now = self._clock.now()
+        published = min(entry.published or now, now)
         name = m.group("name")
         extra: dict[str, Any] = {"form": form, "cik": cik, "amendment": amendment}
-        note = " amendment" if amendment else ""
+        items: list[str] = []
         if accession:
             extra["accession"] = accession
         if base == "8-K":
@@ -208,21 +224,18 @@ class EdgarFilings:
                 items = await self._items_for(cik, accession)
             event = event_type_for_items(items)
             extra["items"] = items
-            label = ", ".join(items) if items else "no items"
-            headline = f"{name} files {form}{note} ({label})"
         else:
             event = FORM_TYPE_MAP.get(base, EventType.OTHER)
-            headline = f"{name} Form {form}: insider transaction{note} filed"
         extra["event_type"] = event.value
         return NewsItem(
             provider=self.name,
             provider_id=accession or entry.guid or entry.link,
             url=entry.link,
-            headline=headline,
+            headline=_headline(name, form, items),
             snippet=None,
             outlet_label="SEC",
             published_at=published,
-            first_seen_at=self._clock.now(),
+            first_seen_at=now,
             tickers=(ticker,),
             source_kind=SourceKind.FILING,
             extra=extra,
@@ -252,8 +265,19 @@ class EdgarFilings:
                 out.append(item)
         return out
 
-    async def filings_since(self, ticker: str, since: datetime) -> list[NewsItem]:
-        """Backfill from the submissions JSON (8-K and Form 4 since ``since``)."""
+    async def get_gap(
+        self, tickers: Sequence[str], since: datetime, until: datetime | None = None
+    ) -> list[NewsItem]:
+        """Everything the watched companies filed in the window, one request per company."""
+        out: list[NewsItem] = []
+        for ticker in tickers:
+            out.extend(await self.filings_since(ticker, since, until))
+        return out
+
+    async def filings_since(
+        self, ticker: str, since: datetime, until: datetime | None = None
+    ) -> list[NewsItem]:
+        """8-K and Form 4 of one company from its submissions JSON."""
         if self._ua is None:
             return []
         cik = next((c for c, t in self._ticker_by_cik.items() if t == ticker.upper()), None)
@@ -264,37 +288,33 @@ class EdgarFilings:
         name = str(data.get("name") or ticker)
         cols = ("accessionNumber", "acceptanceDateTime", "form", "items", "primaryDocument")
         rows = zip(*(recent.get(c) or [] for c in cols), strict=False)
+        now = self._clock.now()
         out: list[NewsItem] = []
         for acc, accepted, form, items, doc in rows:
             base, amendment = base_form(str(form))
             if base not in self.forms:
                 continue
-            note = " amendment" if amendment else ""
             try:
                 published = parse_ts(str(accepted))
             except ValueError:
                 continue
-            if published < since:
+            if published > now:
+                published = until or now  # SEC's clock error, see the module docstring
+            if published < since or (until is not None and published > until):
                 continue
             codes = [c.strip() for c in str(items or "").split(",") if c.strip()]
             event = event_type_for_items(codes) if base == "8-K" else FORM_TYPE_MAP["4"]
             folder = acc.replace("-", "")
             url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{folder}/{doc}"
-            label = ", ".join(codes) if codes else "no items"
-            headline = (
-                f"{name} files {form}{note} ({label})"
-                if base == "8-K"
-                else f"{name} Form {form}: insider transaction{note} filed"
-            )
             out.append(
                 NewsItem(
                     provider=self.name,
                     provider_id=acc,
                     url=url,
-                    headline=headline,
+                    headline=_headline(name, str(form), codes),
                     outlet_label="SEC",
                     published_at=published,
-                    first_seen_at=self._clock.now(),
+                    first_seen_at=now,
                     tickers=(ticker.upper(),),
                     source_kind=SourceKind.FILING,
                     extra={
