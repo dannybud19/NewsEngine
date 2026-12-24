@@ -249,9 +249,11 @@ export function unread() {
 export const unreadFor = (sym) => unread().marks.filter((a) => symbols(a).includes(sym));
 
 // ------------------------------------------------------------------ conditions
+/** The engine says so itself, and why. An engine without that field only shows the signs. */
 export const onHold = () =>
-  state.tickers.some((t) => t.ref_provisional) ||
-  Object.keys(state.health?.held_moves ?? {}).length > 0;
+  state.health?.price_alerts?.on_hold ??
+  (state.tickers.some((t) => t.ref_provisional) ||
+    Object.keys(state.health?.held_moves ?? {}).length > 0);
 export const noInternet = () => Boolean(state.health?.network?.offline);
 export const allStale = () =>
   state.tickers.every((t) => t.stale) && state.tickers.some((t) => t.price !== null);

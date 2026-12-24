@@ -55,11 +55,17 @@ def test_connected_but_frozen(engine: FakeEngine, open_page: Open) -> None:
     [
         ({"stale": True}, {}, "stale", "All prices are old."),
         ({"ref_provisional": True}, {}, "rest", "previous close not confirmed yet"),
+        (
+            {},
+            {"price_alerts": {"on_hold": True, "why": "Price alerts on hold: the engine's words."}},
+            "rest",
+            "Price alerts on hold: the engine's words.",
+        ),
         ({}, {"held_moves": {"NVDA": -4}}, "rest", "News alerts still work."),
         ({}, {"network": {"offline": True, "offline_since": "2026-12-16T14:39:00Z"}}, "nonet",
          "No internet since"),
     ],
-    ids=["all-stale", "ref-provisional", "held-moves", "no-internet"],
+    ids=["all-stale", "ref-provisional", "engine-says-hold", "held-moves", "no-internet"],
 )  # fmt: skip
 def test_conditions(
     engine: FakeEngine,

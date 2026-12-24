@@ -154,13 +154,13 @@ function drawWhy(k, now) {
     update(
       box,
       h("p", { class: "label" }, story ? "LATEST HEADLINE" : "QUIET", story ? h("span", {}, t.when(story.first_seen, now)) : null),
-      h("bdi", { class: "text clamp3" }, story ? t.tidy(d.why) : t.T.noNews),
+      h("bdi", { class: "text clamp3" }, story ? t.tidy(d.why) : store.newsFor(k.symbol).length ? t.T.onlyMinor : t.T.noNews),
       story ? h("p", { class: "facts" }, facts(null, story)) : null,
     );
     return;
   }
   const w = t.why(a);
-  const story = store.storyById(a.story_id, t.symbols(a));
+  const story = t.mayName(a) ? store.storyById(a.story_id, t.symbols(a)) : undefined;
   const m = t.alertMove(a);
   const drift = !a.price_stale && typeof a.move_prev_close_pct === "number" && typeof k.move_day_pct === "number";
   const was =

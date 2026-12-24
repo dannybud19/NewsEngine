@@ -15,7 +15,8 @@ function digestRow(row, part) {
   const item = row.item;
   const now = store.clock.now();
   const syms = a ? t.symbols(a) : item.ticker.split(/[^A-Z.]+/).filter(Boolean);
-  const story = store.storyById(a?.story_id ?? item?.story_id, syms);
+  const named = !a || t.mayName(a);
+  const story = named ? store.storyById(a?.story_id ?? item?.story_id, syms) : undefined;
   const unread = store.isUnread(a);
   const open = state.expanded.has(row.id);
   const found = a && store.causeFound(a);
@@ -24,12 +25,12 @@ function digestRow(row, part) {
   const paired = Array.isArray(item?.urls);
   const text = !a ? t.tidy(item.one_line) : t.why(paired ? { ...a, reason: item.one_line } : a).text;
   const unconfirmed = item ? item.unconfirmed : a?.corroboration === "single_source";
-  const event = t.EVENT[item?.event_type ?? story?.event_type ?? ""];
+  const event = named ? t.EVENT[item?.event_type ?? story?.event_type ?? ""] : "";
   const outlets = story?.outlets ?? [];
   const sources = story?.sources?.length ? story.sources : (a?.sources ?? []);
   const count = outlets.length || new Set(sources.map((/** @type {any} */ s) => s.outlet)).size;
   const facts = [
-    a && a.kind !== "market_wide" && count ? t.outletCount(count, unconfirmed) : unconfirmed ? t.outletCount(1, true) : "",
+    a && a.kind !== "market_wide" && count ? t.outletCount(count, unconfirmed) : named && unconfirmed ? t.outletCount(1, true) : "",
     a ? t.foundLater(a, story) : "",
   ].filter(Boolean);
   const name = syms.length > 3 ? t.shortSymbols({ tickers: syms }) : syms.join(" ");
@@ -48,6 +49,7 @@ function digestRow(row, part) {
         m.value === null ? null : move(m.value),
         h("span", { class: "dim unit" }, m.unit),
         found ? h("span", { class: "tag strong" }, "cause found") : null,
+        item?.critical ? h("span", { class: "tag strong" }, "critical") : null,
       ),
       h("span", { class: "dim at" }, a ? t.when(a.created_at, now) : ""),
       h("bdi", { class: `say ${open ? "" : "clamp2"}` }, text),
@@ -143,7 +145,7 @@ export function notice() {
   if (state.conn === "offline") return t.offlineText(state.health?.now, now);
   if (store.noInternet()) return t.noInternetText(state.health.network.offline_since ?? now, now);
   if (store.allStale()) return t.T.allStale;
-  if (store.onHold()) return t.T.hold;
+  if (store.onHold()) return state.health?.price_alerts?.why ?? t.T.hold;
   return "";
 }
 

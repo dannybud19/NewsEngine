@@ -40,6 +40,7 @@ class FakeEngine:
         self.stories: dict[str, list[StoryView]] = {s: [] for s in NAMES}
         self.alerts: dict[str, Alert] = {}
         self.items: list[DigestItem | PairedDigestItem] = []
+        self.item_changes: dict[str, Any] = {}
         self.health_changes: dict[str, Any] = {}
         self.alive = True
         self.frozen = False  # connected, but the engine behind it does not answer /healthz
@@ -120,7 +121,7 @@ class FakeEngine:
             "price": round(CLOSES[sym] * (1 + (move or 0) / 100), 2),
             "session": "regular",
             "direction": "down" if (move or 0) < 0 else "up",
-            "ladder_level": 4,
+            "ladder_level": None if story and more.get("kind", "price_only") != "price_only" else 4,
             "corroboration": story.corroboration if story else None,
             "reason": story.headline if story else "No clear news yet.",
             "reason_status": "unsummarised" if story else "no_catalyst",
@@ -262,7 +263,8 @@ class FakeEngine:
             return {"items": rows, "count": len(rows), "next_after_seq": None}
         if path == "/digest":
             assert query.get("since"), "without since the digest is all of history"
-            return {"items": [i.model_dump(mode="json") for i in self.items], "note": None}
+            items = [i.model_dump(mode="json") for i in self.items]
+            return {"items": [{**i, **self.item_changes} for i in items], "note": None}
         return None
 
 

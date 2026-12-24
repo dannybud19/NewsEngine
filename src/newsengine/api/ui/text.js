@@ -85,6 +85,9 @@ export function moveText(d, n, early) {
 export const arrow = (v) =>
   typeof v !== "number" || pct(v) === "0.0%" ? "flat" : v > 0 ? "up" : "down";
 
+/** A step of the price ladder: about the move of the day. @param {Alert} a */
+const isStep = (a) => typeof a.ladder_level === "number";
+
 /** @param {Alert} a */
 export function alertMove(a) {
   if (a.price_stale) {
@@ -92,7 +95,7 @@ export function alertMove(a) {
   }
   const afterClose = a.reference_type === "session_close";
   const today = afterClose ? a.move_prev_close_pct : a.move_pct;
-  const m = moveParts(today, a.move_since_news_pct, a.kind === "early_move");
+  const m = moveParts(today, isStep(a) ? null : a.move_since_news_pct, a.kind === "early_move");
   if (m.unit === "today" && afterClose && typeof a.move_pct === "number") {
     return {
       value: a.move_pct,
@@ -126,18 +129,23 @@ export function why(a) {
   const reason = clean(a.reason);
   const by = a.reason_status === "summarised" ? "WHY · written by Claude" : "WHY";
   if (a.cause || ENGINE_TEXT.test(reason)) return { label: by, text: reason || (a.story_id ? NO_CAUSE : NO_STORY) };
-  // Below: rows from before the engine graded causes.
   if (a.kind === "market_wide") {
     const verb = a.direction === "up" ? "rose" : "fell";
     return { label: "WHY", text: `Market-wide: ${list(symbols(a))} ${verb} together.` };
   }
-  if (a.reason_status === "summarised") return { label: by, text: reason };
   if (a.reason_status === "pending") return { label: "CHECKING", text: "Looking for the cause." };
+  // No price step: the news is the event itself. Its own words are shown, not as a cause.
+  if (a.story_id && !isStep(a) && reason) return { label: by.replace("WHY", "NEWS"), text: reason };
+  // Below: price steps from before the engine graded causes.
+  if (a.reason_status === "summarised") return { label: by, text: reason };
   if (!a.story_id) return { label: "WHY", text: NO_STORY };
   if (a.reason_status === "no_catalyst" || !reason) return { label: "WHY", text: NO_CAUSE };
-  if (a.kind === "critical_news" || a.kind === "early_move") return { label: "NEWS", text: reason };
   return { label: "WHY", text: `${NO_CAUSE} Latest headline: ${reason}` };
 }
+
+/** False when the engine took the links off a move: the attached story is an opinion piece or
+ * the like, and beside a move even its outlet would read like a cause. @param {Alert} a */
+export const mayName = (a) => a.cause !== "none" || Boolean(a.sources?.length);
 
 const RANK = { none: 0, possible: 1, likely: 2 };
 /** How sure the engine is, as a number that only grows when the cause improves. @param {Alert} a */
@@ -226,6 +234,7 @@ export const T = {
   awayTitle: "While you were away",
   nothing: "Nothing new. You have not missed anything.",
   noNews: "No news in the last 24 hours.",
+  onlyMinor: "Nothing important in the last 24 hours. Minor stories are in the news list.",
   noPrice: "No price yet",
   hold: "Price alerts on hold: previous close not confirmed yet. News alerts still work.",
   allStale: "All prices are old. Move alerts wait until a price comes in.",

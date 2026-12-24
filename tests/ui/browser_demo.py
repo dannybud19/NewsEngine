@@ -103,7 +103,8 @@ def test_one_day(demo: Demo, open_page: Open) -> None:
     assert 6500 < first[opened + 1]["at"] - first[opened]["at"] < 8500
 
     demo.wait("15:25")
-    page.wait_for_selector("#why >> text=LATEST HEADLINE", timeout=10_000)
+    page.wait_for_selector("#news-list li .headline", timeout=10_000)  # "could double"
+    page.wait_for_selector("#why >> text=/LATEST HEADLINE|QUIET/", timeout=10_000)
     assert "WHY" not in page.inner_text("#why") and len(grown()) == 1
     before = memory()
 

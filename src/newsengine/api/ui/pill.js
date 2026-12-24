@@ -65,7 +65,7 @@ function ends(kind, notch) {
 function alertBody(notch) {
   const popup = /** @type {{ id: string, more: number }} */ (state.popup);
   const a = state.alerts.get(popup.id);
-  const story = store.storyById(a.story_id, t.symbols(a));
+  const story = t.mayName(a) ? store.storyById(a.story_id, t.symbols(a)) : undefined;
   const m = t.alertMove(a);
   const outlets = story?.outlets?.length ?? a.sources?.length ?? 0;
   const qualifier = [m.unit, m.rest].filter(Boolean).join(" ");
@@ -74,7 +74,7 @@ function alertBody(notch) {
   const facts = [
     group.length > 1 && !group.every((s) => said.includes(s)) ? t.list(group) : "",
     notch ? qualifier : "",
-    a.story_id && a.kind !== "market_wide"
+    a.story_id && a.kind !== "market_wide" && t.mayName(a)
       ? t.outletCount(outlets, story ? story.unconfirmed : a.corroboration === "single_source")
       : "",
     a.confidence === "low" ? "low confidence" : "",

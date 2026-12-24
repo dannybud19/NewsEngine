@@ -274,6 +274,53 @@ def test_opinion_on_a_quiet_stock_is_never_the_reason(engine: FakeEngine, open_p
     assert "WHY" not in page.inner_text("#why") and pill_state(page) == "rest"
 
 
+def test_news_that_is_not_a_price_step_keeps_its_own_words(
+    engine: FakeEngine, open_page: Open
+) -> None:
+    story = engine.story("MSFT", "Microsoft results beat expectations", 9, event_type="earnings")
+    row = engine.alert("MSFT", 0.3, 8, story=story, tier="digest_priority", kind="news_and_move")
+    engine.item(row)
+    engine.item_changes = {"critical": True}  # added to the digest by the alert decisions
+    page = open_page(engine, "/ui/?s=MSFT")
+    page.wait_for_selector("#why >> text=NEWS")
+    assert "cause" not in page.inner_text("#why")
+    page.keyboard.press("d")
+    page.wait_for_selector(".row >> text=critical")
+    assert "cause" not in page.inner_text(".row")
+
+
+def test_only_minor_stories_is_not_no_news(engine: FakeEngine, open_page: Open) -> None:
+    engine.story("AAPL", "Why Apple could double", 60, outlets=["fool"], event_type="opinion")
+    page = open_page(engine)
+    page.route(
+        "**/tickers/AAPL",
+        lambda r: r.fulfill(
+            json={
+                **engine.detail("AAPL").model_dump(mode="json"),
+                "why": None,
+                "why_source": None,
+            }
+        ),
+    )
+    page.keyboard.press("2")
+    page.wait_for_selector("#why >> text=Minor stories are in the news list.", timeout=5000)
+
+
+def test_an_opinion_piece_leaves_no_trace_beside_a_move(
+    engine: FakeEngine, open_page: Open
+) -> None:
+    story = engine.story("AMZN", "Why Amazon could double", 25, outlets=["fool"])
+    a = engine.alert("AMZN", -4.5, 0.1, story=story, cause="none", sources=[], url=None,
+                     reason="No clear cause yet.")  # fmt: skip
+    page = open_page(engine, "/ui/?s=AMZN")
+    engine.push("alert", a)
+    expect_state(page, "alert")
+    page.wait_for_selector("#news-list >> text=Motley Fool")
+    for part in ("#pill", "#why"):
+        text = page.inner_text(part)
+        assert "No clear cause yet." in text and "Fool" not in text and "outlet" not in text
+
+
 def test_no_live_price_shows_no_percentage(engine: FakeEngine, open_page: Open) -> None:
     page = open_page(engine)
     story = engine.story("NVDA", "Nvidia chief executive resigns", 1, event_type="exec_exit")
