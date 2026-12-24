@@ -554,9 +554,9 @@ async def test_first_look_back_after_a_start_is_short(
 ) -> None:
     p = _bare_poller(store, clock)
     assert p.reach("edgar", NOW) == NOW - timedelta(minutes=30)
-    p.gap_done(NOW, {"edgar": NOW - timedelta(hours=9)})
+    await p.gap_done(NOW, {"edgar": NOW - timedelta(hours=9)})
     assert p.reach("edgar", NOW) == NOW - timedelta(hours=3)
-    p.hold("edgar", NOW)
+    await p.hold("edgar", NOW)
     assert p.reach("edgar", NOW + timedelta(hours=1)) == NOW
 
 
@@ -568,7 +568,7 @@ async def test_feed_that_was_down_in_the_gap_is_not_live_news(
     routes = Routes()
     routes.ir_nvda.mock(return_value=httpx.Response(503))
     await poller.tick()
-    poller.gap_done(NOW, {})
+    await poller.gap_done(NOW, {})
     clock.advance(4 * 60)
     routes.ir_nvda.mock(return_value=_ok("ir_rss", "nvda.xml"))
     gap, live = poller.split_gap(await poller.tick())

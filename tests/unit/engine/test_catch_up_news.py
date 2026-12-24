@@ -9,13 +9,15 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
-from newsengine.bus.log import MemoryEventLog
+from newsengine.bus.log import MemoryEventLog, SqliteEventLog
 from newsengine.clock import FakeClock
+from newsengine.localdb import LocalDB
 from tests.fakes.market import FakeMarket, FakeNews, bus_events, engine_settings, et, make_engine
 
 WED, THU = (2026, 12, 16), (2026, 12, 17)
@@ -134,6 +136,75 @@ async def test_source_down_at_the_wake_reaches_the_digest_not_a_push() -> None:
     assert "news:edgar:TransientError" in eng.last_backfill.errors
     assert len(items) == 1
     assert await bus_events(eng, "alert", "alert_deferred") == []
+
+
+class NewsDown(FakeMarket):
+    """Finnhub's company news answers 503 in the ``bad`` window; its quotes go on. Two big
+    newsrooms report on NVDA at 18:00 ET: read live, that is a push."""
+
+    bad = (et(*THU, 0), et(*THU, 0))
+
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__(clock)
+        for i, (source, title) in enumerate(
+            (
+                ("Reuters", "US bans Nvidia chip exports to China"),
+                ("Bloomberg", "US bans exports of Nvidia chips to China"),
+            )
+        ):
+            url = f"https://www.{source.lower()}.com/ban"
+            self.add_news(FakeNews("NVDA", et(*WED, 18, 0, 20 * i), title, url, source, id=7 + i))
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if "company-news" in request.url.path and self.bad[0] <= self.clock.now() < self.bad[1]:
+            return httpx.Response(503)
+        return super().handle(request)
+
+
+async def _nvda(eng: Any) -> tuple[int, int]:
+    """(digest items, pushes) about NVDA."""
+    digests = await bus_events(eng, "digest")
+    items = [i for d in digests for i in d.payload["items"] if i["ticker"] == "NVDA"]
+    return len(items), len(await bus_events(eng, "alert", "alert_deferred"))
+
+
+async def test_source_down_at_a_short_wake_is_read_at_the_next_one() -> None:
+    """The lid opens for a minute at 01:00 with the news source down, and again at 04:10. The
+    evening's story is far behind the last price poll by then, but it is still owed."""
+    clock = FakeClock(et(*WED, 14, 0))
+    market = NewsDown(clock)
+    market.bad = (et(*THU, 1, 0), et(*THU, 1, 2))
+    eng = make_engine(clock, market)
+    await eng.start()
+    for shut, wake in ((et(*WED, 16, 0), et(*THU, 1, 0)), (et(*THU, 1, 1), et(*THU, 4, 10))):
+        await clock.run_until(shut)
+        clock.advance((wake - clock.now()).total_seconds(), sleep_gap=True)
+    await clock.run_until(et(*THU, 6, 0))
+    assert await _nvda(eng) == (1, 0)
+    await eng.stop()
+
+
+async def test_quick_restart_remembers_what_a_source_owes(tmp_path: Path) -> None:
+    """The news source is down at 04:10. A restart at 04:14, too soon for a catch-up of its
+    own, must not turn the evening's story into a push once the source is back."""
+    runs = [
+        (et(*WED, 14, 0), et(*WED, 16, 0)),
+        (et(*THU, 4, 10), et(*THU, 4, 13)),
+        (et(*THU, 4, 14), et(*THU, 6, 0)),
+    ]
+    for start, end in runs:
+        clock = FakeClock(start)
+        market = NewsDown(clock)
+        market.bad = (et(*THU, 4, 10), et(*THU, 4, 20))
+        db = LocalDB(tmp_path / "local.sqlite3")
+        log = SqliteEventLog(db)
+        eng = make_engine(clock, market, state_dir=tmp_path, localdb=db, event_log=log)
+        await eng.start()
+        await clock.run_until(end)
+        assert (eng.last_backfill is None) == (start != runs[1][0])
+        seen = await _nvda(eng)
+        await eng.stop()
+    assert seen == (1, 0)  # the event log holds all three runs
 
 
 async def test_new_director_does_not_push() -> None:

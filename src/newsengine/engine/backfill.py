@@ -145,10 +145,8 @@ class Backfiller:
             st = await self.store.get_ingest_state(state_key(name))
             if st is None or st.watermark is None:
                 return start
+            # a source that failed in an earlier catch-up still owes that gap too
             since = poller.reach(name, st.watermark)
-            if all(p.name != name for p in poller.primaries):
-                # one media provider can be long behind while the others covered for it
-                since = max(since, start - poller.overlap(name))
         return since if self._oldest is None else max(since, self._oldest)
 
     async def mark(self, name: str, until: datetime) -> None:
@@ -157,7 +155,7 @@ class Backfiller:
         st = await self.store.get_ingest_state(state_key(name))
         if st is not None and st.watermark is not None:
             self._frozen_since[name] = self.engine.news_poller.reach(name, st.watermark)
-        self.engine.news_poller.hold(name, until)
+        await self.engine.news_poller.hold(name, until)
         await self._mark(name, until)
 
     async def _mark(self, name: str, until: datetime) -> None:
@@ -350,7 +348,7 @@ class Backfiller:
         else:
             for name in self._read:
                 await self._mark(name, until)
-            self.engine.news_poller.gap_done(until, self._read)
+            await self.engine.news_poller.gap_done(until, self._read)
         log.info("backfill.done", **rep.as_dict())
         return rep
 

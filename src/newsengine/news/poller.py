@@ -28,7 +28,9 @@ Each ``tick(now)``:
 6. News from a gap (a sleep, a restart) belongs in the digest and is never pushed as live
    [D-10, O-87]. ``hold``: when the catch-up gave up, live polls do not look back past the end
    of the gap. ``gap_done``: when it worked but one source failed in it, that source still
-   reads the gap on its next good poll, and ``split_gap`` hands those articles over apart.
+   reads the gap on its next good poll, and ``split_gap`` hands those articles over apart. The
+   end of the gap is stored, so a quick restart does not forget what a source owes. News that
+   a working source lists only after the wake is live news, whenever it was published.
 
 Returns the new relevant articles, oldest first.
 """
@@ -86,6 +88,7 @@ RESTART_OVERLAP = timedelta(minutes=30)
 RESTART_OVERLAPS: Mapping[str, timedelta] = {"massive_news": timedelta(minutes=75)}
 RETRY = timedelta(seconds=60)  # a failed source is tried again after at most this long
 MAX_RETRY_AFTER = timedelta(minutes=15)  # ... unless it asked us to wait (Retry-After)
+GAP_KEY = "poller:gap_end"  # ingest_state row: end of the last gap, kept across a restart
 MEDIA = "media"  # schedule key of the media chain: when any of its providers is next needed
 
 _ACTIVE = (time(4, 0), time(20, 0))  # research 02 s5: 04:00 to 20:00 ET
@@ -138,6 +141,7 @@ class NewsPoller:
         self._floors: dict[str, datetime] = {}  # provider -> live polls never look past this
         self._spare: dict[str, datetime] = {}  # media provider -> last poll that did without it
         self._gap_end: datetime | None = None  # end of the last gap that was caught up
+        self._gap_loaded = False
         self._gap_ids: set[str] = set()  # new articles of this poll that belong to that gap
         self._failing: dict[str, str] = {}  # source -> error already logged
 
@@ -174,6 +178,10 @@ class NewsPoller:
     # ------------------------------------------------------------ watermarks
     async def _since(self, name: str, now: datetime) -> tuple[datetime, bool]:
         """Where the next live poll of ``name`` starts, and whether it still owes the last gap."""
+        if not self._gap_loaded:
+            saved = await self.store.get_ingest_state(GAP_KEY)
+            self._gap_end = saved.watermark if saved is not None else None
+            self._gap_loaded = True
         st = await self.store.get_ingest_state(state_key(name))
         watermark = st.watermark if st is not None else None
         since = now - self.lookback if watermark is None else self.reach(name, watermark)
@@ -191,16 +199,20 @@ class NewsPoller:
             return watermark - RESTART_OVERLAPS.get(name, RESTART_OVERLAP)
         return max(watermark - self.overlap(name), floor)
 
-    def hold(self, name: str, until: datetime) -> None:
+    async def hold(self, name: str, until: datetime) -> None:
         """The catch-up gave up on a gap that ended at ``until``: it is retried apart, and live
         polls never look into it [O-87]."""
         self._floors[name] = until
-        self._gap_end = until
+        await self._set_gap_end(until)
 
-    def gap_done(self, until: datetime, read: Mapping[str, datetime]) -> None:
+    async def gap_done(self, until: datetime, read: Mapping[str, datetime]) -> None:
         """The gap up to ``until`` was caught up; ``read``: provider -> how far back it read."""
         self._floors.update(read)
-        self._gap_end = until
+        await self._set_gap_end(until)
+
+    async def _set_gap_end(self, until: datetime) -> None:
+        self._gap_end, self._gap_loaded = until, True
+        await self.store.set_ingest_state(IngestState(key=GAP_KEY, watermark=until))
 
     def split_gap(self, articles: Sequence[Article]) -> tuple[list[Article], list[Article]]:
         """The new articles of the last poll as (from the last gap, live)."""
