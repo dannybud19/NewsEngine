@@ -11,10 +11,21 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+from datetime import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+)
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -35,6 +46,27 @@ SECRET_FIELDS: tuple[str, ...] = (
     "mongodb_uri",
 )
 MASK = "***"
+
+
+def _clock_time(v: str) -> str:
+    try:
+        hours, minutes = v.split(":")
+        time(int(hours), int(minutes))
+    except ValueError:
+        raise ValueError("use a 24-hour time such as 09:00") from None
+    return v
+
+
+def _zone(v: str) -> str:
+    try:
+        ZoneInfo(v)
+    except (KeyError, ValueError, OSError):
+        raise ValueError(f"unknown time zone {v!r}, use a name such as Europe/London") from None
+    return v
+
+
+ClockTime = Annotated[str, AfterValidator(_clock_time)]
+ZoneName = Annotated[str, AfterValidator(_zone)]
 
 
 class _Section(BaseModel):
@@ -109,17 +141,17 @@ DEFAULT_TICKERS: tuple[TickerConfig, ...] = (
 
 
 class MarketSettings(_Section):
-    tz: str = "America/New_York"
-    pre: str = "04:00"
-    post_end: str = "20:00"
-    early_close_post_end: str = "17:00"
+    tz: ZoneName = "America/New_York"
+    pre: ClockTime = "04:00"
+    post_end: ClockTime = "20:00"
+    early_close_post_end: ClockTime = "17:00"
 
 
 class QuietHoursSettings(_Section):
-    tz: str = "Europe/London"
+    tz: ZoneName = "Europe/London"
     work_days: list[int] = Field(default_factory=lambda: [1, 2, 3, 4, 5])  # ISO: Mon=1
-    start: str = "09:00"
-    end: str = "18:00"
+    start: ClockTime = "09:00"
+    end: ClockTime = "18:00"
 
 
 class PriceSettings(_Section):
@@ -341,6 +373,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="forbid",
         populate_by_name=True,
+        hide_input_in_errors=True,  # a rejected value may be a key
     )
 
     app: AppSettings = Field(default_factory=AppSettings)
@@ -370,10 +403,18 @@ class Settings(BaseSettings):
 
     @field_validator(*SECRET_FIELDS, mode="before")
     @classmethod
-    def _blank_secret_is_none(cls, v: Any) -> Any:
-        if isinstance(v, str) and not v.strip():
-            return None
-        return v
+    def _clean_secret(cls, v: Any, info: ValidationInfo) -> Any:
+        """Blank is None. Spaces around a pasted key go; anything odd inside it is an error
+        here, not a 401 or a broken header later. The message never holds the value."""
+        if isinstance(v, SecretStr):
+            v = v.get_secret_value()
+        if not isinstance(v, str):
+            return v
+        v = v.strip()
+        prose = info.field_name == "sec_user_agent"  # "name email", the only one with spaces
+        if not v.isprintable() or (not prose and (" " in v or not v.isascii())):
+            raise ValueError("has a space, line break or odd character inside; paste it again")
+        return v or None
 
     @classmethod
     def settings_customise_sources(

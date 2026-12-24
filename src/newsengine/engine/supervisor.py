@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from newsengine.clock import Clock, sleep_until
-from newsengine.logging import get_logger
+from newsengine.logging import get_logger, mask_text
 
 log = get_logger(__name__)
 
@@ -107,7 +107,7 @@ class Supervisor:
                     st.failures = 0
                 st.failures += 1
                 st.restarts += 1
-                st.last_error = f"{type(exc).__name__}: {exc}"[:300]
+                st.last_error = mask_text(f"{type(exc).__name__}: {exc}")[:300]
                 st.last_crash = now
                 delay = self.backoff_for(st.failures)
                 log.error(

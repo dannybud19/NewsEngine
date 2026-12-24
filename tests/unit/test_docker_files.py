@@ -56,6 +56,8 @@ def test_compose_publishes_localhost_only() -> None:
         "127.0.0.1:${NE_API__PORT:-8787}:${NE_API__PORT:-8787}"
     ]  # O-29: never the host's LAN
     assert svc["environment"]["NE_API__HOST"] == "0.0.0.0"
+    # a port set only in the shell reaches the app too, not just the published side
+    assert svc["environment"]["NE_API__PORT"] == "${NE_API__PORT:-8787}"
     assert svc["restart"] == "unless-stopped"
     assert {"path": ".env", "required": False} in svc["env_file"]
     assert "./config.toml:/app/config.toml:ro" in svc["volumes"]

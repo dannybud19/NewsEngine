@@ -45,7 +45,7 @@ case "$1" in
         ;;
     pip)
         test "$2" = install && test "$3" = --python && test -x "$4"
-        echo "$4"
+        echo "$4 $6"
         ;;
     *) exit 1 ;;
 esac
@@ -57,3 +57,4 @@ esac
             ["make", "install", f"UV={uv}", f"VENV={venv}"], cwd=REPO_ROOT, text=True
         )
         assert str(venv / "bin/python") in output
+        assert ".[dev,yahoo]" in output  # the pre-market price source

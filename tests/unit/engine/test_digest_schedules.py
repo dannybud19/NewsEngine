@@ -344,7 +344,7 @@ async def test_both_links_reach_preview_wake_and_latest(tmp_path, titles):
         urls = {"https://reuters.com/0856", "https://bloomberg.com/0857"}
         app = create_app(engine.settings, engine=engine)
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://ne"
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
         ) as client:
             [preview] = (await client.get("/digest")).json()["items"]
             assert set(preview["urls"]) == urls

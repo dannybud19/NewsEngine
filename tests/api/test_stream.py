@@ -44,7 +44,7 @@ def engine() -> Iterator[Engine]:
 
 def _client(eng: Engine) -> httpx.AsyncClient:
     app = create_app(eng.settings, engine=eng, test_mode=True)
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ne")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost")
 
 
 async def _events(
@@ -174,7 +174,7 @@ async def test_unknown_type_is_422(engine: Engine) -> None:
 async def test_stream_503_before_engine_ready() -> None:
     app = create_app(engine_settings())  # lifespan not run: no engine yet
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://ne") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         r = await client.get("/stream?limit=1")
     assert r.status_code == 503
 
@@ -403,7 +403,8 @@ async def test_broken_stream_resource_only_silenced_after_disconnect(
         pass
 
     app.router = producer
-    scope = {"type": "http", "path": "/stream", "method": "GET", "headers": []}
+    headers = [(b"host", b"localhost")]
+    scope = {"type": "http", "path": "/stream", "method": "GET", "headers": headers}
     if disconnected:
         await app(scope, receive, send)
     else:

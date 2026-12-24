@@ -23,7 +23,7 @@ async def test_wifi_loss_30_min_recovers_fast() -> None:
     eng = make_engine(clock, market)
     await eng.start()
     app = create_app(engine_settings(), engine=eng)
-    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ne")
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost")
     await clock.run_until(down_from)
     assert all(eng.book.state(s).freshness is Freshness.FRESH for s in eng.symbols)
 

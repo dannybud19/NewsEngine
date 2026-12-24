@@ -89,6 +89,20 @@ class StoryPage(_Out):
     count: int
 
 
+class SessionPrice(_Out):
+    t: datetime  # provider timestamp
+    p: float
+    s: Session
+
+
+class PriceHistory(_Out):
+    """``GET /tickers/{s}/prices``: the engine's own price line, oldest first."""
+
+    symbol: str
+    points: list[SessionPrice]
+    truncated: bool = False  # older points in the asked range were left out
+
+
 class HealthStatus(BaseModel):
     """``GET /health``: version, uptime, network gate, providers, per-ticker freshness,
     store mode, summariser spend, supervisor children, bus."""
