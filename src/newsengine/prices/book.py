@@ -7,11 +7,13 @@ The reference close (O-39) is pinned once per ``session_day`` (the NY day that s
 1. A provider close counts only if it is dated and its date equals the date of
    ``calendar.previous_regular_close`` for that session day (Alpaca ``prevDailyBar.t``, or a
    dated 1d bar). The first such close fixes the reference.
-2. Otherwise our own last regular-session tick for that date (within 5 min of the close), or
-   a 1d bar seeded from the store or snapshot (``seed_close``), fixes it.
+2. Otherwise our own last regular-session tick for that date (within 5 min of the close), a
+   provider's dated daily close (``PriceQuote.day_close``), or a 1d bar seeded from the store
+   or snapshot (``seed_close``), fixes it.
 3. With nothing dated, an undated close (Finnhub ``pc``, yfinance
    ``regularMarketPreviousClose``) is used as a *provisional* reference: ``confidence="low"``
-   and replaced as soon as a dated close arrives. That is the only mid-day replacement.
+   and replaced as soon as a dated close arrives. That is the only mid-day replacement. The
+   undated close of a quote from an earlier day is the close before last, and is ignored.
 4. A dated close from another source (or our own close) that differs by more than
    ``disagreement_pp`` percent is logged and marks the day ``confidence="low"``. The pinned
    value stays.
@@ -152,6 +154,8 @@ class PriceBook:
         self.disagreement_pp = cfg.price.disagreement_pp
         self.regular_interval_s = float(cfg.providers.price.regular_interval_s)
         self.extended_interval_s = float(cfg.providers.price.extended_interval_s)
+        # providers that are asked less often than the poll loop runs [O-20]
+        self.provider_interval_s = {"yfinance": float(cfg.providers.price.yfinance_interval_s)}
         self._cfg = cfg
         self._t: dict[str, _Ticker] = {}
 
@@ -194,6 +198,19 @@ class PriceBook:
             st.own_closes[d] = (q.price, q.observed_at, OWN_SOURCE)
             for old in sorted(st.own_closes)[:-_OWN_CLOSES_KEPT]:
                 del st.own_closes[old]
+
+    def _note_day_close(self, st: _Ticker, q: PriceQuote) -> None:
+        """A provider's dated daily close, once that session is over. A print of our own near
+        the bell is better and replaces it."""
+        d = q.day_close_date
+        if q.day_close is None or d is None or d in st.own_closes:
+            return
+        hours = self.calendar.regular_hours(d)
+        if hours is None or q.fetched_at <= hours[1]:
+            return
+        st.own_closes[d] = (q.day_close, hours[1] - OWN_CLOSE_WINDOW, q.source)
+        for old in sorted(st.own_closes)[:-_OWN_CLOSES_KEPT]:
+            del st.own_closes[old]
 
     def seed_close(
         self, ticker: str, close_date: date, price: float, source: str = OWN_SOURCE
@@ -315,9 +332,13 @@ class PriceBook:
                     )
                 st.ref_mismatch = True
 
-    @staticmethod
-    def candidates_from(quote: PriceQuote) -> list[RefCandidate]:
+    def candidates_from(self, quote: PriceQuote) -> list[RefCandidate]:
         if quote.prev_close is None:
+            return []
+        # "the previous close" of data from an earlier day is the close before last
+        data_day = quote.day_close_date or ny_date(quote.observed_at)
+        today = self.calendar.session_day(quote.fetched_at)
+        if quote.prev_close_date is None and data_day < today:
             return []
         return [RefCandidate(quote.prev_close, quote.source, quote.prev_close_date)]
 
@@ -327,7 +348,25 @@ class PriceBook:
         st = self._get(quote.ticker)
         day = self.calendar.session_day(quote.fetched_at)
         self._roll_day(st, day)
+        self._note_day_close(st, quote)
         return self.pin_reference(quote.ticker, day, self.candidates_from(quote))
+
+    def settled(self, ticker: str, now: datetime) -> bool:
+        """A price, and a confirmed close to measure it from."""
+        ref = self.current_ref(ticker, now)
+        return self._get(ticker).last is not None and ref is not None and not ref.provisional
+
+    def offer_stale(self, quote: PriceQuote) -> None:
+        """A quote that is too old to be today's price. Its closes are good, and a newer price
+        than the one we have (or the first) is worth showing as an old one [O-84]. It never
+        counts as a confirm poll."""
+        st = self._get(quote.ticker)
+        self._roll_day(st, self.calendar.session_day(quote.fetched_at))
+        if st.last is None or quote.observed_at > st.last.observed_at:
+            st.last = quote
+            self._remember(st, quote.observed_at, quote.price)
+        self._note_own_close(st, quote)
+        self.observe_reference(quote)
 
     # ------------------------------------------------------------ updates
     def restore_latest(self, latest: LatestPrice, now: datetime) -> None:
@@ -366,6 +405,7 @@ class PriceBook:
         day = self.calendar.session_day(now)
         self._roll_day(st, day)
         self._note_own_close(st, quote)
+        self._note_day_close(st, quote)
         # only a newer provider timestamp is a new observation: a repeated (frozen) or older
         # quote never counts as a confirm poll [review #16 item 4]
         newer = st.last is None or quote.observed_at > st.last.observed_at
@@ -470,9 +510,13 @@ class PriceBook:
             return st.last.fetched_at
         raise ValueError("PriceBook needs 'now' (no clock and no quote yet)")
 
-    def freshness(self, session: Session, age_s: float | None) -> Freshness:
+    def freshness(
+        self, session: Session, age_s: float | None, provider: str | None = None
+    ) -> Freshness:
         """REGULAR: FRESH < 2 x poll interval, STALE < 10 min, else DEAD. PRE/POST: FRESH
-        < 2 x interval, STALE < 30 min. CLOSED: the last close is always FRESH (ARCH 8)."""
+        < 2 x interval, STALE < 30 min. CLOSED: the last close is always FRESH (ARCH 8).
+        The interval is that of ``provider``, the source of the price: Yahoo is asked every
+        5 min, so its price is not old after 2."""
         if session is Session.CLOSED:
             return Freshness.FRESH
         if age_s is None:
@@ -481,6 +525,7 @@ class PriceBook:
             fresh, dead = 2 * self.regular_interval_s, REGULAR_DEAD_AFTER_S
         else:
             fresh, dead = 2 * self.extended_interval_s, EXTENDED_DEAD_AFTER_S
+        fresh = min(dead, max(fresh, 2 * self.provider_interval_s.get(provider or "", 0.0)))
         if age_s < fresh:
             return Freshness.FRESH
         if age_s < dead:
@@ -536,7 +581,7 @@ class PriceBook:
             session_day=self.calendar.session_day(now),
             extended=extended,
             confidence=Confidence.LOW if low else Confidence.HIGH,
-            freshness=self.freshness(session, age),
+            freshness=self.freshness(session, age, None if last is None else last.source),
             age_s=age,
             disagreement=st.disagreement,
             ref_mismatch=st.ref_mismatch,

@@ -137,6 +137,10 @@ CATCHUP_MAX_BACKOFF_S = 300.0
 # then resumes and the gap is retried in the background [D-02, O-07]
 CATCHUP_BLOCK_S = 120.0
 CATCHUP_BLOCK_FAILURES = 3
+# With the market closed prices are read once after a start or a sleep this long, and then
+# again only while a price or a confirmed close is missing.
+CLOSED_READ_GAP_S = 3600.0
+CLOSED_READ_RETRY = timedelta(minutes=5)
 SWEEP_EVERY = timedelta(minutes=10)
 SUMMARY_SWEEP_EVERY = timedelta(seconds=60)
 SUMMARY_SWEEP_LOOKBACK = timedelta(hours=2)
@@ -349,6 +353,8 @@ class Engine:
         self._summary_tried: dict[str, datetime] = {}  # alert id -> last sweeper attempt
         self.started_at: datetime | None = None
         self.last_price_poll: datetime | None = None
+        self._closed_read = True  # read the prices once even if the market is closed
+        self._closed_read_at: datetime | None = None  # not before this
         self.last_digest_at: datetime | None = None
         self.last_backfill: BackfillReport | None = None
         self.running = False
@@ -904,6 +910,7 @@ class Engine:
     # ================================================================ wake and catch-up
     def _request_catch_up(self, req: CatchUp) -> None:
         """A pending catch-up is kept (its gap starts at the same price watermark)."""
+        self._closed_read |= req.gap_s >= CLOSED_READ_GAP_S
         if self._catchup is None:
             self._catchup = req
             self._catchup_retry_at = None
@@ -940,6 +947,8 @@ class Engine:
         report = None
         gap = self._catchup_gap
         since = self.last_price_poll if gap is None else gap[0]
+        if since is None and req.reason is not DigestReason.RESTART:
+            since = self.started_at  # no price so far: the news of the gap is still wanted
         try:
             if gap is not None:
                 report = await self.backfiller.run(gap[0], gap[1], detached=True)
@@ -1051,17 +1060,32 @@ class Engine:
                 now = self.clock.now()
                 if not pending and self.price_poller.due_now(now):
                     await self.poll_prices(now)
+                elif not pending and self._closed_read_due(now):
+                    quotes = await self.poll_prices(now, closed=True)
+                    self._closed_read = not quotes
+                    self._closed_read_at = now + CLOSED_READ_RETRY
             if pending:  # no live poll may jump the gap before it is backfilled
                 await self._wait_catch_up()
                 continue
             now = self.clock.now()
-            await self._nap_until(max(self.price_poller.next_due(now), now + MIN_NAP))
+            nxt = self.price_poller.next_due(now)
+            if not self.price_poller.due_now(now):  # a wake or a new day may need a read
+                nxt = min(nxt, now + CLOSED_READ_RETRY)
+            await self._nap_until(max(nxt, now + MIN_NAP))
 
-    async def poll_prices(self, now: datetime | None = None) -> list[Any]:
+    def _closed_read_due(self, now: datetime) -> bool:
+        if self._closed_read_at is not None and now < self._closed_read_at:
+            return False
+        return self._closed_read or not all(self.book.settled(s, now) for s in self.symbols)
+
+    async def poll_prices(self, now: datetime | None = None, *, closed: bool = False) -> list[Any]:
         """One price poll (one network-gate cycle), then evaluation of every ticker."""
         now = now or self.clock.now()
         async with self.netgate.cycle():
-            quotes = await self.price_poller.tick(now)
+            if closed:
+                quotes = await self.price_poller.read(now, cross_check=True)
+            else:
+                quotes = await self.price_poller.tick(now)
         if quotes:
             self.last_price_poll = now
             await self.store.set_ingest_state(

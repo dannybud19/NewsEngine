@@ -2,7 +2,8 @@
 (ARCH 3.1) [O-07, O-20, D-02, D-04].
 
 Cadence: every 60 s from 04:00 to 20:00 ET on trading days (``Cadence.price``), nothing when
-the market is closed (weekends, holidays, overnight): the cached state is served instead.
+the market is closed (weekends, holidays, overnight): the cached state is served instead. The
+engine forces one read when it starts or wakes then, so there is a price and a close.
 Each ``tick(now)``:
 
 1. ``PriceService.poll(tickers)`` (chain, cross-check, PriceBook update);
@@ -72,10 +73,12 @@ class PricePoller:
         return nxt
 
     async def tick(self, now: datetime) -> list[PriceQuote]:
-        if not self.due_now(now):
-            return []
+        return await self.read(now) if self.due_now(now) else []
+
+    async def read(self, now: datetime, *, cross_check: bool = False) -> list[PriceQuote]:
+        """One poll whatever the hour."""
         self.polls += 1
-        quotes = await self.service.poll(self.tickers)
+        quotes = await self.service.poll(self.tickers, cross_check=cross_check)
         ticks = []
         for q in quotes:
             if self._last_tick.get(q.ticker) == q.observed_at:

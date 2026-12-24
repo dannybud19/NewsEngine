@@ -62,7 +62,7 @@ class Views:
             return lp
         age = max(0.0, (now - stored.as_of).total_seconds())
         session = self.engine.calendar.session_at(now)
-        fresh = self.engine.book.freshness(session, age)
+        fresh = self.engine.book.freshness(session, age, stored.source)
         return stored.model_copy(
             update={
                 "age_s": age,
