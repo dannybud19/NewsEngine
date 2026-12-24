@@ -67,7 +67,7 @@ async def test_restart_serves_state_before_first_poll(tmp_path: Path) -> None:
     await eng2.start(run_children=False)  # before any poll
     app = create_app(engine_settings(), engine=eng2)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://ne"
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
     ) as client:
         r = await client.get("/state")
     assert r.status_code == 200

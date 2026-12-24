@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 import os
+import sys
 from collections.abc import Iterator
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -47,9 +49,14 @@ def fake_clock(t0: datetime) -> FakeClock:
 @pytest.fixture(autouse=True)
 def _reset_structlog() -> Iterator[None]:
     """configure_logging() binds the sys.stderr of the test that called it; once pytest closes
-    that capture, later log calls would hit a closed file. Reset after every test."""
+    that capture, later log calls would hit a closed file. Reset after every test, with the
+    root logger that ``serve`` takes over."""
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
     yield
     structlog.reset_defaults()
+    root.handlers[:] = handlers
+    root.setLevel(level)
 
 
 @pytest.fixture(autouse=True)
@@ -74,6 +81,14 @@ def worker_jobs(monkeypatch: pytest.MonkeyPatch) -> WorkerJobs:
 def stuck_thread(worker_jobs: WorkerJobs) -> None:
     """For a test that blocks a worker on purpose while fake time runs: give up on it soon."""
     worker_jobs.patience_s = 0.5
+
+
+@pytest.fixture(autouse=True)
+def _never_call_yahoo(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``make install`` brings yfinance, which uses its own C network stack: pytest-socket and
+    respx cannot see it. To the suite it is not installed, so no test can reach Yahoo; a test
+    that wants the adapter injects a ``fetch_fn``."""
+    monkeypatch.setitem(sys.modules, "yfinance", None)
 
 
 def inside_repo_data(root: Path, cwd: Path | None = None) -> bool:

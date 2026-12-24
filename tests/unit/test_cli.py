@@ -55,6 +55,8 @@ def test_serve_demo_wires_engine_and_binds_localhost(
         seen["app"] = self.config.app
 
     monkeypatch.setattr(uvicorn.Server, "serve", fake_serve)
+    # sockets are blocked here; tests/integration/test_serve_process.py takes the real port
+    monkeypatch.setattr("newsengine.api.server.bind_sockets", lambda host, port: [])
     rc = cli.main(
         [
             "serve",

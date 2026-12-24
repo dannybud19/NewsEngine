@@ -179,7 +179,7 @@ async def test_local_alert_visible_before_connect_without_outbox(
     try:
         app = create_app(eng.settings, engine=eng)
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://ne"
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
         ) as c:
             rows = (await c.get("/alerts")).json()["items"]
             ticker = (await c.get("/tickers/NVDA")).json()
@@ -217,7 +217,7 @@ async def test_api_stays_local_during_close_seeding() -> None:
     try:
         app = create_app(eng.settings, engine=eng)
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://ne"
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
         ) as c:
             response = await asyncio.wait_for(c.get("/alerts"), 1)
             assert response.json()["items"][0]["id"] == "al1"

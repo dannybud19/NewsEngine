@@ -221,7 +221,8 @@ async def stream_frames(
             except TimeoutError:
                 pass
             except SubscriberLagged:
-                log.info("stream.lagged", last_seq=last)
+                if sub.lagged:  # else the server is stopping
+                    log.info("stream.lagged", last_seq=last)
                 return  # the client reconnects with its last id and catches up
             if ev is not None and ev.seq > last:
                 last = ev.seq

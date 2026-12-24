@@ -422,7 +422,7 @@ async def test_one_hour_mongo_outage(tmp_path: Path) -> None:
     await eng.start()
     api = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app(eng.settings, engine=eng)),
-        base_url="http://ne",
+        base_url="http://localhost",
     )
     await clock.run_until(OUTAGE_FROM)
     fake.down = True

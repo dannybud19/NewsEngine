@@ -24,6 +24,11 @@ the raw-ticks time series, idempotently, and prints the Atlas vector index defin
 ``db replay-dead`` puts rows Mongo refused back in the outbox. ``serve`` uses Mongo behind
 the SQLite outbox whenever ``MONGODB_URI`` is set (``storage.backend = "auto"``), else the
 in-memory store.
+
+Before the engine is built, ``serve`` locks the state folder and takes the port, so a second
+copy ends with one line and touches nothing. Ctrl-C, a bad config and a folder it cannot write
+to end with one line too. The log is plain text on a terminal and JSON everywhere else;
+``app.log_json`` in config.toml (or ``NE_APP__LOG_JSON``) forces one of them.
 """
 
 from __future__ import annotations
@@ -32,15 +37,22 @@ import argparse
 import asyncio
 import ipaddress
 import json
+import os
+import sqlite3
 import sys
 import tempfile
+import tomllib
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
+
+from pydantic import ValidationError
+from pydantic_settings import SettingsError
 
 from newsengine.clock import Clock, ScaledClock, SystemClock
-from newsengine.config import SECRET_FIELDS, Settings, load_settings
-from newsengine.logging import configure_logging, get_logger
+from newsengine.config import DEFAULT_CONFIG_PATH, SECRET_FIELDS, Settings, load_settings
+from newsengine.logging import configure_logging, get_logger, route_stdlib_logging
 
 log = get_logger(__name__)
 
@@ -137,6 +149,44 @@ def _replay_source_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--log-level", default="ERROR", help="engine log level during the replay")
 
 
+# ---------------------------------------------------------------- settings
+def read_settings(config: Path | None) -> Settings:
+    """Settings, or a one-line exit: a config file named on the command line must exist, and
+    a bad value is named without printing it (it may be a key)."""
+    if config is not None and not config.is_file():
+        raise SystemExit(f"config file not found: {config}")
+    name = config or DEFAULT_CONFIG_PATH
+    try:
+        return load_settings(config)
+    except ValidationError as exc:
+        lines = []
+        for e in exc.errors(include_url=False, include_input=False, include_context=False):
+            where = ".".join(str(x) for x in e["loc"]) or "settings"
+            lines.append(f"  {where}: {e['msg'].removeprefix('Value error, ')}")
+        raise SystemExit(
+            f"bad setting in {name}, .env or the environment:\n" + "\n".join(lines)
+        ) from None
+    except tomllib.TOMLDecodeError as exc:
+        raise SystemExit(f"{name} is not valid TOML: {exc}") from None
+    except (SettingsError, UnicodeDecodeError, OSError) as exc:
+        raise SystemExit(f"cannot read the settings: {exc}") from None
+
+
+def known_secrets(settings: Settings) -> list[str]:
+    """What the log masks: every key, and the password inside the Mongo address."""
+    found = [
+        getattr(settings, n).get_secret_value() for n in SECRET_FIELDS if settings.has_secret(n)
+    ]
+    if settings.mongodb_uri is not None:
+        try:
+            password = urlsplit(settings.mongodb_uri.get_secret_value()).password
+        except ValueError:  # a malformed address: masked whole above
+            password = None
+        if password:
+            found += [password, unquote(password)]
+    return found
+
+
 # ---------------------------------------------------------------- check-config
 def enabled_providers(settings: Settings) -> dict[str, dict[str, bool]]:
     """Which configured providers can run with the keys present (D-02: missing = off)."""
@@ -179,7 +229,7 @@ def _yfinance_installed() -> bool:
 def check_config(config: Path | None) -> int:
     from newsengine.engine.storage import StorageConfigError, store_backend
 
-    settings = load_settings(config)
+    settings = read_settings(config)
     try:
         backend: str = store_backend(settings)
     except StorageConfigError as exc:
@@ -240,27 +290,40 @@ async def serve(args: argparse.Namespace) -> int:
     import uvicorn
 
     from newsengine.api.app import create_app
+    from newsengine.api.server import (
+        GRACEFUL_SHUTDOWN_S,
+        EngineServer,
+        bind_sockets,
+    )
     from newsengine.engine.pipeline import Engine
     from newsengine.engine.storage import StorageConfigError, store_backend
+    from newsengine.lock import StartError, claim_state_dir
     from newsengine.market.calendar import StaticCalendar, make_calendar
     from newsengine.recording.replay import ReplayTransport
     from newsengine.replay.runner import recording_lines
 
-    settings = load_settings(args.config)
-    check_bind(args.host or settings.api.host, unsafe=args.unsafe_bind)  # before anything else
-    configure_logging(
-        settings.app.log_level,
-        json=settings.app.log_json,
-        known_secrets=[
-            getattr(settings, n).get_secret_value() for n in SECRET_FIELDS if settings.has_secret(n)
-        ],
-    )
-    state_dir = args.state_dir or settings.app.state_dir
+    settings = read_settings(args.config)
+    host = args.host or settings.api.host
+    port = settings.api.port if args.port is None else args.port
+    check_bind(host, unsafe=args.unsafe_bind)  # before anything else
+    asked = "log_json" in settings.app.model_fields_set
+    as_json = settings.app.log_json if asked else not sys.stderr.isatty()
+    configure_logging(settings.app.log_level, json=as_json, known_secrets=known_secrets(settings))
+    route_stdlib_logging(settings.app.log_level, json=as_json)
+    if args.demo:
+        state_dir = args.state_dir or tempfile.mkdtemp(prefix="newsengine-demo-")
+    else:
+        state_dir = args.state_dir or settings.app.state_dir
+    try:  # before the engine opens a database or calls a provider
+        lock = claim_state_dir(Path(state_dir))
+        sockets = bind_sockets(host, port)
+    except StartError as exc:
+        raise SystemExit(str(exc)) from None
+    log_paths(args.config, settings, state_dir)
     transport = None
     clock: Clock
     if args.demo:
         lines = recording_lines(Path(args.demo_dir))
-        state_dir = args.state_dir or tempfile.mkdtemp(prefix="newsengine-demo-")
         settings = demo_settings(settings, state_dir)
         clock = ScaledClock(demo_start(lines), speed=args.speed)
         transport = ReplayTransport(lines, clock)
@@ -285,27 +348,46 @@ async def serve(args: argparse.Namespace) -> int:
         log.info("store.backend", backend=store_backend(settings))
     except StorageConfigError as exc:
         raise SystemExit(str(exc)) from None
-    engine = Engine.build(
-        settings,
-        clock,
-        None,  # from settings: Mongo behind the outbox when MONGODB_URI is set (P9b)
-        calendar=calendar,
-        state_dir=state_dir,
-        transport=transport,
-    )
+    try:
+        engine = Engine.build(
+            settings,
+            clock,
+            None,  # from settings: Mongo behind the outbox when MONGODB_URI is set (P9b)
+            calendar=calendar,
+            state_dir=state_dir,
+            transport=transport,
+        )
+    except (sqlite3.Error, OSError) as exc:
+        raise SystemExit(f"cannot use the state folder {state_dir}: {exc}") from None
     app = create_app(settings, engine=engine, manage_engine=True)
-    host = args.host or settings.api.host
-    port = args.port or settings.api.port
     config = uvicorn.Config(
         app,
         host=host,
         port=port,
-        log_level=settings.app.log_level.lower(),
+        log_config=None,  # route_stdlib_logging formats and masks these lines
+        access_log=settings.app.log_level.upper() == "DEBUG",  # an open page polls all day
         lifespan="on",
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_S,
     )
-    log.info("api.listening", host=host, port=port)
-    await uvicorn.Server(config).serve()
+    await EngineServer(config, sockets, engine.bus.close_subscribers).serve()
+    os.close(lock)
     return 0
+
+
+def log_paths(config: Path | None, settings: Settings, state_dir: str) -> None:
+    """Which files this run uses: started from the wrong folder, it would quietly run on the
+    built-in defaults and a new, empty state folder."""
+    file = config or DEFAULT_CONFIG_PATH
+    found = file.is_file()
+    log.info(
+        "serve.paths",
+        config=str(file.resolve()) if found else "built-in defaults",
+        env=str(Path(".env").resolve()) if Path(".env").is_file() else "none",
+        state=str(Path(state_dir).resolve()),
+        recordings=str(Path(settings.app.recordings_dir).resolve()),
+    )
+    if not found:
+        log.warning("serve.no_config_file", folder=str(Path.cwd()), using="built-in defaults")
 
 
 # ---------------------------------------------------------------- replay / compare
@@ -331,8 +413,6 @@ def _default_config() -> Settings:
 
 
 def _warn_env_overrides(cmd: str) -> None:
-    import os
-
     from newsengine.replay.runner import env_overrides
 
     names = env_overrides(os.environ)
@@ -421,7 +501,7 @@ def feed_url(settings: Settings) -> str:
 def feed(args: argparse.Namespace) -> int:
     from newsengine.feed import main as feed_main
 
-    url = args.url or feed_url(load_settings(args.config))
+    url = args.url or feed_url(read_settings(args.config))
     return feed_main(url)
 
 
@@ -479,7 +559,14 @@ def replay_dead(settings: Settings, state_dir: str | None = None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    try:
+        return _run(_parser().parse_args(argv))
+    except KeyboardInterrupt:  # Ctrl-C before the server is up, or in any other command
+        print("stopped", file=sys.stderr)
+        return 130
+
+
+def _run(args: argparse.Namespace) -> int:
     if args.cmd == "check-config":
         return check_config(args.config)
     if args.cmd == "feed":
@@ -497,9 +584,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{args.cmd}: {exc}", file=sys.stderr)
             return 2
     if args.cmd == "db" and args.db_cmd == "replay-dead":
-        return replay_dead(load_settings(args.config), args.state_dir)
+        return replay_dead(read_settings(args.config), args.state_dir)
     if args.cmd in ("db", "init-db"):
-        settings = load_settings(args.config)
+        settings = read_settings(args.config)
         return asyncio.run(db_init(settings, vector_index=args.vector_index))
     return 2  # pragma: no cover (argparse enforces the choices)
 
