@@ -954,6 +954,10 @@ class Engine:
                 report = await self.backfiller.run(gap[0], gap[1], detached=True)
                 self.last_backfill = report
             elif since is not None and now - since > self.backfill_min_gap:
+                if all(self.book.state(s, now).price is None for s in self.symbols):
+                    # never had a price (no internet so far): a digest row needs one
+                    async with self.netgate.cycle():
+                        await self.price_poller.read(now, cross_check=True)
                 report = await self.backfiller.run(since, now)
                 self.last_backfill = report
             # the digest goes out before live polling judges the current state, so a
