@@ -454,7 +454,6 @@ async def test_15_premarket_export_ban_pushes_in_uk_morning() -> None:
 
 
 # ================================================================== 4. is the reason true?
-@KNOWN_BAD("decide.attached_story takes the newest story of any type as the cause")
 async def test_16_listicle_is_not_the_cause_of_a_fall() -> None:
     def setup(w: World) -> None:
         w.say("NVDA", uk(*THU, 15), "Motley Fool", "Should You Buy Nvidia Stock Before 2027?")
@@ -465,7 +464,6 @@ async def test_16_listicle_is_not_the_cause_of_a_fall() -> None:
     assert "Should You Buy" not in out.text()
 
 
-@KNOWN_BAD("a newer listicle replaces the real cause on the -4.6% row")
 async def test_17_real_cause_beats_a_newer_listicle() -> None:
     def setup(w: World) -> None:
         majors(
@@ -493,7 +491,6 @@ async def test_18_listicle_does_not_block_the_late_real_cause() -> None:
     assert "FTC" in out.text()
 
 
-@KNOWN_BAD("a routine Form 4 becomes the cause of a fall")
 async def test_19_routine_form4_is_not_the_cause() -> None:
     def setup(w: World) -> None:
         w.filings.append(Filing("NVDA", uk(*THU, 15), "4"))
@@ -503,7 +500,6 @@ async def test_19_routine_form4_is_not_the_cause() -> None:
     assert len(out.pushes) == 1 and "insider" not in out.text()
 
 
-@KNOWN_BAD("any headline in the last hour is presented as the cause")
 async def test_20_good_news_is_not_the_cause_of_a_fall() -> None:
     def setup(w: World) -> None:
         w.say("NVDA", uk(*THU, 15), "TechCrunch", "Nvidia launches new AI model for robots")
@@ -516,7 +512,6 @@ async def test_20_good_news_is_not_the_cause_of_a_fall() -> None:
     assert a.cause == "none" and a.reason.startswith("No clear cause")
 
 
-@KNOWN_BAD("composer shows the day move (+1.2%), not the -2.1% reaction that caused the push")
 async def test_21_early_move_shows_the_direction_of_the_reaction() -> None:
     def setup(w: World) -> None:
         w.set_move("NVDA", et(*THU, 9, 30), 3.4)
@@ -666,7 +661,6 @@ async def test_32_fed_day_evening_goes_to_the_digest() -> None:
     assert not out.pushes and len(out.digests) == 1 and len(out.digests[0][1]) == 1
 
 
-@KNOWN_BAD("digest rows made in work hours never trigger a digest")
 async def test_33_company_news_during_a_selloff_is_still_shown() -> None:
     def setup(w: World) -> None:
         for tk in ("NVDA", "MSFT", "GOOGL", "AMZN"):
@@ -833,7 +827,6 @@ async def test_45_8k_reason_is_readable() -> None:
     assert "(5.02)" not in out.text()
 
 
-@KNOWN_BAD("digest rows made in work hours never trigger a digest")
 async def test_46_work_hours_news_is_visible_the_same_or_next_day() -> None:
     def setup(w: World) -> None:
         majors(
@@ -931,7 +924,6 @@ async def test_52_ceo_exit_without_the_word_ceo() -> None:
     assert len(out.pushes) == 1
 
 
-@KNOWN_BAD("alerts demoted by the cap or cooldown never trigger a digest")
 async def test_53_alerts_over_the_cap_are_in_the_next_digest() -> None:
     def setup(w: World) -> None:
         for i, tk in enumerate(("NVDA", "AMZN", "GOOGL", "AAPL")):
