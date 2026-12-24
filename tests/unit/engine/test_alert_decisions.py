@@ -328,3 +328,53 @@ async def test_health_says_price_alerts_are_on_hold_and_why(tmp_path: Path) -> N
     await clock.run_until(uk(*THU, 15, 10))
     assert (await ok.health())["price_alerts"] == {"on_hold": False, "why": None, "tickers": {}}
     await ok.stop()
+
+
+# ------------------------------------------------------------------ news inside a selloff [O-85]
+def selloff(m: FakeMarket) -> None:
+    for sym in ("NVDA", "MSFT", "GOOGL", "AAPL"):
+        m.set_move(sym, uk(*THU, 15), -4.3)
+
+
+@pytest.mark.parametrize("rows", [True, False])
+@pytest.mark.parametrize("restart", [None, (15, 30), (15, 50)])
+async def test_a_ceo_exit_during_a_selloff_is_one_push_of_its_own(
+    tmp_path: Path, restart: tuple[int, int] | None, rows: bool
+) -> None:
+    m = FakeMarket(FakeClock(uk(*THU, 14, 45)))
+    selloff(m)
+    m.set_move("AAPL", uk(*THU, 15, 45), -6.5)  # more of the same: still the same news
+    say(m, "AAPL", uk(*THU, 15, 40), *newsrooms(*EXIT))
+    again = uk(*THU, *restart) if restart else None
+    eng = await run(m, tmp_path, uk(*THU, 16, 20), restart_at=again, keep_rows=rows)
+    group, own = await pushes(eng)
+    assert group.kind is AlertKind.MARKET_WIDE and "Cook" not in group.reason
+    assert own.kind is AlertKind.CRITICAL_NEWS and own.tickers == ["AAPL"] and "Cook" in own.reason
+    await eng.stop()
+
+
+@pytest.mark.parametrize("restart", [None, (15, 50)])
+async def test_other_company_news_during_a_selloff_waits_for_the_digest(
+    tmp_path: Path, restart: tuple[int, int] | None
+) -> None:
+    """Heavy but not critical, and the stock falls 1.5% further: a digest row, not a push."""
+    m = FakeMarket(FakeClock(uk(*THU, 14, 45)))
+    selloff(m)
+    title = "Apple misses quarterly profit estimates as iPhone sales slow"
+    say(m, "AAPL", uk(*THU, 15, 40), *newsrooms(title, "Apple quarterly profit misses estimates"))
+    m.set_move("AAPL", uk(*THU, 15, 43), -6.4)
+    again = uk(*THU, *restart) if restart else None
+    lid = (uk(*THU, 16, 20), uk(*FRI, 8, 50))
+    if again:
+        eng = await run(m, tmp_path, uk(*THU, 16, 20), restart_at=again)
+    else:
+        eng = await run(m, tmp_path, uk(*FRI, 9, 5), lid_closed=lid)
+        [item] = [
+            i for e in await bus_events(eng, "digest") for i in e.payload["items"] if i["story_id"]
+        ]
+        assert item["ticker"] == "AAPL" and "profit" in item["headline"]
+    [group] = await pushes(eng)
+    assert group.kind is AlertKind.MARKET_WIDE
+    held = await bus_events(eng, "alert_deferred")
+    assert [e.payload["story_id"] is not None for e in held] == [True]
+    await eng.stop()

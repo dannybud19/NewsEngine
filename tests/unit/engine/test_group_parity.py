@@ -799,11 +799,15 @@ async def test_confirmed_late_takeover_after_group(hour, sign):
     [story] = engine.clusterer.stories("AAPL")
     assert story.corroboration.value == "confirmed"
     result = await deliveries(engine)
-    [row] = result["pushes"] + result["digest"]
     if hour == 10:
-        assert row["kind"] == "market_wide" and set(row["tickers"]) == set(TICKERS)
-        assert not result["digest"] and not row["story_id"]
+        # O-85: the group never showed the takeover, so it interrupts on its own, once
+        group, row = result["pushes"]
+        assert group["kind"] == "market_wide" and set(group["tickers"]) == set(TICKERS)
+        assert not result["digest"] and not group["story_id"]
+        assert row["kind"] == "critical_news" and row["tickers"] == ["AAPL"]
+        assert "Oracle agrees to buy Apple" in row["reason"]
     else:
+        [row] = result["pushes"] + result["digest"]
         assert row["kind"] == "critical_news" and row["tickers"] == ["AAPL"]
         assert not result["pushes"] and row["headline"] == story.headline
         assert row["move_pct"] == sign * 4.5 and not row["unconfirmed"]

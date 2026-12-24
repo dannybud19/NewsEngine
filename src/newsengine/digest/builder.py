@@ -77,6 +77,12 @@ def _shown(a: Alert) -> float | None:
     return None if a.price_stale else a.move_pct
 
 
+def _told(a: Alert) -> bool:
+    """A push that showed its story. A market-wide one never does, so a digest row of that
+    story is still news [O-82, O-85]."""
+    return a.story_id is not None and a.kind is not AlertKind.MARKET_WIDE
+
+
 def _pct(move: float | None) -> str:
     return "" if move is None else f"{move:+.1f}%"
 
@@ -146,7 +152,7 @@ class DigestBuilder:
         pushed = {
             a.story_id
             for a in await self.store.alerts(since=start, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT)
-            if a.story_id is not None and a.created_at <= until
+            if _told(a) and a.created_at <= until
         }
         keep = [r for r in rows if r.story_id is None or r.story_id not in pushed]
         gone = [r for r in rows if r.story_id is not None and r.story_id in pushed]
@@ -254,7 +260,7 @@ class DigestBuilder:
                 for a in await self.store.alerts(
                     since=start, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT
                 )
-                if a.story_id is not None and a.created_at <= until
+                if _told(a) and a.created_at <= until
             }
             rows = [r for r in rows if r.story_id is None or r.story_id not in pushed]
         picked = await self._pick(rows)

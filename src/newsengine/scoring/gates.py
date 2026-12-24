@@ -58,6 +58,7 @@ from newsengine.market.quiet import QuietHours
 from newsengine.models import (
     Alert,
     AlertKind,
+    Corroboration,
     Direction,
     IngestState,
     ReasonStatus,
@@ -76,6 +77,7 @@ from newsengine.scoring.candidates import (
 from newsengine.scoring.decide import effective_ladder, rearm_below
 from newsengine.scoring.split_guard import SplitGuard, near_split_ratio
 from newsengine.store.base import AlertKeyConflict, Store
+from newsengine.taxonomy import CRITICAL_TYPES
 
 log = get_logger(__name__)
 
@@ -831,7 +833,10 @@ class AlertGates:
                     trace.append("peers:calm")
 
         # ---- one alert per story [O-41]
-        if c.story_id is not None:
+        beside = self._news_beside_group(c)
+        if beside is not None:
+            trace.append(f"story:held by a market-wide alert, {beside.value} of its own")
+        elif c.story_id is not None:
             res = self._story_gate(c, now, trace)
             if res is not None:
                 return res
@@ -853,6 +858,9 @@ class AlertGates:
             res = self._deferred_story_update(c, now, trace)
             if res is not None:
                 return res
+
+        if tier is Tier.INTERRUPT and beside is Tier.DIGEST_PRIORITY:
+            tier = Tier.DIGEST_PRIORITY  # one selloff is not several pushes [O-85]
 
         # a DIGEST row made outside the work window (or from backfill) waits for the next
         # digest like a deferred interrupt, so it counts as pending [O-16, O-47]
@@ -1018,6 +1026,32 @@ class AlertGates:
             and (move := _seen_move(c)) is not None
             and abs(move) >= self.breakthrough_pct
         )
+
+    def _news_beside_group(self, c: AlertCandidate) -> Tier | None:
+        """Company news whose story hangs on a pushed market-wide alert that never showed it:
+        confirmed critical news interrupts, other interrupt-tier news gets a digest row, once
+        each [O-85]. None: the ordinary one-alert-per-story rule decides."""
+        if c.story_id is None or c.origin != "news" or c.tier is not Tier.INTERRUPT:
+            return None
+        st = self.stories.get(c.story_id)
+        held = self.story_alerts.get(st.alert_id) if st is not None and st.alert_id else None
+        if (
+            st is None
+            or st.digested_at is not None
+            or held is None
+            or held.kind is not AlertKind.MARKET_WIDE
+            or held.tier is not Tier.INTERRUPT
+        ):
+            return None
+        critical = c.corroboration is Corroboration.CONFIRMED and c.event_type in CRITICAL_TYPES
+        tier = Tier.INTERRUPT if critical else Tier.DIGEST_PRIORITY
+        shown = any(
+            a.story_id == c.story_id
+            and a.kind is not AlertKind.MARKET_WIDE
+            and TIER_RANK[a.tier] >= TIER_RANK[tier]
+            for a in self.story_alerts.values()
+        )
+        return None if shown else tier
 
     def _story_gate(self, c: AlertCandidate, now: datetime, trace: list[str]) -> GateResult | None:
         assert c.story_id is not None
