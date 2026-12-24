@@ -71,9 +71,9 @@ def test_pasted_spaces_around_a_key_go(clean_env: Path) -> None:
 def test_error_text_and_tracebacks_are_masked(
     clean_env: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    s = Settings(  # type: ignore[call-arg]
-        _env_file=None, finnhub_api_key="k3y/with+odd", mongodb_uri="mongodb://u:p%40ssw0rd@h/"
-    )
+    fake_key = "k3y/with+odd"  # pragma: allowlist secret
+    fake_uri = "mongodb://u:p%40ssw0rd@h/"  # pragma: allowlist secret
+    s = Settings(_env_file=None, finnhub_api_key=fake_key, mongodb_uri=fake_uri)  # type: ignore[call-arg]
     configure_logging("INFO", json=True, known_secrets=cli.known_secrets(s))
     route_stdlib_logging("INFO", json=True)
     text = mask_text(
