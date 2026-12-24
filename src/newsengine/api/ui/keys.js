@@ -74,7 +74,8 @@ export function back() {
     const to = before;
     before = null;
     setTimeout(() => {
-      if (to?.isConnected && to !== document.body) to.focus({ preventScroll: true });
+      if (to === document.body) return;
+      if (to?.isConnected) to.focus({ preventScroll: true });
       else /** @type {HTMLElement | null} */ (document.querySelector(".pill button"))?.focus({ preventScroll: true });
     }, 20);
   } else if (state.popup) store.set({ popup: null });

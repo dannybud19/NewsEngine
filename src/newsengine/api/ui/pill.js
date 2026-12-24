@@ -142,6 +142,8 @@ export function mountPill(root, { notch, open }) {
     if (popupKey !== shown) {
       shown = popupKey;
       left = still.matches ? OPEN_MS_STILL : OPEN_MS;
+      // Focus left on the closed pill must not hold a new alert open for ever.
+      held = shape.matches(":hover");
       run();
     }
     const grows = kind !== "" && next !== kind;

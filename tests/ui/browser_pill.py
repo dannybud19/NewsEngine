@@ -161,6 +161,22 @@ def test_hover_opens_nothing_and_holds_an_open_alert(engine: FakeEngine, open_pa
     expect_state(page, "missed", 8000)
 
 
+def test_focus_left_on_the_pill_does_not_hold_the_next_alert(
+    engine: FakeEngine, open_page: Open
+) -> None:
+    page = open_page(engine)
+    page.focus("#pill button")
+    page.keyboard.press("Enter")
+    expect_state(page, "digest")
+    page.keyboard.press("Escape")
+    expect_state(page, "rest")
+    page.wait_for_timeout(100)
+    assert page.evaluate("document.activeElement.closest('#pill') !== null")
+    engine.push("alert", engine.alert("AMZN", -4.5, 0.1))
+    expect_state(page, "alert")
+    expect_state(page, "missed", 9000)
+
+
 def test_reduced_motion_does_not_animate_the_size(engine: FakeEngine, open_page: Open) -> None:
     page = open_page(engine, PILL, reduced_motion="reduce")
     engine.push("alert", engine.alert("AMZN", -4.5, 0.1))
