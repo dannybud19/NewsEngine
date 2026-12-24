@@ -29,8 +29,11 @@ function digestRow(row, part) {
   const outlets = story?.outlets ?? [];
   const sources = story?.sources?.length ? story.sources : (a?.sources ?? []);
   const count = outlets.length || new Set(sources.map((/** @type {any} */ s) => s.outlet)).size;
+  let outletFact = "";
+  if (a && a.kind !== "market_wide" && count) outletFact = t.outletCount(count, unconfirmed);
+  else if (named && unconfirmed) outletFact = t.outletCount(1, true);
   const facts = [
-    a && a.kind !== "market_wide" && count ? t.outletCount(count, unconfirmed) : named && unconfirmed ? t.outletCount(1, true) : "",
+    t.countsOutlets(text) ? "" : outletFact,
     a ? t.foundLater(a, story) : "",
   ].filter(Boolean);
   const name = syms.length > 3 ? t.shortSymbols({ tickers: syms }) : syms.join(" ");
@@ -46,7 +49,7 @@ function digestRow(row, part) {
         { class: "head" },
         unread ? sr("Unread. ") : null,
         h("b", {}, name),
-        m.value === null ? null : move(m.value),
+        m.value === null ? null : move(m.value, a ? t.upTo(a) : ""),
         h("span", { class: "dim unit" }, m.unit),
         found ? h("span", { class: "tag strong" }, "cause found") : null,
         item?.critical ? h("span", { class: "tag strong" }, "critical") : null,
