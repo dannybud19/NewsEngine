@@ -55,8 +55,8 @@ pretend market and no Alpaca, a 7.5% move on the first day gave no alert at all.
 gave one after 2 minutes.
 
 **You can start it at any hour.** It asks Alpaca for the last closing price at once, also at night
-and at the weekend. Until that close is confirmed, a price move with no news behind it waits, and
-the page says "Price alerts on hold". Big confirmed news about a company still gets through.
+and at the weekend. Until that close is confirmed, price moves wait, with or without news behind
+them, and the page says "Price alerts on hold". Big confirmed news about a company still gets through.
 
 > The background service and the menu bar script are tested with stand-ins only. **Nobody has run
 > them on a real Mac yet.** If the service gives trouble, `make run` does the same job in a

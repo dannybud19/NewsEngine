@@ -228,8 +228,11 @@ class DigestBuilder:
         items = pair_items(digest.items, self.cfg, self.article_for_url)
         return digest.model_copy(update={"items": items})
 
-    async def _pick(self, rows: Sequence[Alert]) -> list[tuple[Alert, list[Alert], Story | None]]:
-        """One entry per story (or market-wide alert, or price-only ticker), in digest order."""
+    async def _pick(
+        self, rows: Sequence[Alert], *, by_day: bool = False
+    ) -> list[tuple[Alert, list[Alert], Story | None]]:
+        """One entry per story (or market-wide alert, or price-only ticker), in digest order.
+        ``by_day``: one price-only entry per ticker and trading day."""
         groups: dict[str, list[Alert]] = {}
         for r in rows:
             if r.story_id is not None:
@@ -238,6 +241,8 @@ class DigestBuilder:
                 key = f"mw:{r.id}"
             else:
                 key = f"price:{'+'.join(r.tickers)}"
+                if by_day:
+                    key += f":{r.session_day}"
             groups.setdefault(key, []).append(r)
         picked: list[tuple[Alert, list[Alert], Story | None]] = []
         for members in groups.values():
@@ -265,7 +270,8 @@ class DigestBuilder:
             pushes = await self.store.alerts(since=start, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT)
             told = _told(a for a in pushes if a.created_at <= until)
             rows = [r for r in rows if not told(r)]
-        picked = await self._pick(rows)
+        # an old move must not stand in for a new one: clients ask for several days at once
+        picked = await self._pick(rows, by_day=True)
         return self.render(
             Digest(
                 id="dg_preview_" + sha1_hex(f"{since}|{until.isoformat()}")[:12],

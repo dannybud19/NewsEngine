@@ -132,23 +132,62 @@ def test_mark_stays_until_seen(bar: ModuleType, engine: Engine, show: Any) -> No
     assert show()[0] == "●"
 
 
-def test_since_is_sent_and_is_at_most_a_day_or_the_weekend(
+def test_how_far_back_it_asks(bar: ModuleType, engine: Engine, show: Any) -> None:
+    show()
+    assert engine.since == [NOW - bar.REACH] * 2
+    engine.since.clear()
+    bar.mark_seen((NOW - timedelta(days=5)).isoformat())
+    show()
+    assert engine.since[0] == NOW - timedelta(days=5)
+    engine.since.clear()
+    bar.mark_seen((NOW - timedelta(days=50)).isoformat())
+    show()
+    assert engine.since[0] == NOW - timedelta(days=7)
+
+
+def test_first_use_shows_a_day_not_the_history(engine: Engine, show: Any) -> None:
+    engine.alerts = [
+        alert(
+            "old", 60 * 50, "digest", delivered={"digest": (NOW - timedelta(days=2)).isoformat()}
+        ),
+        alert("late", 60 * 50, "digest", delivered={"digest": NOW.isoformat()}),  # after a sleep
+        alert("new", 60, "digest"),
+    ]
+    out = "\n".join(show())
+    assert "Reason of new." in out and "Reason of late." in out and "Reason of old." not in out
+
+
+def test_news_of_a_long_sleep_is_shown_until_seen(
     bar: ModuleType, engine: Engine, show: Any
 ) -> None:
-    show()
-    assert engine.since == [NOW - timedelta(hours=24)] * 2
-    engine.now = datetime(2026, 12, 21, 12, tzinfo=UTC)  # a Monday
-    engine.since.clear()
-    show()
-    assert engine.since[0] == engine.now - timedelta(hours=72)
-    bar.mark_seen((engine.now - timedelta(hours=1)).isoformat())
-    engine.since.clear()
-    show()
-    assert engine.since[0] == engine.now - timedelta(hours=1)
-    bar.mark_seen((engine.now + timedelta(days=9)).isoformat())  # another clock: the demo's
-    engine.since.clear()
-    show()
-    assert engine.since[0] == engine.now - timedelta(hours=72)
+    """Lid shut Thu 24 Dec 18:20, chip ban Fri 10:00, lid open Sat 12:00."""
+    bar.mark_seen("2026-12-24T18:15:00Z")
+    ban = {"created_at": "2026-12-25T10:00:00Z", "deferred": True, "tickers": ["NVDA"]}
+    engine.now = datetime(2026, 12, 26, 12, 1, tzinfo=UTC)
+    brought = {"digest": "2026-12-26T12:00:30Z"}
+    engine.alerts = [alert("ban", 0, "digest_priority", **ban, delivered=brought)]
+    out = show()
+    assert out[0].startswith("NVDA ▼4.5% |") and any(x.startswith("Reason of ban.") for x in out)
+    bar.mark_seen(engine.now.isoformat())
+    assert "Nothing new." in show()
+    engine.now = datetime(2026, 12, 28, 9, 1, tzinfo=UTC)
+    assert "Nothing new." in show()
+    # Marked before the lid was shut on Friday evening, but found only at the wake
+    bar.mark_seen("2026-12-25T18:00:00Z")
+    engine.now = datetime(2026, 12, 26, 12, 1, tzinfo=UTC)
+    assert any(x.startswith("Reason of ban.") for x in show())
+
+
+def test_a_row_seen_before_its_digest_does_not_come_back(
+    bar: ModuleType, engine: Engine, show: Any
+) -> None:
+    engine.alerts = [alert("al_night", 90, "digest_priority", deferred=True)]
+    [seen] = [x for x in show() if x.startswith("Mark seen")]
+    assert 'param3="al_night"' in seen
+    bar.mark_seen(NOW.isoformat(), "al_night")
+    engine.now += timedelta(minutes=5)
+    engine.alerts[0]["delivered"] = {"digest": engine.now.isoformat()}
+    assert "Nothing new." in show()
 
 
 def test_held_back_rows(engine: Engine, show: Any) -> None:

@@ -39,6 +39,8 @@ SEEN = Path(
     or Path.home() / "Library" / "Application Support" / "NewsEngine" / "menubar-seen"
 )
 FRESH = timedelta(minutes=2)  # the reason stands in the menu bar this long
+# How far the engine catches up after a sleep. Five minutes less: it can answer from memory.
+REACH = timedelta(hours=72) - timedelta(minutes=5)
 QUIET_ROWS = 5
 NO_CAUSE, NO_STORY = "No clear cause yet.", "No clear news yet."
 ENGINE_TEXT = re.compile(
@@ -152,18 +154,28 @@ def badge(a):
 
 
 # ------------------------------------------------------------------ what was missed
-def seen_until(now):
-    """Where "since you last looked" starts: at most a day back, the weekend too on a Monday."""
-    start = now - timedelta(hours=72 if now.astimezone().weekday() == 0 else 24)
+def last_seen(now):
+    """(where "since you last looked" starts, the rows he saw before a digest brought them). The
+    first time there is nothing to go by: a day, or the weekend on a Monday."""
     try:
-        seen = when(SEEN.read_text())
+        at, *ids = SEEN.read_text().split()
+        if when(at) <= now:
+            return max(when(at), now - timedelta(days=7)), set(ids)
     except (OSError, ValueError):
-        return start
-    return seen if start < seen <= now else start
+        pass
+    return now - timedelta(hours=72 if now.astimezone().weekday() == 0 else 24), set()
 
 
-def mark_seen(at):
-    at = when(at).isoformat()
+def is_new(a, since, known):
+    """Made after he last looked, or older but brought by a digest since then: that is how news
+    of a long sleep arrives."""
+    brought = (a.get("delivered") or {}).get("digest")
+    late = brought and a["tier"] != "interrupt" and when(brought) > since
+    return when(a["created_at"]) > since or bool(late and a["id"] not in known)
+
+
+def mark_seen(at, ids=""):
+    at = " ".join([when(at).isoformat(), *ids.split(",")]).strip()
     SEEN.parent.mkdir(parents=True, exist_ok=True)
     new = SEEN.with_name(SEEN.name + ".new")
     new.write_text(at)
@@ -199,8 +211,8 @@ def main():
         health = get("/health")
         now_text = health["now"]
         now = when(now_text)
-        since = seen_until(now)
-        q = "since=" + quote(since.isoformat())
+        since, known = last_seen(now)
+        q = "since=" + quote(min(since, now - REACH).isoformat())
         rows = get(f"/alerts?tier=interrupt&tier=digest_priority&tier=digest&limit=1000&{q}")
         digest, state = get(f"/digest?{q}")["items"], get("/state")
     except Exception as exc:
@@ -209,7 +221,7 @@ def main():
         print(f"NewsEngine does not answer at {BASE} ({type(exc).__name__}).")
         print("Start it: make service, in the NewsEngine folder.")
         return
-    alerts = {a["id"]: a for a in rows["items"] if when(a["created_at"]) > since}
+    alerts = {a["id"]: a for a in rows["items"] if is_new(a, since, known)}
     items = [(alerts[i["alert_id"]], i) for i in digest if i.get("alert_id") in alerts]
     sent = [a for a in alerts.values() if a["tier"] == "interrupt"]
     sent.sort(key=lambda a: when(a["created_at"]), reverse=True)
@@ -262,13 +274,15 @@ def main():
     print("---")
     if sent or held or quiet:
         me = str(Path(__file__).resolve())
-        act = f'bash="{me}" param1=seen param2={now_text} terminal=false refresh=true'
+        waits = [a["id"] for a, _ in held + quiet if not (a.get("delivered") or {}).get("digest")]
+        ids = f' param3="{",".join(waits)}"' if waits else ""
+        act = f'bash="{me}" param1=seen param2={now_text}{ids} terminal=false refresh=true'
         print(f"Mark seen | {act}")
     print(f"Open NewsEngine | href={BASE}/ui/")
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["seen"] and len(sys.argv) == 3:
-        mark_seen(sys.argv[2])
+    if sys.argv[1:2] == ["seen"] and len(sys.argv) in (3, 4):
+        mark_seen(*sys.argv[2:])
     else:
         main()

@@ -3,7 +3,7 @@
 // the engine is really alive. The stream alone is not enough: after a restart it says nothing
 // about what was missed, so every (re)connect reads everything again.
 
-import { changed, clock, dayWindow, grow, set, state, useMarksFor } from "./store.js";
+import { askFrom, changed, clock, grow, set, state, useMarksFor } from "./store.js";
 import { symbols } from "./text.js";
 
 const EVENTS = "snapshot,ticker,alert,alert_updated,alert_deferred,digest,status";
@@ -57,7 +57,7 @@ async function readTickers() {
 /** Alerts that came over the stream, so a slower answer cannot drop them. @type {Map<string, any>} */
 const recent = new Map();
 
-const since = () => encodeURIComponent(new Date(dayWindow()).toISOString());
+const since = () => encodeURIComponent(new Date(askFrom()).toISOString());
 
 async function readAlerts() {
   const current = turn("alerts");
