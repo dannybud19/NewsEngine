@@ -5,7 +5,7 @@ BIN    := $(VENV)/bin
 PY     := $(BIN)/python
 UV     := $(shell command -v uv 2>/dev/null || echo $(HOME)/.local/bin/uv)
 
-.PHONY: install lint format typecheck test test-fast test-integration check check-all secrets setup doctor service service-off status logs run demo replay-demo compare-demo feed docker-lint clean
+.PHONY: install lint format typecheck test test-fast test-integration check check-all secrets run demo replay-demo compare-demo feed docker-lint clean
 
 install:
 	@if [ -x "$(UV)" ]; then \
@@ -60,6 +60,7 @@ secrets:
 	$(PY) scripts/check_secrets.py
 
 # Going live (O-90). setup asks for the keys, tests each one and saves them in .env
+.PHONY: setup doctor service service-off status logs
 setup:
 	@$(PY) -m newsengine setup
 
