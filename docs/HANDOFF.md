@@ -30,7 +30,7 @@ What each key does, daily use and troubleshooting: [README.md](../README.md).
 
 ## This run (24 Dec 2026, issue #28)
 
-Six audits, two council reports, then one package per area (O-80 to O-92).
+Six audits, two council reports, then one package per area (O-80 to O-94).
 
 | Package | What it brings | Pull request |
 |---|---|---|
@@ -39,9 +39,9 @@ Six audits, two council reports, then one package per area (O-80 to O-92).
 | P5 | Rows in a local file when there is no Mongo address (O-88) | #31 |
 | P6 | Web UI: terminal, digest, pill (O-89) | #32 |
 | P3 | Catch-up after sleep (O-87) | #33 |
-| P1 | News judgement (O-83, O-86) | see the pull request list |
-| P2 | Cause of a move, nothing vanishes, dead price (O-80 to O-85) | see the pull request list |
-| P7 | `setup`, `doctor`, `service`, menu bar script, these pages (O-90) | see the pull request list |
+| P1 | News judgement (O-83, O-86) | #34 |
+| P2 | Cause of a move, nothing vanishes, dead price (O-80 to O-85) | #36 |
+| P7 | `setup`, `doctor`, `service`, menu bar script, these pages (O-90) | #35 |
 
 `gh api repos/dannybud19/NewsEngine/pulls` shows what is still open.
 

@@ -104,7 +104,7 @@ Start with `make doctor`. It says what to do in one sentence for each problem.
 |---|---|
 | "refused this (HTTP 401)" | The key is wrong or was replaced. Make a new one, then `make setup` |
 | "Price alerts on hold" | The Alpaca key is missing or refused. Or it is a minute after the start: wait |
-| "Another program uses port 8787" | Stop it, or add `NE_API__PORT=8788` to `.env`, then `make service` |
+| "Another program uses port 8787" | Stop it, or add `NE_API__PORT=8788` to `.env`, then `make service`. The menu bar follows |
 | "No module named newsengine" | Use the `make` commands, or `.venv/bin/newsengine` |
 | `make status` says not running | `make logs` shows the reason on its last lines |
 | Every price is old | Normal early and late in the day, when few people trade. In US market hours (14:30 to 21:00 UK): `make doctor` |

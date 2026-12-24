@@ -217,6 +217,13 @@ def test_hostile_headline_stays_one_plain_line(engine: Engine, show: Any) -> Non
     assert sum(x.startswith("evil --- x / bash") for x in out) == 1
 
 
+def test_follows_the_port_in_env(bar: ModuleType, tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    assert bar.port(env) == "8787"
+    env.write_text("FINNHUB_API_KEY=8\n# NE_API__PORT=1\nNE_API__PORT='8790'\n")
+    assert bar.port(env) == "8790"
+
+
 def test_engine_off(
     bar: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -28,9 +28,8 @@ def test_changes_one_line_and_keeps_the_rest(tmp_path: Path) -> None:
     env = tmp_path / ".env"
     env.write_text(OLD)
     env.chmod(0o644)
-    write_env(
-        env, {"FINNHUB_API_KEY": "new"} | {"ANTHROPIC_API_KEY": "added"}
-    )  # pragma: allowlist secret
+    names = ("FINNHUB_API_KEY", "ANTHROPIC_API_KEY")
+    write_env(env, dict(zip(names, ("new", "added"), strict=True)))
     assert env.read_text() == (
         "# my notes\nFINNHUB_API_KEY=new\n\n# keep me\n"
         'export OTHER="m m"\nNE_API__PORT=8790\nANTHROPIC_API_KEY=added\n'

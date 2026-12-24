@@ -56,7 +56,8 @@ async def test_good_answer(name: str) -> None:
 @pytest.mark.parametrize("status", [401, 403])
 async def test_refused(name: str, status: int) -> None:
     c = await one(name, net(answer(status)))
-    assert c.refused and f"HTTP {status}" in c.text and "make setup" in c.text
+    assert c.refused and f"HTTP {status}" in c.text and "make setup" in c.then
+    assert "make setup" not in c.text  # setup shows only the text
     assert c.level == ("FAIL" if name == "Alpaca" else "warn")
 
 

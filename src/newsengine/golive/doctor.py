@@ -60,7 +60,7 @@ def show(found: Sequence[Check], *, offline: bool) -> None:
         head = f"  {c.level:<5} {c.name:<14} "
         print(
             textwrap.fill(
-                c.text,
+                f"{c.text} {c.then}".strip(),
                 width=96,
                 initial_indent=head,
                 subsequent_indent=" " * len(head),

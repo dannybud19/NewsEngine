@@ -21,7 +21,18 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-BASE = os.environ.get("NEWSENGINE_URL", "http://127.0.0.1:8787").rstrip("/")
+
+def port(env):
+    """The one line of ``.env`` that matters here, NE_API__PORT, or 8787."""
+    try:
+        found = re.findall(r"(?m)^\s*NE_API__PORT\s*=\s*[\"']?(\d+)", env.read_text("utf-8"))
+    except (OSError, ValueError):
+        found = []
+    return found[-1] if found else "8787"
+
+
+HERE = "http://127.0.0.1:" + port(Path(__file__).resolve().parents[2] / ".env")
+BASE = os.environ.get("NEWSENGINE_URL", HERE).rstrip("/")
 SEEN = Path(
     os.environ.get("NEWSENGINE_SEEN")
     or Path.home() / "Library" / "Application Support" / "NewsEngine" / "menubar-seen"

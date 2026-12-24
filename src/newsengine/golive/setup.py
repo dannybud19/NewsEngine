@@ -7,9 +7,12 @@ soon as it is given, so stopping halfway keeps what is done. Enter keeps what is
 from __future__ import annotations
 
 import getpass
+import signal
 import sys
+import termios
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -79,8 +82,36 @@ STEPS: tuple[Step, ...] = (
 )
 
 
+@contextmanager
+def silent_terminal() -> Iterator[Callable[[bool], None]]:
+    """Echo stays off for the whole of setup, so a key pasted while another is being tested is
+    not shown either. Yields a switch for the questions that may be seen; it also throws away
+    what was typed before the question. Ctrl-C works at once: ``asyncio.run`` keeps the first
+    one for itself, and a question in progress would not notice."""
+    fd, old = -1, None
+    with suppress(OSError, ValueError, termios.error):
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+
+    def echo(on: bool) -> None:
+        if old is not None:
+            mode = termios.tcgetattr(fd)
+            mode[3] = mode[3] | termios.ECHO if on else mode[3] & ~termios.ECHO
+            termios.tcsetattr(fd, termios.TCSAFLUSH, mode)
+
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        echo(False)
+        yield echo
+    finally:
+        if old is not None:
+            termios.tcsetattr(fd, termios.TCSAFLUSH, old)
+        signal.signal(signal.SIGINT, before)
+
+
 def hidden(prompt: str) -> str:
-    """Read without echo, or not at all: ``getpass`` alone would fall back to showing it."""
+    """Read without echo, or not at all: ``getpass`` alone would fall back to showing it. It
+    also throws away what was typed before the question."""
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         return getpass.getpass(prompt)
@@ -130,17 +161,17 @@ class Setup:
 
     # ------------------------------------------------------------ questions
     def _sec_line(self, have: bool) -> dict[str, str]:
-        keep = " (Enter keeps what is saved)" if have else " (Enter skips)"
-        while True:
-            name = " ".join(self.ask(f"  Your name{keep}: ").split())
-            if not name:
-                return {}
-            email = self.ask("  Your email: ").strip()
+        enter = f"(Enter {'keeps what is saved' if have else 'skips'})"
+        while name := " ".join(self.ask(f"  Your name {enter}: ").split()):
+            if name.isascii() and name.isprintable():
+                break
+            self.say("  Please use plain letters, without accents.")
+        while name and (email := self.ask(f"  Your email {enter}: ").strip()):
             user, _, host = email.partition("@")
-            line = f"NewsEngine {name} {email}"
-            if user and "." in host and " " not in email and line.isascii() and line.isprintable():
-                return {"SEC_USER_AGENT": line}
-            self.say("  That does not look right. Use plain letters and a full email address.")
+            if user and "." in host and " " not in email and email.isascii():
+                return {"SEC_USER_AGENT": f"NewsEngine {name} {email}"}
+            self.say("  That is not a full email address.")
+        return {}
 
     def _keys(self, step: Step, saved: dict[str, str]) -> dict[str, str]:
         """New values for one step, or nothing."""
@@ -179,10 +210,12 @@ class Setup:
             if self.offline:
                 self._saved(given, "Saved, not tested.")
                 return
+            self.say("  Testing...")
             found = (await checks.guarded(step.title, self.net, step.check(candidate, self.net)))[0]
             if found.refused:
                 self.say(f"  {found.text}")
-                answer = self.ask("  Try again (Enter), or type keep to save it anyway: ")
+                # hidden too: the next thing pasted may well be the new key
+                answer = self.ask_hidden("  Enter to try again, or type keep to save it anyway: ")
                 if answer.strip().lower() != "keep":
                     continue
             self._saved(given, f"{'Saved.' if not found.refused else 'Saved anyway.'}")
@@ -196,8 +229,6 @@ class Setup:
 
 
 async def main(*, offline: bool = False, net: Net | None = None) -> int:
-    from newsengine.cli import read_settings
-
     root = Path.cwd()
     if not (root / "config.toml").is_file():
         print("There is no config.toml here. Go to the NewsEngine folder first (`cd`).")
@@ -205,9 +236,23 @@ async def main(*, offline: bool = False, net: Net | None = None) -> int:
     if not sys.stdin.isatty():
         print("Run this in a terminal: it asks for keys and does not show them.")
         return 1
-    net = net or Net()
     doctor.quiet_logs()
-    s = Setup(root / ".env", net, offline, ask=input, ask_hidden=hidden)
+    with silent_terminal() as echo:
+
+        def shown(prompt: str) -> str:
+            echo(True)
+            try:
+                return input(prompt)
+            finally:
+                echo(False)
+
+        return await _talk(root, net or Net(), offline, shown)
+
+
+async def _talk(root: Path, net: Net, offline: bool, shown: Ask) -> int:
+    from newsengine.cli import read_settings
+
+    s = Setup(root / ".env", net, offline, ask=shown, ask_hidden=hidden)
     print("NewsEngine setup. Keys are not shown while you paste them. They are saved only in")
     print(f"{s.env}. Ctrl-C stops; what is saved stays.")
     try:
@@ -234,7 +279,7 @@ async def main(*, offline: bool = False, net: Net | None = None) -> int:
         return 0
     print("\nNewsEngine can now start by itself, and again at every login.")
     print("This part has not been tried on a real Mac yet.")
-    if input("Start it now? (Enter for yes, n for no): ").strip().lower() in ("", "y", "yes"):
+    if shown("Start it now? (Enter for yes, n for no): ").strip().lower() in ("", "y", "yes"):
         return await service.install(read_settings(None), mac, root)
     print("Later: `make service`. For now, `make run` runs it in this window.")
     return 0
