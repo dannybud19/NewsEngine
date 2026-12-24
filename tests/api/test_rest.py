@@ -419,3 +419,35 @@ async def test_placeholder_edgar_contact_blocks_polling_and_explains_why() -> No
         "SEC_USER_AGENT" in status["disabled_reason"] and "placeholder" in status["disabled_reason"]
     )
     assert ua not in str(health)
+
+
+async def test_delivering_a_digest_does_not_change_the_last_alert() -> None:
+    """A digest stamps ``updated_at`` on old rows. The page's reason line follows the newest
+    alert, not the row touched last."""
+    clock, _, engine = await _running()
+    now = clock.now()
+
+    def row(name: str, minutes: int, tier: Tier, **more: Any) -> Alert:
+        return Alert(
+            id=name,
+            tier=tier,
+            kind=AlertKind.NEWS_AND_MOVE,
+            tickers=["AAPL"],
+            story_id=name,
+            session_day=now.date(),
+            ref_price=100.0,
+            reference_type=ReferenceType.PREV_REGULAR_CLOSE,
+            session=Session.REGULAR,
+            reason=name,
+            created_at=now - timedelta(minutes=minutes),
+            **{"updated_at": now - timedelta(minutes=minutes), **more},
+        )
+
+    await engine.store.add_alert(row("digest", 30, Tier.DIGEST, updated_at=now))
+    await engine.store.add_alert(row("pushed", 20, Tier.INTERRUPT))
+    told = row("told", 10, Tier.DIGEST, updated_at=now, delivered={"superseded": now})
+    await engine.store.add_alert(told)
+    async with _client(engine) as c:
+        found = (await c.get("/tickers/AAPL")).json()
+    assert found["last_alert"]["id"] == "pushed"
+    await engine.stop()

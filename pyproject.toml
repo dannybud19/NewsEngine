@@ -46,6 +46,7 @@ dev = [
     "pyyaml>=6.0",  # P8b: test_docker_files parses docker-compose.yml
 ]
 yahoo = ["yfinance>=0.2.50"]  # P3: extended-hours price filler (ARCH 2.2 extra)
+ui = ["playwright>=1.50"]  # the page tests, `make ui-test`; never needed to run the engine
 ml = ["sentence-transformers>=3.0"]  # P5: MiniLM embedder (ARCH 2.2 extra) [O-19]
 
 [tool.hatch.build.targets.wheel]
