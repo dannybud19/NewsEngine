@@ -192,7 +192,7 @@ class Decider:
     ) -> Story | None:
         """The story a ladder move is attached to [O-15]: of the open stories for ``ticker``
         seen within the last 60 min the best possible cause, by grade, then type severity,
-        then newest [O-81]; failing that (P6b), the highest-scoring
+        then newest [O-81]; when none of them can be the cause (P6b), the highest-scoring
         heavy story first seen since ``heavy_since`` (the reference close), so an overnight
         earnings story stays the cause of the pre-market move it explains."""
         live = [
@@ -202,19 +202,21 @@ class Decider:
             and s.status is StoryStatus.OPEN
             and now - STORY_ATTACH_WINDOW <= s.last_seen <= now + timedelta(minutes=5)
         ]
-        if live:
-            return max(live, key=lambda s: cause_order(s, rejected=s.id in not_cause))
+        best = max(live, key=lambda s: cause_order(s, rejected=s.id in not_cause), default=None)
+        if best is not None and best.id not in not_cause and grade(best) is not Cause.NONE:
+            return best
         if heavy_since is None or not verdicts:
-            return None
+            return best
         heavy = [
             s
             for s in stories
             if s.ticker.upper() == ticker.upper()
             and s.id in verdicts
+            and s.id not in not_cause
             and verdicts[s.id].heavy
             and heavy_since <= s.first_seen <= now
         ]
-        return max(heavy, key=lambda s: (verdicts[s.id].n, s.first_seen)) if heavy else None
+        return max(heavy, key=lambda s: (verdicts[s.id].n, s.first_seen)) if heavy else best
 
     # ------------------------------------------------------------ evaluate
     def evaluate(

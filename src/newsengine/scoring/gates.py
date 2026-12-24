@@ -948,14 +948,19 @@ class AlertGates:
         """The same alert with another story: an update, never a push. Nothing in the dedupe
         key of a price step changes."""
         old = row.story_id
-        row = row.model_copy(deep=True)
-        row.corroboration = c.corroboration
-        row.updated_at = now
+        change: dict[str, Any] = {"corroboration": c.corroboration, "updated_at": now}
         if c.story_id != old:
-            row.story_id = c.story_id
-            row.score = c.score
-            # measured from the news that was replaced
-            row.move_since_news_pct = row.news_ref_price = row.news_ref_time = None
+            change |= {
+                "story_id": c.story_id,
+                "score": c.score,
+                # measured from the news that was replaced
+                "move_since_news_pct": None,
+                "news_ref_price": None,
+                "news_ref_time": None,
+            }
+        # one copy: the two news references may only change together
+        row = row.model_copy(update=change, deep=True)
+        if c.story_id != old:
             row.gate_trace.append(f"{_CAUSE_REPLACED}{old} by {c.story_id}")
         return GateResult(
             "update",

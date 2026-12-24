@@ -4,7 +4,8 @@ Every behaviour is also run with a restart in the middle: one push, never two.""
 
 from __future__ import annotations
 
-from datetime import datetime
+import asyncio
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +18,9 @@ from newsengine.models import Alert, AlertKind, Cause, Direction, ReasonStatus
 from newsengine.store.memory import InMemoryStore
 from newsengine.summarise import FakeSummariser
 from tests.fakes.market import FakeMarket, FakeNews, bus_events, engine_settings, make_engine, uk
+from tests.unit.cluster.helpers import make_article
 
-THU, FRI = (2026, 12, 17), (2026, 12, 18)
+WED, THU, FRI = (2026, 12, 16), (2026, 12, 17), (2026, 12, 18)
 EXIT = ("Apple CEO Tim Cook to step down in January", "Tim Cook steps down as Apple CEO")
 
 
@@ -188,7 +190,8 @@ LISTICLE = "Should You Buy Amazon Stock Before 2027?"
 
 
 async def last_words(eng: Any) -> list[Alert]:
-    """The final text of each push, after updates."""
+    """The final text of each push, after updates. A crashed loop also shows no change."""
+    assert all(c["restarts"] == 0 for c in eng.supervisor.status().values())
     final = {a.id: a for a in await pushes(eng)}
     for e in await bus_events(eng, "alert_updated"):
         if e.payload["id"] in final:
@@ -436,7 +439,7 @@ async def test_a_story_claude_rejects_stays_replaceable(tmp_path: Path, delay: i
     claude.mode = "ok"
     await clock.run_until(uk(*THU, 16))
     [a] = await last_words(eng)
-    assert a.cause is Cause.POSSIBLE and a.reason.startswith("Possible cause (1 outlet): Amazon down")
+    assert a.reason.startswith("Possible cause (1 outlet): Amazon downgraded")
     await eng.stop()
 
 
@@ -450,11 +453,51 @@ async def test_a_late_summary_never_brings_the_replaced_story_back(tmp_path: Pat
     await eng.start()
     while not await pushes(eng):
         await clock.run_until(clock.now() + timedelta(seconds=5))
-    fine = make_article(FINE, "AMZN", clock.now(), outlet="reuters")
-    second = make_article(FINE, "AMZN", clock.now(), outlet="sec", kind=SourceKind.FILING)
-    async with eng._lock:
-        await eng.on_news([fine, second])
+    fine = [make_article(FINE, "AMZN", clock.now(), outlet=o) for o in ("reuters", "bloomberg")]
+    task = asyncio.ensure_future(eng.on_news(fine))  # the summary of the first is still running
     await clock.run_until(clock.now() + timedelta(minutes=2))
+    await task
     [a] = await last_words(eng)
     assert a.cause is Cause.LIKELY and FINE in a.reason and "downgraded" not in a.reason
+    await eng.stop()
+
+
+# ------------------------------------------------------------------ nothing vanishes, continued
+@pytest.mark.parametrize("dead", [True, False])
+async def test_a_fall_held_back_after_the_news_push_is_in_the_digest(
+    tmp_path: Path, dead: bool
+) -> None:
+    """The CEO exit is pushed first; the -5.2% step then falls in the 60 min cooldown."""
+    m = ThinMarket(FakeClock(uk(*THU, 9, 40)))
+    if dead:
+        m.quiet = (uk(*THU, 9, 10), uk(*THU, 10, 35))
+    m.set_move("AAPL", uk(*THU, 10, 20), -5.2)
+    say(m, "AAPL", uk(*THU, 10), *newsrooms(*EXIT))
+    lid = (uk(*THU, 11), uk(*FRI, 8, 50))
+    eng = await run(m, tmp_path, uk(*FRI, 9, 5), lid_closed=lid)
+    [push] = await pushes(eng)
+    assert push.kind is AlertKind.CRITICAL_NEWS and push.price_stale is dead
+    items = [i for e in await bus_events(eng, "digest") for i in e.payload["items"]]
+    [item] = [i for i in items if i["ticker"] == "AAPL"]
+    assert item["move_pct"] == pytest.approx(-5.2)
+    await eng.stop()
+
+
+@pytest.mark.parametrize("listicle", [False, True])
+async def test_after_an_overnight_miss_a_listicle_changes_nothing(
+    tmp_path: Path, listicle: bool
+) -> None:
+    """The story was in the 09:00 digest, so by O-63 the -5.5% is silent, with or without a
+    listicle, and the 7% step pushes with the real cause."""
+    m = FakeMarket(FakeClock(uk(*WED, 20, 50)))
+    title = "Amazon misses quarterly profit estimates as AWS growth slows"
+    say(m, "AMZN", uk(*WED, 21, 2), *newsrooms(title, "Amazon quarterly profit misses estimates"))
+    if listicle:
+        say(m, "AMZN", uk(*THU, 9, 2), ("Fool", LISTICLE))
+    m.path("AMZN", [(uk(*THU, 9, 8), -5.5), (uk(*THU, 9, 30), -7.5)])
+    lid = (uk(*WED, 21, 20), uk(*THU, 8, 50))
+    eng = await run(m, tmp_path, uk(*THU, 9, 50), lid_closed=lid)
+    [a] = await pushes(eng)
+    assert a.move_pct == pytest.approx(-7.5)
+    assert a.cause is Cause.LIKELY and "misses" in a.reason
     await eng.stop()

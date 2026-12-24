@@ -27,7 +27,7 @@ restart when anything was deferred or backfilled.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timedelta
 
 from newsengine.alerts.presentation import group_label, lead_text, present_group
@@ -77,10 +77,21 @@ def _shown(a: Alert) -> float | None:
     return None if a.price_stale else a.move_pct
 
 
-def _told(a: Alert) -> bool:
-    """A push that showed its story. A market-wide one never does, so a digest row of that
-    story is still news [O-82, O-85]."""
-    return a.story_id is not None and a.kind is not AlertKind.MARKET_WIDE
+def _told(pushes: Iterable[Alert]) -> Callable[[Alert], bool]:
+    """Whether a push already told him what a digest row says: it named the same story. Not for
+    a price step made after the last such push, whose fall he was never shown [O-82]. A
+    market-wide push never shows the story it holds [O-85]."""
+    last: dict[str, datetime] = {}
+    for a in pushes:
+        if a.story_id is not None and a.kind is not AlertKind.MARKET_WIDE:
+            last[a.story_id] = max(a.created_at, last.get(a.story_id, a.created_at))
+
+    def told(row: Alert) -> bool:
+        if row.story_id is None or row.story_id not in last:
+            return False
+        return row.ladder_level is None or row.created_at <= last[row.story_id]
+
+    return told
 
 
 def _pct(move: float | None) -> str:
@@ -149,14 +160,9 @@ class DigestBuilder:
         if not rows:
             return [], []
         start = min([r.created_at for r in rows] + ([since] if since else []))
-        pushed = {
-            a.story_id
-            for a in await self.store.alerts(since=start, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT)
-            if _told(a) and a.created_at <= until
-        }
-        keep = [r for r in rows if r.story_id is None or r.story_id not in pushed]
-        gone = [r for r in rows if r.story_id is not None and r.story_id in pushed]
-        return keep, gone
+        pushes = await self.store.alerts(since=start, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT)
+        told = _told(a for a in pushes if a.created_at <= until)
+        return [r for r in rows if not told(r)], [r for r in rows if told(r)]
 
     async def pending_count(
         self, since: datetime | None, until: datetime, *, every: bool = False
@@ -255,14 +261,9 @@ class DigestBuilder:
         ]
         if rows:
             start = min(r.created_at for r in rows)
-            pushed = {
-                a.story_id
-                for a in await self.store.alerts(
-                    since=start, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT
-                )
-                if _told(a) and a.created_at <= until
-            }
-            rows = [r for r in rows if r.story_id is None or r.story_id not in pushed]
+            pushes = await self.store.alerts(since=start, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT)
+            told = _told(a for a in pushes if a.created_at <= until)
+            rows = [r for r in rows if not told(r)]
         picked = await self._pick(rows)
         return self.render(
             Digest(
