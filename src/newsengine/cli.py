@@ -323,6 +323,8 @@ async def serve(args: argparse.Namespace) -> int:
     transport = None
     clock: Clock
     if args.demo:
+        if not Path(args.demo_dir).is_dir():
+            raise SystemExit(f"demo recordings not found: {args.demo_dir} (run it from the repo)")
         lines = recording_lines(Path(args.demo_dir))
         settings = demo_settings(settings, state_dir)
         clock = ScaledClock(demo_start(lines), speed=args.speed)

@@ -201,3 +201,9 @@ def test_ctrl_c_anywhere_is_quiet(
     monkeypatch.setattr(cli, "check_config", interrupted)
     assert cli.main(["check-config"]) == 130
     assert capsys.readouterr().err == "stopped\n"
+
+
+def test_demo_from_the_wrong_folder(clean_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "bind_sockets", lambda host, port: [])
+    with pytest.raises(SystemExit, match="demo recordings not found"):
+        cli.main(["serve", "--demo", "--state-dir", "s"])
