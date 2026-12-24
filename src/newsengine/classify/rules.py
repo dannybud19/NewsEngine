@@ -256,6 +256,10 @@ _HEDGE = _rx(
     r"\bpeople familiar\b",
     r"\brumou?r(?:s|ed)?\b",
     r"\bexplor(?:es|ing)\b",
+    # wished for, threatened or drafted, not done
+    r"\b(?:mulls?|threatens?|threatened|proposes?|drafts?)\b",
+    r"\b(?:senators?|lawmakers?|critics|activists|unions?|groups?)\b.{0,20}"
+    r"\b(?:urges?|push(?:es)?|calls?|press(?:es)?|asks?|wants?|seeks?)\b",
 )
 # ------------------------------------------------------------------ whose news is it
 
@@ -292,7 +296,7 @@ _SAME_SUBJECT = re.compile(
     # its own numbers: "as sales outlook tops estimates"
     r"revenues?|sales|profits?|earnings|income|margins?|growth|cloud|ai|azure|aws|ads?|"
     r"services|operating|quarterly|annual|full-year|(?:first|second|third|fourth)-quarter|"
-    r"q[1-4]|weak|strong|soft|upbeat|downbeat)\s*)*",
+    r"q[1-4]|on|over|weak|strong|soft|upbeat|downbeat)\s*)*",
     re.IGNORECASE,
 )
 # Names that share headlines with the watched five. Only used to notice that a sentence is
@@ -387,11 +391,12 @@ _GUIDE: Final = (
     rf"{_METRIC}\s+(?:targets?|goals?|estimates?|projections?))"
 )
 _CMP: Final = (
-    r"(?:quarter|year|q[1-4]|20\d\d|estimates?|expectations|consensus|targets?|below|above|"
-    r"decline|fall|drop|short|slow\w*|street)"
+    r"(?:quarter|(?:full|fiscal|next)[- ]year|q[1-4]|20\d\d|estimates?|expectations|"
+    r"consensus|targets?|below|above|decline|fall|drop|short|slow\w*|street)"
 )
+_CAPEX: Final = r"(?:capex|capital (?:spending|expenditures?))"
 _GUIDANCE = _rx(
-    r"\b(?:cut(?:s|ting)?|rais(?:es?|ed|ing)|lower(?:s|ed|ing)?|withdr(?:aws?|ew)|reaffirm(?:s|ed)?|"
+    r"\b(?:cut(?:s|ting)?|rais(?:es?|ed|ing)|increas(?:es?|ed)|doubl(?:es?|ed)|lower(?:s|ed|ing)?|withdr(?:aws?|ew)|reaffirm(?:s|ed)?|"
     r"boost(?:s|ed)?|hik(?:es?|ed)|slash(?:es|ed)?|trim(?:s|med)?|ups|lift(?:s|ed)?|"
     r"maintain(?:s|ed)?|reiterat(?:es?|ed)|issu(?:es?|ed)|pull(?:s|ed)?|suspend(?:s|ed)?|"
     r"reduc(?:es?|ed)|scrap(?:s|ped)?|abandon(?:s|ed)?|drop(?:s|ped)?|bump(?:s|ed)?(?:\s+up)?|"
@@ -407,16 +412,30 @@ _GUIDANCE = _rx(
     r"\bwarn(?:s|ed|ing)?\b(?!.{0,60}\b(?:hack|phish|scam|flaw|vulnerab|malware|fake|counterfeit|"
     r"fraud)\w*).{0,60}\b(?:revenues?|profits?|sales|earnings|margins?|guidance|outlook|"
     r"shortfall|demand|spending|costs?)\b",
-    r"\bforecasts? .{0,40}\b(?:revenue|sales|profit|earnings|growth|margins?)\b",
+    r"(?<!\bthat )\bforecasts? .{0,40}\b(?:revenue|sales|profit|earnings|growth|margins?)\b",
+    rf"\bforecasts? .{{0,40}}\b{_CAPEX}\b",
+    # how much it will spend is guidance too: "$180 billion spending plan for 2026"
+    r"\$[\d.,]+\s*(?:billion|trillion|bn|tn|b|t)\b.{0,20}\b(?:spending|capex)\s+"
+    r"(?:plans?|targets?|budget|vow|pledge)\b",
+    r"\bto spend (?:a |up to |about |over |more than )?(?:record )?\$[\d.,]+"
+    r".{0,25}\b(?:this|next) (?:fiscal )?(?:quarter|year)\b",
+    rf"\bsees\b.{{0,30}}\b{_CAPEX}\b",
+    # money it tells investors it will lose: "to record $5.5B charge"
+    r"\b(?:faces?|records?|takes?|books?|expects?|flags?|warns? of)\b.{0,20}\$[\d.,]+.{0,35}"
+    r"\b(?:charge|hit|write-?(?:down|off)|impairment)\b"
+    r"(?!.{0,25}\b(?:fines?|settlement|lawsuit|ruling|verdict)\b)",
+    r"\bwrites? (?:off|down)\b.{0,20}\$[\d.,]+",
+    r"\b(?:sets?|unveils?|gives?)\b.{0,30}\b(?:revenue|sales|profit|capex) (?:target|goal)\b",
     # "says tariffs to add $900 million in costs in Q3"
     r"\b(?:to|will|could) (?:add|cost|shave|knock|wipe)\b"
     rf"(?=.{{0,40}}\b(?:{_METRIC}|million|billion)\b)(?=.{{0,70}}\b(?:quarter|q[1-4]|year)\b)",
     rf"\b{_METRIC}\s+(?:will|to)\s+(?:decelerate|slow|shrink|weaken|moderate|cool)\b",
     rf"\b(?:expects?|projects?|predicts?|anticipates?)\b(?=.{{0,80}}\b{_METRIC}\b)"
     rf"(?=.{{0,90}}\b{_CMP}\b)",
-    rf"\bsees\b(?=.{{0,60}}\b{_METRIC}\b)(?=.{{0,80}}\b(?:quarter|q[1-4]|estimates?|"
+    rf"\bsees\b(?=.{{0,60}}\b{_METRIC}\b)(?=.{{0,80}}\b(?:quarter|holiday|q[1-4]|estimates?|"
     r"expectations|below|above)\b)",
     r"\bguid(?:es?|ed|ing)\s+(?:to|for|above|below|higher|lower|toward)\b",
+    rf"\bguid(?:es|ed)\s+{_QUAL}{_METRIC}\b",
     rf"\b{_METRIC}\s+(?:\w+\s+){{0,2}}?(?:will|to|would)\s+(?:\w+\s+){{0,2}}?(?:miss|fall|decline|"
     rf"drop|come in|be)\b.{{0,40}}\b(?:{_GUIDE}|targets?|expectations|estimates|quarter|year)\b",
 )
@@ -485,6 +504,8 @@ _GOV_NOUN = _rx(
     rf"{_GOV}.{{0,15}}\b(?:approval|permission|green[- ]?light|clearance|go-ahead)\b.{{0,20}}"
     r"\b(?:sell|ship|export|resume|sales?|exports?)\b",
     rf"{_GOV}.{{0,60}}\bnot (?:permitted|allowed)\b",
+    r"\bcrack(?:s|ed|ing)? down on\b.{0,30}\bexports?\b",
+    r"\b(?:cut|share|\d+%) of\b.{0,40}\bsales (?:to|in) china\b",
     r"\b(?:chip|import|sales) bans?\b",
     rf"{_GOV}.{{0,40}}\bban(?:s|ned|ning)?\b",
     rf"\bban (?:on|in|by|from)\b.{{0,40}}{_GOV}",
@@ -510,6 +531,17 @@ _REACTION = re.compile(
     r"names?|named|appoints?|taps|interim|successor)\b",
     re.IGNORECASE,
 )
+
+
+_LISTED = re.compile(r",\s*(?:[\w&.-]+\s+){0,2}[\w&.-]+(?:,|\s+and\b)", re.IGNORECASE)
+
+
+def _next_comma(text: str, start: int) -> int:
+    """The comma that ends the clause; the ones inside "Intel, AMD and Microsoft" do not."""
+    at = text.find(",", start)
+    while at >= 0 and _LISTED.match(text, at):
+        at = text.find(",", at + 1)
+    return at
 
 
 def _is_background(text: str, start: int) -> bool:
@@ -560,7 +592,7 @@ def _gov_action(text: str, who: Who | None) -> _Hit:
         # another company in the same sentence takes the action, ours only watches
         earlier = list(_LATER.finditer(text, 0, m.start()))
         begin = earlier[-1].end() if earlier else 0
-        comma = text.find(",", m.end())
+        comma = _next_comma(text, m.end())
         clause_end = min(end, comma) if comma >= 0 else end
         if any(begin <= n.start() < clause_end for n in named) or not _OTHERS.search(
             text, begin, clause_end
@@ -586,8 +618,10 @@ _MONTH: Final = (
 # leave guidance unchanged and exit meetings.
 _NO_OBJECT: Final = (
     r"(?=\s*(?:$|[,;:.!?)\u2013\u2014-]|(?:as|after|amid|following|by|next|effective|over|"
-    r"abruptly|unexpectedly|suddenly|immediately|with immediate|to (?:join|lead|run|start|"
-    r"pursue|focus|become)|in (?:an?|" + _MONTH + r"|20\d\d|shock|surprise|abrupt|sudden|early|"
+    r"abruptly|unexpectedly|suddenly|immediately|with immediate|"
+    r"to (?:join|lead|run|start|head|take|pursue|focus|become)|in (?:an?|"
+    + _MONTH
+    + r"|20\d\d|shock|surprise|abrupt|sudden|early|"
     r"late)|at (?:the )?end|for (?!(?:\w+ )?" + _PLACES + r")|"
     r"(?:the |his |her |its |their )?(?:role|post|job|position|helm|company|firm|board|"
     r"chipmaker|top job)|(?:hours|days|weeks|months|years))\b|FIRM))"
@@ -899,8 +933,11 @@ def _found(text: str, who: Who | None) -> dict[EventType, bool]:
         hit = finder(text, who)
         if hit is not None:
             found[hit[0]], at[hit[0]] = hit[1], hit[2]
-    if found.get(_E.GUIDANCE) and _E.ANALYST in found:
-        del found[_E.GUIDANCE]  # "Analysts lower Microsoft estimates" is not guidance
+    analyst = dict(_POSITIVE)[_E.ANALYST].search(text)
+    if analyst is not None and (found.get(_E.GUIDANCE) or analyst.start() < at.get(_E.GUIDANCE, 0)):
+        # "Analysts lower Microsoft estimates", "raises Nvidia price target, forecasts 40%
+        # growth": the bank's forecast, not the company's
+        del found[_E.GUIDANCE]
     if _E.ANALYST in found:
         found.pop(_E.MA_ACQUIRER, None)  # "HSBC upgrades Nvidia to buy"
     if _E.EXEC_EXIT in found and _PLANNED_RETIREMENT.search(text):

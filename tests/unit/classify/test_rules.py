@@ -5,8 +5,10 @@ from __future__ import annotations
 import pytest
 
 from newsengine.classify import Classification, classify, classify_text
+from newsengine.config import DEFAULT_TICKERS
 from newsengine.news.normalise import normalise_title
 from newsengine.taxonomy import PRIMARY_CONFIDENCE, EventType, SourceKind
+from newsengine.wording import eight_k_headline
 from tests.unit.cluster.helpers import make_article
 
 E = EventType
@@ -198,3 +200,111 @@ def test_may_the_month_is_not_a_hedge() -> None:
     assert _cls("Nvidia to report Q1 earnings in May").rumour is False
     assert _cls("Nvidia Q1 results due May 28").rumour is False
     assert _cls("Nvidia may cut guidance").rumour is True
+
+
+# ------------------------------------------------------------------ whose news [O-83, A3, A4]
+WATCHED = {t.symbol: t for t in DEFAULT_TICKERS}
+
+
+def _for(ticker: str, headline: str) -> Classification:
+    t = WATCHED[ticker]
+    return classify_text(
+        normalise_title(headline)[0],
+        aliases=[t.symbol, t.company, *t.aliases],
+        executives=t.executives,
+    )
+
+
+@pytest.mark.parametrize(
+    ("ticker", "headline"),
+    [
+        # products and units are not the company [council A4]
+        ("GOOGL", "YouTube exits India"),
+        ("MSFT", "Azure exits preview"),
+        ("AMZN", "AWS leaves Lightsail behind"),
+        ("AMZN", "Amazon cloud chief to step down"),
+        # an executive goes somewhere, or says something
+        ("NVDA", "Nvidia CEO Jensen Huang leaves Beijing after trade talks"),
+        ("NVDA", "Nvidia CEO Huang departs for Taiwan"),
+        ("MSFT", "Microsoft CEO Nadella says AI chief is leaving"),
+        ("MSFT", "Amy Hood steps up cost cuts at Microsoft"),
+        ("NVDA", "Huang returns as Nvidia CEO after stepping down in November"),
+        ("AAPL", "Former Apple CEO John Sculley dies"),
+        ("AAPL", "Apple retires the Lightning port"),
+    ],
+)
+def test_not_an_executive_exit(ticker: str, headline: str) -> None:
+    assert _for(ticker, headline).event_type is not E.EXEC_EXIT
+
+
+@pytest.mark.parametrize(
+    ("ticker", "headline"),
+    [
+        ("NVDA", "Jensen Huang resigns"),
+        ("NVDA", "Nvidia\u2019s Huang quits"),
+        ("MSFT", "Amy Hood to leave Microsoft"),
+        ("AMZN", "Amazon chief executive to exit in January"),
+        ("GOOGL", "Google boss steps down"),
+        ("AAPL", "Apple board ousts Ternus"),
+        ("AAPL", "Apple stunned by CEO departure"),
+    ],
+)
+def test_executive_exits(ticker: str, headline: str) -> None:
+    c = _for(ticker, headline)
+    assert c.event_type is E.EXEC_EXIT and not c.doubts
+
+
+@pytest.mark.parametrize(
+    ("ticker", "headline", "expected"),
+    [
+        ("NVDA", "Microsoft to buy $10 billion of Nvidia chips", E.BIG_DEAL),
+        ("AAPL", "Berkshire Hathaway buys Apple shares again", E.BIG_DEAL),
+        ("GOOGL", "Perplexity offers to buy Google's Chrome for $34.5 billion", E.BIG_DEAL),
+        ("GOOGL", "Microsoft bids for Google parent Alphabet", E.TAKEOVER_TARGET),
+        ("AAPL", "Berkshire to take Apple private", E.TAKEOVER_TARGET),
+        ("AMZN", "Amazon rejects takeover approach from Walmart", E.TAKEOVER_TARGET),
+        ("NVDA", "HSBC upgrades Nvidia to buy", E.ANALYST),
+        ("MSFT", "Microsoft pulls Outlook update after crashes", E.OTHER),
+        # the first thing said is the news, the second its reason
+        ("NVDA", "Nvidia cuts revenue forecast on China curbs", E.GUIDANCE),
+        ("NVDA", "US bars Nvidia sales to China, forecast cut", E.GOV_ACTION),
+    ],
+)
+def test_what_is_bought_and_what_is_cut(ticker: str, headline: str, expected: EventType) -> None:
+    c = _for(ticker, headline)
+    assert c.event_type is expected and not c.doubts
+
+
+@pytest.mark.parametrize(
+    ("ticker", "headline", "denial"),
+    [
+        ("AAPL", "Apple denies report that Ternus is leaving", True),
+        ("AAPL", "Apple says Ternus is not stepping down", True),
+        ("AAPL", "Apple dismisses rumours of a CEO exit", True),
+        ("NVDA", "US denies Nvidia an export licence for China", False),  # a refusal
+        ("AAPL", "Court denies Apple appeal", False),
+        ("AMZN", "Amazon rejects takeover approach from Walmart", False),
+    ],
+)
+def test_denials(ticker: str, headline: str, denial: bool) -> None:
+    assert _for(ticker, headline).denial is denial
+
+
+def test_threats_and_wishes_are_rumours() -> None:
+    for h in (
+        "Trump threatens to ban Nvidia chip sales to China",
+        "Senators urge Trump to block Nvidia chip sales to China",
+    ):
+        c = _for("NVDA", h)
+        assert c.event_type is E.GOV_ACTION and c.rumour
+
+
+def test_a_directors_8k_is_not_an_exit() -> None:
+    """The plain words for item 5.02 must not turn an appointment into a CEO exit."""
+    filing = make_article(
+        eight_k_headline("NVIDIA CORP", ["5.02", "9.01"]),
+        outlet="sec",
+        source_kind=SourceKind.FILING,
+        event_type=EventType.EXEC_CHANGE_PLANNED.value,
+    )
+    assert classify(filing).event_type is E.EXEC_CHANGE_PLANNED
