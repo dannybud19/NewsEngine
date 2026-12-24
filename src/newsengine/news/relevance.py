@@ -79,8 +79,12 @@ _TICKER_LIKE = re.compile(r"^[A-Z][A-Z.]{0,5}$")
 
 
 def _word(term: str) -> re.Pattern[str]:
-    # word match, case-insensitive; "$NVDA" and "Nvidia's" both match
-    return re.compile(r"(?<![A-Za-z0-9])\$?" + re.escape(term) + r"(?![A-Za-z0-9])", re.I)
+    # word match, case-insensitive; "$NVDA" and "Nvidia's" both match, and so does the plural
+    # of a product ("tariff on iPhones"), but not "Apples" or "Amazons"
+    plural = "" if _TICKER_LIKE.match(term) or term.lower() in AMBIGUOUS_NAMES else "s?"
+    return re.compile(
+        r"(?<![A-Za-z0-9])\$?" + re.escape(term) + plural + r"(?![A-Za-z0-9])", re.IGNORECASE
+    )
 
 
 @dataclass(frozen=True)

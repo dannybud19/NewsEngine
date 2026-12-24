@@ -534,7 +534,6 @@ async def test_21_early_move_shows_the_direction_of_the_reaction() -> None:
 
 
 # ================================================================== 5. false alarms
-@KNOWN_BAD("classify: a bare 'warns' is GUIDANCE, a critical type")
 async def test_22_microsoft_warns_of_hackers_is_not_a_profit_warning() -> None:
     def setup(w: World) -> None:
         majors(
@@ -547,7 +546,6 @@ async def test_22_microsoft_warns_of_hackers_is_not_a_profit_warning() -> None:
     assert not out.pushes
 
 
-@KNOWN_BAD("enrichment counts unrelated articles as confirmation")
 async def test_23_enrichment_does_not_confirm_with_unrelated_articles() -> None:
     def setup(w: World) -> None:
         w.say("MSFT", uk(*THU, 13), "Yahoo", "Microsoft warns Windows 10 users to upgrade")
@@ -561,7 +559,6 @@ async def test_23_enrichment_does_not_confirm_with_unrelated_articles() -> None:
     assert not out.pushes
 
 
-@KNOWN_BAD("classify never checks whose guidance it is")
 async def test_24_another_companys_guidance_is_not_nvidias() -> None:
     def setup(w: World) -> None:
         majors(
@@ -574,7 +571,6 @@ async def test_24_another_companys_guidance_is_not_nvidias() -> None:
     assert not out.pushes
 
 
-@KNOWN_BAD("classify: 'buy X Nvidia chips' is a takeover of Nvidia")
 async def test_25_buying_nvidia_chips_is_not_a_takeover_of_nvidia() -> None:
     def setup(w: World) -> None:
         majors(
@@ -588,7 +584,6 @@ async def test_25_buying_nvidia_chips_is_not_a_takeover_of_nvidia() -> None:
     assert not out.pushes
 
 
-@KNOWN_BAD("classify has no notion of a denial (debatable: the text shown is true)")
 async def test_26_denial_does_not_push_as_the_event() -> None:
     def setup(w: World) -> None:
         majors(
@@ -621,7 +616,6 @@ async def test_28_amazon_rainforest_is_not_amazon() -> None:
     assert not out.pushes and not out.digests
 
 
-@KNOWN_BAD("classify: 'CEO leaves Beijing' is a CEO exit")
 async def test_29_ceo_travel_is_not_a_ceo_exit() -> None:
     def setup(w: World) -> None:
         majors(
@@ -846,7 +840,6 @@ async def test_46_work_hours_news_is_visible_the_same_or_next_day() -> None:
 
 # ================================================================== 9. added after run 1
 # (from the classifier corpus and HANDOFF 'Alert-quality follow-ups')
-@KNOWN_BAD("classify misses 'cuts revenue forecast' and 'lowers sales outlook'")
 async def test_47_common_guidance_wording_is_recognised() -> None:
     def setup(w: World) -> None:
         majors(
@@ -860,7 +853,6 @@ async def test_47_common_guidance_wording_is_recognised() -> None:
     assert len(out.pushes) == 1
 
 
-@KNOWN_BAD("classify misses government action without ban/sanction words")
 async def test_48_government_action_without_the_word_ban() -> None:
     def setup(w: World) -> None:
         majors(
@@ -874,7 +866,6 @@ async def test_48_government_action_without_the_word_ban() -> None:
     assert len(out.pushes) == 1
 
 
-@KNOWN_BAD("classify: 'Berkshire buys Apple shares' is a takeover of Apple")
 async def test_49_buffett_buying_shares_is_not_a_takeover() -> None:
     def setup(w: World) -> None:
         majors(
@@ -916,7 +907,6 @@ async def test_51_one_event_is_one_digest_line() -> None:
     assert len(out.digests) == 1 and len(out.digests[0][1]) == 1
 
 
-@KNOWN_BAD("classify needs the word CEO; 'Jensen Huang resigns' is OTHER")
 async def test_52_ceo_exit_without_the_word_ceo() -> None:
     def setup(w: World) -> None:
         majors(
@@ -943,7 +933,6 @@ async def test_53_alerts_over_the_cap_are_in_the_next_digest() -> None:
     assert {i["ticker"] for _, d in out.digests for i in d} >= {"GOOGL", "AAPL"}
 
 
-@KNOWN_BAD("an unrelated search result confirms the story and becomes the reason")
 async def test_54_reason_is_not_an_unrelated_search_result() -> None:
     def setup(w: World) -> None:
         w.say(
