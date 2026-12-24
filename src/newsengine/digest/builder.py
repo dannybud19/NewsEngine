@@ -30,7 +30,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 
-from newsengine.alerts.presentation import group_label, present_group
+from newsengine.alerts.presentation import group_label, lead_text, present_group
 from newsengine.config import Settings
 from newsengine.digest.pairs import pair_items
 from newsengine.logging import get_logger
@@ -50,10 +50,10 @@ from newsengine.models import (
     Tier,
     sha1_hex,
 )
-from newsengine.scoring.cause import quotable
+from newsengine.scoring.cause import grade, quotable
 from newsengine.scoring.gates import DIGEST_DELIVERED, TIER_RANK, AlertGates
 from newsengine.store.base import Store
-from newsengine.taxonomy import EventType
+from newsengine.taxonomy import CRITICAL_TYPES, EventType
 from newsengine.wording import NO_CAUSE_YET, no_cause_text
 
 log = get_logger(__name__)
@@ -335,6 +335,11 @@ class DigestBuilder:
             tier=a.tier,
             move_pct=_shown(a),
             priority=a.priority,
+            move_text=lead_text(a),
+            critical=a.tier is Tier.DIGEST_PRIORITY
+            and story is not None
+            and story.event_type in CRITICAL_TYPES
+            and grade(story) is Cause.LIKELY,
         )
 
     @staticmethod

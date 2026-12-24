@@ -525,6 +525,11 @@ class DigestItem(_Frozen):
     tier: Tier = Tier.DIGEST
     move_pct: float | None = None
     priority: int = 0
+    # shown instead of ``move_pct`` when the day's move is not the number to lead with
+    move_text: str | None = None
+    # confirmed critical news that would have interrupted: the lid was shut, or work was over.
+    # Tells it apart from minor news in a wake digest [O-14, D-10]
+    critical: bool = False
 
 
 class PairedDigestItem(DigestItem):

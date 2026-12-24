@@ -23,6 +23,7 @@ from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from typing import Protocol
 
+from newsengine.alerts.presentation import lead_text
 from newsengine.clock import Clock
 from newsengine.models import (
     Alert,
@@ -52,7 +53,7 @@ from newsengine.summarise.base import (
 )
 from newsengine.summarise.fallback import HeadlineFallbackSummariser
 from newsengine.summarise.service import SummaryService
-from newsengine.wording import NO_LIVE_PRICE, cause_text
+from newsengine.wording import cause_text
 
 NO_CLEAR_NEWS_TEXT = "No clear news yet."
 SESSION_SHORT: dict[Session, str] = {
@@ -359,14 +360,15 @@ class AlertComposer:
         """One line, numbers from the alert fields only, e.g.
         ``NVDA -5.2% (regular, vs 24 Dec close 136.10): <reason>``."""
         tickers = "+".join(alert.tickers)
-        move = "n/a" if alert.move_pct is None else f"{alert.move_pct:+.1f}%"
+        day = "n/a" if alert.move_pct is None else f"{alert.move_pct:+.1f}%"
+        move = lead_text(alert) or day
         ref_day = ny_date(alert.ref_time) if alert.ref_time else alert.session_day
         label = SESSION_SHORT[alert.session]
         head = (
             f"{tickers} {move} ({label}, vs {ref_day.day} {ref_day:%b} close {alert.ref_price:.2f})"
         )
         if alert.price_stale:
-            head = f"{tickers} {NO_LIVE_PRICE} ({label})"
+            head = f"{tickers} {move} ({label})"
         if alert.kind is AlertKind.MARKET_WIDE:
             head = f"Market-wide: {head}"
         if alert.unconfirmed:

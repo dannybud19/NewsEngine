@@ -13,7 +13,7 @@ import pytest
 from newsengine.api.views import Views
 from newsengine.bus.log import MemoryEventLog
 from newsengine.clock import FakeClock
-from newsengine.models import Alert, AlertKind, Cause, ReasonStatus
+from newsengine.models import Alert, AlertKind, Cause, Direction, ReasonStatus
 from newsengine.store.memory import InMemoryStore
 from newsengine.summarise import FakeSummariser
 from tests.fakes.market import FakeMarket, FakeNews, bus_events, engine_settings, make_engine, uk
@@ -270,3 +270,61 @@ async def test_the_grade_stays_in_front_of_claudes_sentence(tmp_path: Path, how:
         assert a.reason_status is ReasonStatus.SUMMARISED
         assert a.reason == f"Possible cause (1 outlet): {OUTAGE}" and a.cause is Cause.POSSIBLE
     await eng.stop()
+
+
+# ------------------------------------------------------------------ the direction shown
+@pytest.mark.parametrize("restart", [False, True])
+async def test_bad_news_after_a_good_morning_reads_as_a_fall(tmp_path: Path, restart: bool) -> None:
+    m = FakeMarket(FakeClock(uk(*THU, 15)))
+    m.path("NVDA", [(uk(*THU, 14, 30), 3.4), (uk(*THU, 15, 14), 1.2)])
+    say(m, "NVDA", uk(*THU, 15, 10), ("Reuters", "US bans Nvidia H30 chip sales to China"))
+    again = uk(*THU, 15, 20) if restart else None
+    eng = await run(m, tmp_path, uk(*THU, 15, 45), restart_at=again)
+    [a] = await pushes(eng)
+    assert "-2.1% since the news (+1.2% today)" in eng.composer.message(a)
+    assert a.direction is Direction.UP  # stored as before: only the words lead with the fall
+    await eng.stop()
+
+
+# ------------------------------------------------------------------ the lid shut in work hours
+async def test_critical_news_missed_with_the_lid_shut_stands_out(tmp_path: Path) -> None:
+    m = FakeMarket(FakeClock(uk(*THU, 9, 30)))
+    say(m, "AAPL", uk(*THU, 10), *newsrooms(*EXIT))
+    title = "Judge rules Google must share search data with rivals"
+    say(m, "GOOGL", uk(*THU, 10, 5), *newsrooms(title, title))
+    lid = (uk(*THU, 9, 40), uk(*THU, 11, 30))
+    again = uk(*THU, 11, 40)
+    eng = await run(m, tmp_path, uk(*THU, 12), lid_closed=lid, restart_at=again)
+    [event] = await bus_events(eng, "digest")
+    assert event.payload["reason"] == "wake"
+    assert {i["ticker"]: i["critical"] for i in event.payload["items"]} == {
+        "AAPL": True,
+        "GOOGL": False,
+    }
+    assert await pushes(eng) == []  # found late: never a live push [D-10]
+    await eng.stop()
+
+
+# ------------------------------------------------------------------ price alerts on hold
+async def test_health_says_price_alerts_are_on_hold_and_why(tmp_path: Path) -> None:
+    clock = FakeClock(uk(*THU, 15))
+    m = FakeMarket(clock)
+    # Finnhub alone gives an undated close: price-only alerts wait for a dated one [O-50]
+    cfg = engine_settings(providers={"price": {"chain": ["finnhub"]}})
+    eng = make_engine(clock, m, cfg=cfg)
+    before = eng._price_alerts(clock.now())
+    assert before["on_hold"] and "also need a first price" in before["why"]
+    await eng.start()
+    await clock.run_until(uk(*THU, 15, 5))
+    hold = (await eng.health())["price_alerts"]
+    assert hold["on_hold"] and len(hold["tickers"]) == 5
+    assert hold["why"] == (
+        "Price alerts on hold: previous close not confirmed yet. News alerts still work."
+    )
+    await eng.stop()
+
+    ok = make_engine(clock, m)
+    await ok.start()
+    await clock.run_until(uk(*THU, 15, 10))
+    assert (await ok.health())["price_alerts"] == {"on_hold": False, "why": None, "tickers": {}}
+    await ok.stop()
