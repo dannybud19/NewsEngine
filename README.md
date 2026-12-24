@@ -52,7 +52,11 @@ start NewsEngine now and at every login.
 Why Alpaca is required: NewsEngine measures a move from yesterday's close, and only Alpaca says
 which day its closing price belongs to. Without that date, price alerts wait. In a test with a
 pretend market and no Alpaca, a 7.5% move on the first day gave no alert at all. With Alpaca it
-gave one after 2 minutes. News alerts do not wait.
+gave one after 2 minutes.
+
+**You can start it at any hour.** It asks Alpaca for the last closing price at once, also at night
+and at the weekend. Until that close is confirmed, no alert about a price move is sent, with or
+without a story behind it. Big confirmed news about a company still gets through.
 
 > The background service and the menu bar script are tested with stand-ins only. **Nobody has run
 > them on a real Mac yet.** If the service gives trouble, `make run` does the same job in a
@@ -67,7 +71,7 @@ gave one after 2 minutes. News alerts do not wait.
 | Check keys, feeds and disk | `make doctor` |
 | Read the log | `make logs` |
 | Stop it for good | `make service-off` |
-| Restart it, or after a change in `.env` or `config.toml` | `make service` |
+| Restart it, or after a change in `.env` | `make service` |
 | Update it | `git pull && make install && make service` |
 
 **When it may interrupt.** Monday to Friday, 09:00 to 18:00 London time. At most once an hour per
@@ -78,10 +82,10 @@ get through those limits. Everything else is in the digest at 09:00, or when you
 
 | Text | Meaning |
 |---|---|
-| Likely cause: ... | A big event about this company, confirmed |
-| Possible cause (1 outlet): ... | The same, but not confirmed yet |
+| Likely cause: ... | A type of event that often moves a price, confirmed. Not proof that it did |
+| Possible cause (1 outlet): ... | The same, not confirmed yet. It can be something ordinary |
 | No clear cause yet. | There is news, but nothing that explains a move |
-| No clear news yet. | No story at all |
+| No clear news yet. | No story was found for this move. Open the page: an older one may be there |
 | Market-wide ... | Several of your stocks moved together |
 
 **In the menu bar** (Mac, optional). A web page only helps while you can see it. The menu bar script
@@ -91,10 +95,22 @@ shows a quiet dot, and the name of a stock you missed until you choose **Mark se
 2. When it asks for a plugin folder, choose `~/NewsEngine/scripts/mac`.
 
 `●` nothing to see. `● 3` three quiet items. `○` prices are old or price alerts are on hold.
-`AMZN ▼4.5%` an alert you have not seen. `NE off` the engine is not running. The menu bar and the
+`AMZN ▼4.5%` an alert you have not seen; `NVDA +2 up to ▼4.6%` three stocks at once. `NE off` the engine is not running. The menu bar and the
 web page do not know what you read in the other one.
 
-**Change what matters.** Edit `config.toml`: the stocks, the 4% bar, the hours, the budget.
+**Change what matters.** Put it in `.env`, then run `make service`. Do not edit `config.toml`: it
+comes with each update, and `git pull` stops when both of you changed it. For example:
+
+```
+NE_PRICE__TRIGGER_PCT=5
+NE_QUIET_HOURS__START=10:00
+NE_QUIET_HOURS__END=17:00
+NE_SUMMARISER__MONTHLY_BUDGET_USD=5
+```
+
+Any value works like this: `NE_`, the section, two underscores, the name. The stocks are one long
+line, `NE_TICKERS=[{"symbol":"TSLA","company":"Tesla, Inc.","cik":"0001318605","aliases":["Tesla"]}]`,
+and it replaces all five, so name every stock you want.
 
 ## When something is wrong
 
@@ -103,12 +119,24 @@ Start with `make doctor`. It says what to do in one sentence for each problem.
 | You see | Do |
 |---|---|
 | "refused this (HTTP 401)" | The key is wrong or was replaced. Make a new one, then `make setup` |
-| "Price alerts on hold" | The Alpaca key is missing or refused. Or it is a minute after the start: wait |
+| "Price alerts on hold" | Yesterday's close is not confirmed. `make doctor` tests the Alpaca key and shows the day of the close |
 | "Another program uses port 8787" | Stop it, or add `NE_API__PORT=8788` to `.env`, then `make service`. The menu bar follows |
 | "No module named newsengine" | Use the `make` commands, or `.venv/bin/newsengine` |
 | `make status` says not running | `make logs` shows the reason on its last lines |
 | Every price is old | Normal early and late in the day, when few people trade. In US market hours (14:30 to 21:00 UK): `make doctor` |
 | Headlines instead of written reasons | No Claude key, no credit left, or the monthly budget is used up |
+
+## Known limits
+
+- It has never run on a real Mac, with real keys, or against the live services.
+- One newsroom alone can give a "possible cause" that has nothing to do with the move.
+- Some real news is missed or filed low when the wording is unusual or hedged ("nears a deal"), and
+  some small news is tagged as something bigger.
+- Before the US market opens (09:00 to 14:30 UK in winter), free prices can be minutes old. The page
+  then says "prices old".
+- With the lid shut nothing is sent. What happened is in the digest when you open it.
+- The hours follow London, also when you travel. `make doctor` shows them in your own time.
+- The web page and the menu bar do not share what you have read.
 
 Keys live only in `.env`. They are never in git, in the log or in the service file. Everything the
 engine remembers is in `state/`, and 14 days of raw answers are in `data/recordings/`.
@@ -134,7 +162,7 @@ Replay a day of your own, with your own list of what mattered (format:
 ```
 
 The API listens on 127.0.0.1 only and has no password. `GET /stream` sends events as they happen;
-the full list is at <http://127.0.0.1:8787/docs>.
+the full list is at the top of `src/newsengine/api/routes.py`.
 
 **Docker** is the way to a server later, not the daily way on a Mac. `docker compose up -d --build`
 reads the same `.env` and publishes on 127.0.0.1 only. Set `NE_API__PORT` in `.env` for another

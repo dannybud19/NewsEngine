@@ -130,6 +130,25 @@ def test_a_late_answer_does_not_undo_a_newer_one(engine: FakeEngine, open_page: 
     assert pill_state(page) == "missed"
 
 
+def test_a_missed_alert_keeps_its_name_when_something_is_wrong(
+    engine: FakeEngine, open_page: Open
+) -> None:
+    engine.ticker_changes = {s: {"stale": True, "freshness": "stale"} for s in engine.moves}
+    page = open_page(engine, PILL)
+    expect_state(page, "stale")
+    engine.push("alert", engine.alert("MSFT", -6.2, 45))
+    expect_state(page, "missed")
+    page.wait_for_timeout(400)
+    text = page.inner_text("#pill")
+    assert "MSFT" in text and "6.2%" in text and "!" in text
+    assert "prices are old" in str(page.text_content("#pill"))
+    ends = "[...document.querySelectorAll('.end')].map(e => e.scrollWidth - e.clientWidth)"
+    assert page.evaluate(ends) == [0, 0], "nothing is cut"
+    engine.stop()
+    page.wait_for_function("document.querySelector('#pill').textContent.includes('offline')")
+    assert pill_state(page) == "missed" and "MSFT" in page.inner_text("#pill")
+
+
 def test_second_alert_while_open(engine: FakeEngine, open_page: Open) -> None:
     page = open_page(engine, PILL)
     engine.push("alert", engine.alert("AMZN", -4.5, 0.2))

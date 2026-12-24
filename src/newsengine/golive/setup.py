@@ -275,7 +275,8 @@ async def _talk(root: Path, net: Net, offline: bool, shown: Ask) -> int:
         return code
     mac = service.Mac()
     if mac.system != "darwin":
-        print("\nStart it with `make run`, then open http://127.0.0.1:8787/ui/")
+        port = read_settings(None).api.port
+        print(f"\nStart it with `make run`, then open http://127.0.0.1:{port}/ui/")
         return 0
     print("\nNewsEngine can now start by itself, and again at every login.")
     print("This part has not been tried on a real Mac yet.")
