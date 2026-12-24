@@ -233,6 +233,8 @@ def test_digest_shows_what_was_pushed_and_held_back(engine: FakeEngine, open_pag
     page.wait_for_selector("text=You have not missed anything.")
     page.keyboard.press("Escape")
     expect_state(page, "rest")
+    page.keyboard.press("2")
+    page.wait_for_selector("#plot >> text=alert 15:21")  # read, and still on the chart
 
 
 def test_long_digest_marks_only_what_was_seen(engine: FakeEngine, open_page: Open) -> None:

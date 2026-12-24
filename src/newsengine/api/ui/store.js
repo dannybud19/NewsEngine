@@ -191,8 +191,9 @@ const inWindow = (a) => Date.parse(a.created_at) >= awayFrom() || causeFound(a);
 /** @param {Alert} a @param {Alert} b */
 const newestFirst = (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at);
 
-export const pushed = () =>
-  [...state.alerts.values()].filter((a) => a.tier === "interrupt" && inWindow(a)).sort(newestFirst);
+/** Every alert that was pushed today, read or not. */
+export const interrupts = () =>
+  [...state.alerts.values()].filter((a) => a.tier === "interrupt").sort(newestFirst);
 
 /** `/digest` repeats a stock that a group alert already named. @param {any} item @param {Alert} a */
 function toldByGroup(item, a) {
@@ -211,7 +212,7 @@ function toldByGroup(item, a) {
 
 /** The three parts of the digest. */
 export function digestView() {
-  const sent = pushed();
+  const sent = interrupts().filter(inWindow);
   const sentIds = new Set(sent.map((a) => a.id));
   /** @type {Row[]} */
   const rows = state.digest

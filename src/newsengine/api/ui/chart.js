@@ -108,7 +108,7 @@ function drawing(m, /** @type {any} */ tick) {
   parts.push(svg("line", { class: "floor", x1: 0, x2: w, y1: bottom, y2: bottom }));
 
   // Where an alert went out.
-  for (const a of store.pushed()) {
+  for (const a of store.interrupts()) {
     const at = Date.parse(a.created_at);
     if (!t.symbols(a).includes(state.sel) || at < m.first || at > m.end) continue;
     const px = x(at);

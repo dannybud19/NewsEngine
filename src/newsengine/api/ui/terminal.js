@@ -206,7 +206,7 @@ export function drawNews() {
   const news = store.newsFor(state.sel);
   const loaded = Boolean(state.stories[state.sel]);
   const now = store.clock.now();
-  const alerted = new Set(store.pushed().map((a) => a.story_id));
+  const alerted = new Set(store.interrupts().map((a) => a.story_id));
   update(byId("news-title"), "News ", h("b", {}, state.sel), h("span", { class: "n" }, loaded ? String(news.length) : ""));
   update(
     byId("news-list"),
