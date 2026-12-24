@@ -14,6 +14,9 @@
    a gap over ``disagreement_pp`` marks the ticker ``confidence="low"`` [O-26].
 4. Quotes go into the :class:`PriceBook`. If every provider fails, nothing is written: the book
    keeps the last price and its freshness decays to STALE / DEAD, never blank (D-02).
+5. A ticker without a price or a confirmed close also takes them from answers that were
+   refused only for being old: on a first start before the US opens every free source may be
+   old, and its dated close is what the day is measured from [O-39, O-84].
 
 ``reconcile_prev_close(tickers)`` runs once a day: it compares the previous close of two
 sources and the pinned reference; a gap over 0.5% is a warning event and flags the day.
@@ -28,7 +31,7 @@ from typing import Any
 
 from newsengine.clock import Clock
 from newsengine.logging import get_logger
-from newsengine.models import PriceQuote
+from newsengine.models import PriceQuote, Session
 from newsengine.prices.book import PriceBook, pct
 from newsengine.providers.base import Capability, PriceProvider
 from newsengine.reliability.chain import FailoverChain
@@ -118,14 +121,23 @@ class PriceService:
         if self.on_event is not None:
             self.on_event(kind, payload)
 
+    def _use_stale(self, tickers: Sequence[str]) -> None:
+        now = self.clock.now()
+        missing = {t for t in tickers if not self.book.settled(t, now)}
+        for _, exc in self.chain.last_results if missing else []:
+            for q in (exc.data or []) if isinstance(exc, StaleData) else []:
+                if q.ticker in missing:
+                    self.book.offer_stale(q)
+
     # ------------------------------------------------------------ poll
-    async def poll(self, tickers: Sequence[str]) -> list[PriceQuote]:
+    async def poll(self, tickers: Sequence[str], *, cross_check: bool = False) -> list[PriceQuote]:
         self.polls += 1
         op = self._op(tickers)
         try:
             quotes, provider = await self.chain.call(op, Capability.QUOTE)
         except (AllProvidersFailed, Offline) as exc:
             self.last_error = exc
+            self._use_stale(tickers)
             log.warning("price.poll_failed", error=type(exc).__name__, detail=str(exc))
             self._emit("price_poll_failed", error=type(exc).__name__)
             return []
@@ -135,9 +147,11 @@ class PriceService:
                 log.info("price.provider_changed", old=self.last_provider, new=provider)
                 self._emit("price_provider_changed", old=self.last_provider, new=provider)
             self.last_provider = provider
+        self._use_stale(tickers)
         for q in quotes:
             self.book.update(q)
-        if self.cross_check_every > 0 and (self.polls - 1) % self.cross_check_every == 0:
+        due = self.cross_check_every > 0 and (self.polls - 1) % self.cross_check_every == 0
+        if due or cross_check:
             await self._cross_check(tickers, quotes, provider)
         return list(quotes)
 
@@ -149,8 +163,10 @@ class PriceService:
                 self._op(tickers), Capability.QUOTE, n=1, exclude={provider}
             )
         except (AllProvidersFailed, Offline) as exc:
+            self._use_stale(tickers)
             log.info("price.cross_check_skipped", error=type(exc).__name__)
             return
+        self._use_stale(tickers)
         other_quotes, other = answers[0]
         by_ticker = {q.ticker: q for q in other_quotes}
         for q in main:
@@ -158,6 +174,8 @@ class PriceService:
             if o is None:
                 continue
             self.book.observe_reference(o)
+            if self.book.calendar.session_at(q.fetched_at) is Session.CLOSED:
+                continue  # last prints of different moments: nothing to compare
             ref = self.book.state(q.ticker, q.fetched_at).ref_price
             m1 = pct(q.price, ref if ref else (q.prev_close or q.price))
             m2 = pct(o.price, ref if ref else (o.prev_close or o.price))

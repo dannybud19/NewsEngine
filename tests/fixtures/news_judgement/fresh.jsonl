@@ -1,0 +1,72 @@
+{"split": "fresh", "ticker": "NVDA", "type": "gov_action", "interrupt": true, "headline": "Nvidia pauses shipments of older AI chips to China as US scrutiny grows"}
+{"split": "fresh", "ticker": "NVDA", "type": "gov_action", "interrupt": true, "headline": "Washington tightens the screws on Nvidia's China business with fresh chip curbs"}
+{"split": "fresh", "ticker": "NVDA", "type": "gov_action", "interrupt": true, "headline": "Commerce Department tells Nvidia to stop shipping H20 processors to Chinese customers"}
+{"split": "fresh", "ticker": "NVDA", "type": "gov_action", "interrupt": true, "headline": "Beijing's internet regulator orders ByteDance and Alibaba to cancel Nvidia orders"}
+{"split": "fresh", "ticker": "NVDA", "type": "gov_action", "interrupt": true, "headline": "Nvidia gets green light from Trump administration to ship Blackwell chips to China"}
+{"split": "fresh", "ticker": "NVDA", "type": "gov_action", "interrupt": true, "headline": "Chinese customs crack down on Nvidia AI processors at major ports"}
+{"split": "fresh", "ticker": "NVDA", "type": "guidance", "interrupt": true, "headline": "Nvidia's outlook fails to dazzle as growth is seen cooling"}
+{"split": "fresh", "ticker": "NVDA", "type": "guidance", "interrupt": true, "headline": "Nvidia braces for $5.5 billion hit from China restrictions"}
+{"split": "fresh", "ticker": "NVDA", "type": "guidance", "interrupt": true, "headline": "Nvidia tells investors sales growth will stall next quarter"}
+{"split": "fresh", "ticker": "NVDA", "type": "exec_exit", "interrupt": true, "headline": "Nvidia's finance chief Colette Kress to hand over the reins next month"}
+{"split": "fresh", "ticker": "NVDA", "type": "exec_exit", "interrupt": true, "headline": "Jensen Huang calls time on 33-year run at the top of Nvidia"}
+{"split": "fresh", "ticker": "AAPL", "type": "exec_exit", "interrupt": true, "headline": "Apple's Ternus out as chief executive after board clash"}
+{"split": "fresh", "ticker": "AAPL", "type": "exec_exit", "interrupt": true, "headline": "Apple finance boss Parekh is leaving the company"}
+{"split": "fresh", "ticker": "AAPL", "type": "gov_action", "interrupt": true, "headline": "Indonesia keeps newest iPhone off shelves over local content rules"}
+{"split": "fresh", "ticker": "AAPL", "type": "gov_action", "interrupt": true, "headline": "EU slaps 1.8 billion euro penalty on Apple over music streaming apps"}
+{"split": "fresh", "ticker": "AAPL", "type": "gov_action", "interrupt": true, "headline": "Trump hits Apple with 25% levy on iPhones made abroad"}
+{"split": "fresh", "ticker": "AAPL", "type": "guidance", "interrupt": true, "headline": "Apple flags slower iPhone sales this holiday season"}
+{"split": "fresh", "ticker": "AAPL", "type": "guidance", "interrupt": true, "headline": "Apple says memory prices will squeeze margins through spring"}
+{"split": "fresh", "ticker": "AAPL", "type": "guidance", "interrupt": true, "headline": "Apple tempers hopes for December quarter growth"}
+{"split": "fresh", "ticker": "MSFT", "type": "guidance", "interrupt": true, "headline": "Microsoft's cloud forecast underwhelms Wall Street"}
+{"split": "fresh", "ticker": "MSFT", "type": "guidance", "interrupt": true, "headline": "Microsoft sees Azure growth slowing as capacity runs short"}
+{"split": "fresh", "ticker": "MSFT", "type": "guidance", "interrupt": true, "headline": "Microsoft tells Wall Street to expect heavier AI spending next year"}
+{"split": "fresh", "ticker": "MSFT", "type": "exec_exit", "interrupt": true, "headline": "Satya Nadella to give up Microsoft CEO job"}
+{"split": "fresh", "ticker": "MSFT", "type": "exec_exit", "interrupt": true, "headline": "Amy Hood ends 13-year tenure as Microsoft finance chief"}
+{"split": "fresh", "ticker": "MSFT", "type": "gov_action", "interrupt": true, "headline": "UK watchdog forces Microsoft to change cloud licensing terms"}
+{"split": "fresh", "ticker": "MSFT", "type": "gov_action", "interrupt": true, "headline": "China tells state firms to rip out Microsoft software"}
+{"split": "fresh", "ticker": "GOOGL", "type": "gov_action", "interrupt": true, "headline": "Google must share search data with rivals, judge rules"}
+{"split": "fresh", "ticker": "GOOGL", "type": "gov_action", "interrupt": true, "headline": "Brussels hands Google a 2.95 billion euro adtech penalty"}
+{"split": "fresh", "ticker": "GOOGL", "type": "gov_action", "interrupt": true, "headline": "Japan's competition watchdog orders Google to end phone maker deals"}
+{"split": "fresh", "ticker": "GOOGL", "type": "guidance", "interrupt": true, "headline": "Alphabet bumps up spending plans again to $185 billion"}
+{"split": "fresh", "ticker": "GOOGL", "type": "exec_exit", "interrupt": true, "headline": "Sundar Pichai bows out as Alphabet chief"}
+{"split": "fresh", "ticker": "GOOGL", "type": "exec_exit", "interrupt": true, "headline": "Alphabet loses its finance chief to a rival"}
+{"split": "fresh", "ticker": "AMZN", "type": "guidance", "interrupt": true, "headline": "Amazon's profit outlook disappoints as AI costs mount"}
+{"split": "fresh", "ticker": "AMZN", "type": "guidance", "interrupt": true, "headline": "Amazon plans to spend $200 billion this year, spooking investors"}
+{"split": "fresh", "ticker": "AMZN", "type": "exec_exit", "interrupt": true, "headline": "Andy Jassy is out as Amazon CEO"}
+{"split": "fresh", "ticker": "AMZN", "type": "gov_action", "interrupt": true, "headline": "Quebec court forces Amazon to reopen closed warehouses"}
+{"split": "fresh", "ticker": "AMZN", "type": "gov_action", "interrupt": true, "headline": "India raids Amazon warehouses and blocks sale of uncertified goods"}
+{"split": "fresh", "ticker": "AAPL", "type": "takeover_target", "interrupt": true, "headline": "Berkshire Hathaway makes $4 trillion offer for all of Apple"}
+{"split": "fresh", "ticker": "NVDA", "type": "other", "interrupt": false, "headline": "Nvidia's Huang says China will catch up in chips within years"}
+{"split": "fresh", "ticker": "NVDA", "type": "product", "interrupt": false, "headline": "Nvidia halts work on gaming card to focus on data centres"}
+{"split": "fresh", "ticker": "NVDA", "type": "gov_action", "interrupt": false, "headline": "Lawmakers want tougher limits on Nvidia sales to the Gulf"}
+{"split": "fresh", "ticker": "NVDA", "type": "gov_action", "interrupt": false, "headline": "Trump weighs new limits on Nvidia chip sales, sources say"}
+{"split": "fresh", "ticker": "NVDA", "type": "guidance", "interrupt": false, "headline": "Dell sees AI server sales doubling on Nvidia demand"}
+{"split": "fresh", "ticker": "NVDA", "type": "exec_exit", "interrupt": false, "headline": "Nvidia board member to retire at annual meeting"}
+{"split": "fresh", "ticker": "NVDA", "type": "price_explainer", "interrupt": false, "headline": "Why Nvidia stock slumped today"}
+{"split": "fresh", "ticker": "NVDA", "type": "gov_action", "interrupt": false, "headline": "What export curbs would mean for Nvidia"}
+{"split": "fresh", "ticker": "AAPL", "type": "other", "interrupt": false, "headline": "Apple halts sales of older watch models ahead of launch event"}
+{"split": "fresh", "ticker": "AAPL", "type": "exec_exit", "interrupt": false, "headline": "Apple's design chief leaves to join startup"}
+{"split": "fresh", "ticker": "AAPL", "type": "other", "interrupt": false, "headline": "Apple warns users about spyware attacks in 90 countries"}
+{"split": "fresh", "ticker": "AAPL", "type": "guidance", "interrupt": false, "headline": "Qorvo sinks after warning of weaker orders from Apple"}
+{"split": "fresh", "ticker": "AAPL", "type": "exec_exit", "interrupt": false, "headline": "Who could replace the Apple CEO? Five names to watch"}
+{"split": "fresh", "ticker": "AAPL", "type": "gov_action", "interrupt": false, "headline": "EU threatens Apple with more penalties over App Store"}
+{"split": "fresh", "ticker": "MSFT", "type": "exec_exit", "interrupt": false, "headline": "Microsoft gaming boss Phil Spencer retires"}
+{"split": "fresh", "ticker": "MSFT", "type": "other", "interrupt": false, "headline": "Microsoft to stop supporting older Office versions"}
+{"split": "fresh", "ticker": "MSFT", "type": "security_incident", "interrupt": false, "headline": "Microsoft outage knocks Teams and Outlook offline"}
+{"split": "fresh", "ticker": "MSFT", "type": "gov_action", "interrupt": false, "headline": "Microsoft wins approval to build data centre in Wales"}
+{"split": "fresh", "ticker": "MSFT", "type": "guidance", "interrupt": false, "headline": "Analysts see Microsoft cloud growth cooling"}
+{"split": "fresh", "ticker": "MSFT", "type": "guidance", "interrupt": false, "headline": "SAP trims cloud outlook, citing competition from Microsoft"}
+{"split": "fresh", "ticker": "GOOGL", "type": "major_legal", "interrupt": false, "headline": "Google faces new lawsuit from Texas over ad practices"}
+{"split": "fresh", "ticker": "GOOGL", "type": "gov_action", "interrupt": false, "headline": "Regulator considers forcing Google to sell Chrome"}
+{"split": "fresh", "ticker": "GOOGL", "type": "exec_exit", "interrupt": false, "headline": "Google AI researcher quits to found robotics company"}
+{"split": "fresh", "ticker": "GOOGL", "type": "other", "interrupt": false, "headline": "Google tells staff to return to the office or leave"}
+{"split": "fresh", "ticker": "GOOGL", "type": "gov_action", "interrupt": false, "headline": "Google bans apps that track users' location in secret"}
+{"split": "fresh", "ticker": "GOOGL", "type": "ma_acquirer", "interrupt": false, "headline": "Google closes $32 billion purchase of cloud security firm Wiz"}
+{"split": "fresh", "ticker": "AMZN", "type": "other", "interrupt": false, "headline": "Amazon to cut 14,000 corporate jobs"}
+{"split": "fresh", "ticker": "AMZN", "type": "exec_exit", "interrupt": false, "headline": "Amazon's devices boss to leave at year end"}
+{"split": "fresh", "ticker": "AMZN", "type": "other", "interrupt": false, "headline": "Amazon stops drone deliveries in Italy"}
+{"split": "fresh", "ticker": "AMZN", "type": "guidance", "interrupt": false, "headline": "Etsy forecasts weak holiday sales as Amazon expands discounts"}
+{"split": "fresh", "ticker": "AMZN", "type": "earnings", "interrupt": false, "headline": "Amazon revenue climbs 13% as cloud unit accelerates"}
+{"split": "fresh", "ticker": "AMZN", "type": "gov_action", "interrupt": false, "headline": "Senators press Amazon over warehouse injuries"}
+{"split": "fresh", "ticker": "NVDA", "type": "exec_exit", "interrupt": false, "headline": "Nvidia CEO sells $40 million of shares under trading plan"}
+{"split": "fresh", "ticker": "AAPL", "type": "exec_exit", "interrupt": false, "headline": "Apple says Ternus has no plans to step aside"}

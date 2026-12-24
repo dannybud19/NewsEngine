@@ -7,6 +7,7 @@ soon as it is given, so stopping halfway keeps what is done. Enter keeps what is
 from __future__ import annotations
 
 import getpass
+import os
 import signal
 import sys
 import termios
@@ -15,6 +16,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 from pydantic import ValidationError
@@ -99,7 +101,15 @@ def silent_terminal() -> Iterator[Callable[[bool], None]]:
             mode[3] = mode[3] | termios.ECHO if on else mode[3] & ~termios.ECHO
             termios.tcsetattr(fd, termios.TCSAFLUSH, mode)
 
-    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    def stop(signum: int, frame: FrameType | None) -> None:
+        # Not a KeyboardInterrupt: Python drops one that is raised inside its own clean-up code,
+        # and the first Ctrl-C with it. Nothing is half done: ``.env`` is replaced in one step.
+        if old is not None:
+            termios.tcsetattr(fd, termios.TCSANOW, old)
+        os.write(2, b"\nstopped\n")
+        os._exit(130)
+
+    before = signal.signal(signal.SIGINT, stop)
     try:
         echo(False)
         yield echo
@@ -275,7 +285,8 @@ async def _talk(root: Path, net: Net, offline: bool, shown: Ask) -> int:
         return code
     mac = service.Mac()
     if mac.system != "darwin":
-        print("\nStart it with `make run`, then open http://127.0.0.1:8787/ui/")
+        port = read_settings(None).api.port
+        print(f"\nStart it with `make run`, then open http://127.0.0.1:{port}/ui/")
         return 0
     print("\nNewsEngine can now start by itself, and again at every login.")
     print("This part has not been tried on a real Mac yet.")

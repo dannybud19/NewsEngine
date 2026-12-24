@@ -63,11 +63,13 @@ class BudgetGuard:
         cfg: SummariserSettings,
         *,
         keep_days: int = KEEP_DAYS,
+        prefix: str = _PREFIX,
     ) -> None:
         self._db = localdb
         self._clock = clock
         self.cfg = cfg
         self.keep_days = keep_days
+        self._prefix = prefix  # own daily counts; the month is one sum for all of them
         self._lock = threading.Lock()
         self._pruned_on: str | None = None
 
@@ -78,12 +80,15 @@ class BudgetGuard:
     def _month(self) -> str:
         return self._clock.now().strftime("%Y-%m")
 
+    def _key(self, key: str) -> str:
+        return f"{_PREFIX if key.startswith('usd_month:') else self._prefix}:{key}"
+
     def _get(self, key: str) -> float:
-        v = self._db.kv_get(f"{_PREFIX}:{key}")
+        v = self._db.kv_get(self._key(key))
         return float(v) if v is not None else 0.0
 
     def _add(self, key: str, amount: float) -> None:
-        self._db.kv_set(f"{_PREFIX}:{key}", repr(max(0.0, self._get(key) + amount)))
+        self._db.kv_set(self._key(key), repr(max(0.0, self._get(key) + amount)))
 
     # ------------------------------------------------------------ reads
     def calls_today(self) -> int:
@@ -193,10 +198,10 @@ class BudgetGuard:
         Returns the number of keys removed."""
         cutoff = self._clock.now().date() - timedelta(days=self.keep_days)
         cutoff_month = cutoff.strftime("%Y-%m")
-        rows = self._db.fetch_sync("SELECT k FROM kv WHERE k LIKE ?", (f"{_PREFIX}:%",))
+        rows = self._db.fetch_sync("SELECT k FROM kv WHERE k LIKE ?", (f"{self._prefix}:%",))
         removed = 0
         for (key,) in rows:
-            parts = str(key)[len(_PREFIX) + 1 :].split(":")
+            parts = str(key)[len(self._prefix) + 1 :].split(":")
             stamp = parts[1] if len(parts) > 1 else ""
             try:
                 old = (

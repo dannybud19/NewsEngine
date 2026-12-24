@@ -135,8 +135,8 @@ def create_app(
         title="NewsEngine",
         version=__version__,
         lifespan=lifespan,
-        docs_url="/docs",
-        redoc_url=None,
+        # No /docs or /redoc: they load a script from a public site. Nothing reads the schema.
+        openapi_url=None,
     )
     app.add_middleware(StreamDisconnectMiddleware)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(ALLOWED_HOSTS), www_redirect=False)

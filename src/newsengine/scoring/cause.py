@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Final, Protocol
 
+from newsengine.classify.rules import DOUBT_FLAGS, QUESTIONED_FLAG
 from newsengine.models import Cause, Corroboration
 from newsengine.taxonomy import SPEC, EventType
 
@@ -34,7 +35,8 @@ NAMED_TYPES: Final = frozenset(
     }
 )
 NEVER_QUOTED: Final = frozenset({_E.OPINION, _E.PRICE_EXPLAINER, _E.INSIDER})
-DOUBT_FLAGS: Final = frozenset({"denial", "about_other"})
+# Claude's doubt counts like the rules' own [O-96]
+_DOUBT: Final = DOUBT_FLAGS | {QUESTIONED_FLAG}
 _GRADE_RANK: Final = {Cause.NONE: 0, Cause.POSSIBLE: 1, Cause.LIKELY: 2}
 
 
@@ -52,9 +54,10 @@ class Gradable(Protocol):
 def grade(story: Gradable) -> Cause:
     if story.event_type not in NAMED_TYPES:
         return Cause.NONE
-    # a denial, or news that may be another company's [O-83]: at most possible, however many
-    # newsrooms carry it. getattr: ``Story.flags`` comes with package P1
-    doubt = bool(DOUBT_FLAGS.intersection(getattr(story, "flags", ())))
+    # a denial, news that may be another company's, or wording the rules are not sure of
+    # [O-83]: at most possible, however many newsrooms carry it. getattr: the API's view of a
+    # story has no flags
+    doubt = bool(_DOUBT.intersection(getattr(story, "flags", ())))
     if story.corroboration is Corroboration.CONFIRMED and not doubt:
         return Cause.LIKELY
     return Cause.POSSIBLE
@@ -65,6 +68,12 @@ def quotable(story: Gradable) -> bool:
     return story.event_type not in NEVER_QUOTED
 
 
-def cause_order(story: Gradable) -> tuple[int, int, datetime]:
-    """Sort key, best last: the grade, then how severe the type is, then the newest."""
-    return _GRADE_RANK[grade(story)], SPEC[story.event_type].severity, story.last_seen
+def better(new: Cause | None, old: Cause | None) -> bool:
+    return _GRADE_RANK[new or Cause.NONE] > _GRADE_RANK[old or Cause.NONE]
+
+
+def cause_order(story: Gradable, *, rejected: bool = False) -> tuple[int, int, datetime]:
+    """Sort key, best last: the grade, then how severe the type is, then the newest.
+    ``rejected``: Claude read the story and found no catalyst in it."""
+    rank = 0 if rejected else _GRADE_RANK[grade(story)]
+    return rank, SPEC[story.event_type].severity, story.last_seen

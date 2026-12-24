@@ -300,3 +300,93 @@ async def test_full_disk_for_the_call_counter_does_not_stop_prices() -> None:
     assert eng.quotas["finnhub"].used > 0  # still counted, in memory
     assert all(s.consecutive_failures == 0 for s in eng.price_chain.status())
     await eng.stop()
+
+
+# ---------------------------------------------------------------- a CEO exit over the weekend
+FRI, SAT, SUN, MON = (2026, 12, 18), (2026, 12, 19), (2026, 12, 20), (2026, 12, 21)
+
+
+class WeekendMarket(FakeMarket):
+    """A CEO exit in two big newsrooms. ``asleep``: the lid is shut while the first news
+    request after ``shut`` is on its way. ``no_bars``: nobody has the price history."""
+
+    def __init__(self, clock: FakeClock, at: datetime) -> None:
+        super().__init__(clock)
+        self.shut: datetime | None = None
+        self.opens: datetime | None = None
+        self.no_bars = False
+        for k, (outlet, title) in enumerate(
+            (
+                ("Reuters", "Apple CEO Tim Cook to step down in January"),
+                ("Bloomberg", "Tim Cook steps down as Apple CEO"),
+            )
+        ):
+            url = f"https://www.{outlet.lower()}.com/{k}"
+            self.add_news(FakeNews("AAPL", at + timedelta(minutes=k), title, url, outlet))
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        now = self.clock.now()
+        path = request.url.path
+        if self.no_bars and path.endswith("/bars"):
+            return httpx.Response(500)
+        if self.shut and self.opens and now >= self.shut and path.endswith("/company-news"):
+            self.shut = None
+            assert isinstance(self.clock, FakeClock)
+            self.clock.advance((self.opens - now).total_seconds(), sleep_gap=True)
+            raise httpx.ReadTimeout("dead connection", request=request)  # and it is retried
+        return super().handle(request)
+
+
+async def _told(eng: Any) -> tuple[int, int]:
+    """(pushes, digest items) about Apple."""
+    digests = await bus_events(eng, "digest")
+    items = [i for d in digests for i in d.payload["items"] if i["ticker"] == "AAPL"]
+    return len(await bus_events(eng, "alert")), len(items)
+
+
+async def test_weekend_news_is_told_when_no_close_is_known_yet() -> None:
+    """Friday's close was missed and the price history does not answer: on Monday there is no
+    close to measure from until the first quote. The story is a day old, so the sweeper closes
+    it before that quote."""
+    clock = FakeClock(et(*FRI, 11, 0))
+    market = WeekendMarket(clock, et(*SUN, 2, 50))
+    market.no_bars = True
+    eng = make_engine(clock, market)
+    await eng.start()
+    await clock.run_until(et(*FRI, 12, 30))
+    wake = et(*MON, 3, 50)  # 08:50 UK
+    clock.advance((wake - clock.now()).total_seconds(), sleep_gap=True)
+    await clock.run_until(wake + timedelta(hours=2))
+    assert await _told(eng) == (0, 1)
+    await eng.stop()
+
+
+@pytest.mark.parametrize("opens", [et(*MON, 3, 50), et(*MON, 4, 20)])
+async def test_a_news_poll_that_slept_with_the_laptop_never_pushes(opens: datetime) -> None:
+    clock = FakeClock(et(*FRI, 11, 0))
+    market = WeekendMarket(clock, et(*SAT, 9, 0))
+    market.shut, market.opens = et(*FRI, 12, 30), opens
+    eng = make_engine(clock, market)
+    await eng.start()
+    await clock.run_until(et(*FRI, 12, 40))  # the lid shuts inside this stretch
+    assert market.shut is None
+    await clock.run_until(opens + timedelta(hours=2))
+    assert await _told(eng) == (0, 1)
+    await eng.stop()
+
+
+async def test_a_digest_check_before_the_catch_up_does_not_hide_saturday() -> None:
+    """The lid opens after 09:00 UK and the digest loop gets there before the catch-up: it
+    finds nothing and moves the digest marker to now. Saturday is still told."""
+    clock = FakeClock(et(*FRI, 11, 0))
+    market = WeekendMarket(clock, et(*SAT, 9, 0))
+    del market.news[1]  # one newsroom: a digest story, which nothing pushes later
+    eng = make_engine(clock, market)
+    await eng.start()
+    await clock.run_until(et(*FRI, 12, 30))
+    wake = et(*MON, 4, 20)  # 09:20 UK
+    clock.advance((wake - clock.now()).total_seconds(), sleep_gap=True)
+    assert await eng.digest_if_due(clock.now()) is None
+    await clock.run_until(wake + timedelta(hours=2))
+    assert await _told(eng) == (0, 1)
+    await eng.stop()

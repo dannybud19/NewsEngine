@@ -35,7 +35,7 @@ import asyncio
 import dataclasses
 import re
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -46,6 +46,9 @@ from newsengine.classify.rules import (
     ABOUT_OTHER_FLAG,
     DENIAL_FLAG,
     DOUBT_FLAGS,
+    OWN_FEED_FLAG,
+    QUESTIONED_FLAG,
+    RAISED_FLAG,
     RUMOUR_FLAG,
     UNSURE_FLAG,
     Classification,
@@ -97,6 +100,10 @@ _COMMON_CAPS = frozenset(
 )  # fmt: skip
 
 
+# (article, ticker, what the rules say) -> what counts
+Refine = Callable[[Article, str, Classification], Classification]
+
+
 @dataclass(frozen=True, slots=True)
 class StoryUpdate:
     """One story touched by one ``ingest`` batch: the input to scoring (P6b)."""
@@ -145,6 +152,7 @@ class Clusterer:
         *,
         aliases: Mapping[str, Sequence[str]] | None = None,
         executives: Mapping[str, Sequence[str]] | None = None,
+        refine: Refine | None = None,
     ) -> None:
         self.store = store
         self.embedder = embedder
@@ -152,6 +160,7 @@ class Clusterer:
         self.clock = clock
         self.aliases = {k.upper(): list(v) for k, v in (aliases or {}).items()}
         self.executives = {k.upper(): list(v) for k, v in (executives or {}).items()}
+        self.refine = refine  # the second opinion, when it is on [O-96]
         self._stories: dict[str, _Live] = {}
         self._by_ticker: dict[str, list[str]] = {}
         self._articles: dict[str, Article] = {}
@@ -254,6 +263,39 @@ class Clusterer:
             self._join(lv, a, touched, layer="enrich")
             await self.store.upsert_article(a)
         return await self._finish(touched)
+
+    def members(self, story_id: str) -> list[Article]:
+        """The loaded articles of a story, its headline first."""
+        lv = self._stories.get(story_id)
+        if lv is None:
+            return []
+        found = [self._articles[i] for i in lv.story.article_ids if i in self._articles]
+        return sorted(found, key=lambda m: self._headline_rank(m, lv.story))
+
+    async def reconsider(self, story_id: str) -> list[StoryUpdate]:
+        """A second opinion on the story has arrived [O-96]: take the better type, then join
+        the live story about the same event, so that two newsrooms can confirm each other."""
+        lv = self._stories.get(story_id)
+        if lv is None or lv.story.status is not StoryStatus.OPEN:
+            return []
+        s, members, touched = lv.story, self.members(story_id), dict[str, _Touched]()
+        self._touch(lv, touched)
+        for a in members:
+            self._classify(a)
+        raised = [a for a in members if self._class[(a.id, s.ticker)].raised]
+        if raised:
+            others = [o for o in self._ticker_stories(s.ticker) if o is not lv]
+            target = self._type_match(raised[0], s.ticker, others)
+            if target is not None:
+                for a in members:
+                    self._join(target, a, touched, layer="second_opinion")
+                    await self.store.upsert_article(a)
+                # empty, so that no later copy finds this story instead
+                s.status, s.article_ids = StoryStatus.CLOSED, []
+            else:
+                s.event_type = self._type(raised[0].id, s.ticker) or s.event_type
+        self._rebuild(lv)
+        return [u for u in await self._finish(touched) if u.changed_fields]
 
     async def set_first_seen_price(self, story_id: str, price: float | None) -> Story | None:
         """Set ``first_seen_price`` on a live story (the engine resolves it from the price
@@ -380,6 +422,8 @@ class Clusterer:
             )
             for t in tickers
         }
+        if self.refine is not None:
+            per = {t: self.refine(a, t, ct) for t, ct in per.items()}
         for t, ct in per.items():
             self._class[(a.id, t)] = ct
         if a.event_type is not None and a.source_kind is not SourceKind.FILING:
@@ -744,12 +788,20 @@ class Clusterer:
         s.has_primary_source = count.has_primary_source
         s.corroboration = corroboration(count)
         same = [
-            m.type_confidence
+            c
             for m in members
-            if m.type_confidence is not None and self._type(m.id, s.ticker) is s.event_type
+            if (c := self._confidence(m, s.ticker)) is not None
+            and self._type(m.id, s.ticker) is s.event_type
         ]
         s.confidence = max(same) if same else None
         s.flags = self._story_doubts(s, members)
+        if RAISED_FLAG in s.flags and OWN_FEED_FLAG not in s.flags and count.tier1_total < 2:
+            # a press-release wire does not confirm a type that only Claude gave [O-96]
+            s.corroboration = corroboration(dataclasses.replace(count, has_primary_source=False))
+
+    def _confidence(self, a: Article, ticker: str) -> float | None:
+        c = self._class.get((a.id, ticker))
+        return c.confidence if c is not None and c.raised else a.type_confidence
 
     def _story_doubts(self, s: Story, members: Sequence[Article]) -> list[str]:
         """What the articles of the story's own type leave in doubt. One denial is enough;
@@ -766,6 +818,18 @@ class Clusterer:
             out.append(ABOUT_OTHER_FLAG)
         elif own and all(d & {ABOUT_OTHER_FLAG, UNSURE_FLAG} for d in own):
             out.append(UNSURE_FLAG)
+        if self.refine is not None:
+            judged = [
+                self._class.get((m.id, s.ticker))
+                for m in members
+                if self._type(m.id, s.ticker) is s.event_type
+            ]
+            if judged and all(c is not None and c.raised for c in judged):
+                out.append(RAISED_FLAG)
+                if any(c is not None and c.own_feed for c in judged):
+                    out.append(OWN_FEED_FLAG)
+            if judged and all(c is not None and c.questioned for c in judged):
+                out.append(QUESTIONED_FLAG)
         return out
 
     def _headline_rank(self, m: Article, s: Story) -> tuple[int, int, int, datetime, str]:

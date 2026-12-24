@@ -99,11 +99,11 @@ from newsengine.recording.replay import ReplayTransport
 from newsengine.reliability.netgate import NetworkGate
 from newsengine.scheduling import Cadence
 from newsengine.scoring.candidates import AlertCandidate
-from newsengine.scoring.cause import NAMED_TYPES
+from newsengine.scoring.cause import NAMED_TYPES, grade
 from newsengine.scoring.decide import Decider
 from newsengine.scoring.enrich import EnrichmentTrigger
-from newsengine.scoring.gates import UNRECONCILED_ARM_BASE, AlertGates, GateResult
-from newsengine.scoring.score import judge
+from newsengine.scoring.gates import CAUSE_WINDOW, UNRECONCILED_ARM_BASE, AlertGates, GateResult
+from newsengine.scoring.score import judge, move_since_news
 from newsengine.scoring.split_guard import SplitGuard
 from newsengine.store.base import Store
 from newsengine.store.durable import DurableStore
@@ -112,12 +112,14 @@ from newsengine.store.local import LocalStore
 from newsengine.store.memory import InMemoryStore
 from newsengine.store.snapshot import SNAPSHOT_FILE, Snapshot
 from newsengine.summarise.base import Summariser
+from newsengine.summarise.second_opinion import Ask, SecondOpinion
 from newsengine.summarise.service import SummaryService, build_summary_service
 from newsengine.wording import (
     CLOSE_NOT_CONFIRMED,
     NO_LIVE_PRICE,
     NO_PRICE_YET,
     STEP_HELD,
+    confirmed_text,
     on_hold_text,
 )
 
@@ -137,6 +139,10 @@ CATCHUP_MAX_BACKOFF_S = 300.0
 # then resumes and the gap is retried in the background [D-02, O-07]
 CATCHUP_BLOCK_S = 120.0
 CATCHUP_BLOCK_FAILURES = 3
+# With the market closed prices are read once after a start or a sleep this long, and then
+# again only while a price or a confirmed close is missing.
+CLOSED_READ_GAP_S = 3600.0
+CLOSED_READ_RETRY = timedelta(minutes=5)
 SWEEP_EVERY = timedelta(minutes=10)
 SUMMARY_SWEEP_EVERY = timedelta(seconds=60)
 SUMMARY_SWEEP_LOOKBACK = timedelta(hours=2)
@@ -188,6 +194,7 @@ class Engine:
         summary_service: SummaryService,
         embedder: Embedder,
         snapshot: Snapshot | None,
+        second_opinion: SecondOpinion | None = None,
         prune_recordings: bool = False,
         heartbeat_tick: float = 5.0,
         heartbeat_gap: float = 30.0,
@@ -274,7 +281,13 @@ class Engine:
             clock,
             aliases=aliases,
             executives={t.symbol: t.executives for t in settings.tickers},
+            refine=second_opinion.refine if second_opinion is not None else None,
         )
+        self.second_opinion = second_opinion
+        if second_opinion is not None:
+            second_opinion.on_answer = lambda story_id, ticker: self._spawn(
+                self._on_second_opinion(story_id, ticker)
+            )
 
         # ---- decisions [O-38, O-40, O-41]
         split = SplitGuard(settings)
@@ -349,6 +362,8 @@ class Engine:
         self._summary_tried: dict[str, datetime] = {}  # alert id -> last sweeper attempt
         self.started_at: datetime | None = None
         self.last_price_poll: datetime | None = None
+        self._closed_read = True  # read the prices once even if the market is closed
+        self._closed_read_at: datetime | None = None  # not before this
         self.last_digest_at: datetime | None = None
         self.last_backfill: BackfillReport | None = None
         self.running = False
@@ -372,6 +387,7 @@ class Engine:
         state_dir: str | Path | None = None,
         record: bool | None = None,
         heartbeat_tick: float = 5.0,
+        second_opinion_client: object | None = None,
     ) -> Engine:
         """Wire the engine. ``state_dir`` enables the snapshot and the durable SQLite event
         log (serve mode); without it everything stays in memory (tests, replay).
@@ -402,6 +418,9 @@ class Engine:
             event_log=log_,
             providers=provs,
             summary_service=service,
+            second_opinion=SecondOpinion(settings, clock, db, client=second_opinion_client)
+            if settings.second_opinion.enabled
+            else None,
             embedder=embedder or make_embedder(settings.clustering),
             # Serve mode owns prior recordings even when recording is now off.
             # Demo and replay must never prune the live directory.
@@ -622,7 +641,7 @@ class Engine:
         news_waits = False
         for sym in self.symbols:
             st = self.book.state(sym, now)
-            news_waits |= st.price is None or st.ref_price is None
+            news_waits |= st.price is None
             if st.price is None:
                 why[sym] = NO_PRICE_YET
             elif st.ref_price is None or st.ref_provisional:
@@ -750,6 +769,8 @@ class Engine:
         except Exception as exc:  # shutdown must finish
             log.warning("store.close_failed", error=type(exc).__name__)
         await self.summary_service.aclose()
+        if self.second_opinion is not None:
+            await self.second_opinion.aclose()
         await self.providers.aclose()
         self.localdb.close()
         log.info("engine.stopped")
@@ -904,6 +925,7 @@ class Engine:
     # ================================================================ wake and catch-up
     def _request_catch_up(self, req: CatchUp) -> None:
         """A pending catch-up is kept (its gap starts at the same price watermark)."""
+        self._closed_read |= req.gap_s >= CLOSED_READ_GAP_S
         if self._catchup is None:
             self._catchup = req
             self._catchup_retry_at = None
@@ -940,11 +962,17 @@ class Engine:
         report = None
         gap = self._catchup_gap
         since = self.last_price_poll if gap is None else gap[0]
+        if since is None and req.reason is not DigestReason.RESTART:
+            since = self.started_at  # no price so far: the news of the gap is still wanted
         try:
             if gap is not None:
                 report = await self.backfiller.run(gap[0], gap[1], detached=True)
                 self.last_backfill = report
             elif since is not None and now - since > self.backfill_min_gap:
+                if all(self.book.state(s, now).price is None for s in self.symbols):
+                    # never had a price (no internet so far): a digest row needs one
+                    async with self.netgate.cycle():
+                        await self.price_poller.read(now, cross_check=True)
                 report = await self.backfiller.run(since, now)
                 self.last_backfill = report
             # the digest goes out before live polling judges the current state, so a
@@ -1051,17 +1079,32 @@ class Engine:
                 now = self.clock.now()
                 if not pending and self.price_poller.due_now(now):
                     await self.poll_prices(now)
+                elif not pending and self._closed_read_due(now):
+                    quotes = await self.poll_prices(now, closed=True)
+                    self._closed_read = not quotes
+                    self._closed_read_at = now + CLOSED_READ_RETRY
             if pending:  # no live poll may jump the gap before it is backfilled
                 await self._wait_catch_up()
                 continue
             now = self.clock.now()
-            await self._nap_until(max(self.price_poller.next_due(now), now + MIN_NAP))
+            nxt = self.price_poller.next_due(now)
+            if not self.price_poller.due_now(now):  # a wake or a new day may need a read
+                nxt = min(nxt, now + CLOSED_READ_RETRY)
+            await self._nap_until(max(nxt, now + MIN_NAP))
 
-    async def poll_prices(self, now: datetime | None = None) -> list[Any]:
+    def _closed_read_due(self, now: datetime) -> bool:
+        if self._closed_read_at is not None and now < self._closed_read_at:
+            return False
+        return self._closed_read or not all(self.book.settled(s, now) for s in self.symbols)
+
+    async def poll_prices(self, now: datetime | None = None, *, closed: bool = False) -> list[Any]:
         """One price poll (one network-gate cycle), then evaluation of every ticker."""
         now = now or self.clock.now()
         async with self.netgate.cycle():
-            quotes = await self.price_poller.tick(now)
+            if closed:
+                quotes = await self.price_poller.read(now, cross_check=True)
+            else:
+                quotes = await self.price_poller.tick(now)
         if quotes:
             self.last_price_poll = now
             await self.store.set_ingest_state(
@@ -1082,6 +1125,8 @@ class Engine:
         for sym in self.symbols:
             await self.gates.observe_persist(sym, self._states[sym], now, self.store)
         self._observe_initial_moves()
+        for sym in self.symbols:
+            self._ask_second_opinion(sym, now)
         for sym in self.symbols:
             await self.evaluate(sym, now)
         if not self._unreconciled and self.gates.release_answered_holds():
@@ -1166,8 +1211,14 @@ class Engine:
                             async with self.netgate.cycle():
                                 articles, rejects = await self.news_poller.poll(now)
                             gap, articles = self.news_poller.split_gap(articles)
-                            await self.backfiller.late_news(gap, now)
-                            await self.on_news(articles, now)
+                            await self.heartbeat.check()
+                            if self.catch_up_blocking:
+                                # the laptop slept during this poll: what it brought is news
+                                # from the gap, for the digest of the catch-up that is next
+                                await self.backfiller.gap_news([*gap, *articles], self.clock.now())
+                            else:
+                                await self.backfiller.late_news(gap, now)
+                                await self.on_news(articles, now)
                     if self.enrichment is not None:
                         self.enrichment.schedule_rechecks(now)
                 finally:
@@ -1195,6 +1246,9 @@ class Engine:
         now = now or self.clock.now()
         updates = await self.clusterer.ingest(articles)
         out: list[GateResult] = []
+        if not is_backfill:  # all questions leave together, so their waits do not add up
+            for sym in sorted({u.story.ticker for u in updates} & set(self.symbols)):
+                self._ask_second_opinion(sym, now)
         for sym in sorted({u.story.ticker for u in updates}):
             if sym in self.symbols:
                 out += await self.evaluate(sym, now, is_backfill=is_backfill, divert=divert)
@@ -1205,6 +1259,38 @@ class Engine:
             updates = await self.clusterer.attach(story.id, articles)
             if updates:
                 await self.evaluate(story.ticker, self.clock.now())
+
+    # ================================================================ second opinion [O-96]
+    def _ask_second_opinion(self, ticker: str, now: datetime) -> list[Ask]:
+        """Ask Claude about this ticker's unclear stories. Returns the questions an interrupt
+        at a flat price has to wait for; the others land in ``_on_second_opinion``."""
+        if self.second_opinion is None:
+            return []
+        ps = self.book.state(ticker, now)
+        stories = self.clusterer.stories(ticker)
+        waits = []
+        for s in stories:
+            if s.status is not StoryStatus.OPEN:
+                continue
+            moved = None if ps.freshness is Freshness.DEAD else move_since_news(s, ps.price)
+            urgent = (
+                self.settings.alerts.critical_news_interrupts
+                and judge(s, self.settings, stories).critical
+                and abs(moved or 0.0) < self.settings.price.early_bar_pct
+                and not any(
+                    a.story_id == s.id and a.tier is Tier.INTERRUPT
+                    for a in self.gates.story_alerts.values()
+                )
+            )
+            ask = self.second_opinion.ask(s, self.clusterer.members(s.id), urgent=urgent)
+            if ask is not None and urgent:
+                waits.append(ask)
+        return waits
+
+    async def _on_second_opinion(self, story_id: str, ticker: str) -> None:
+        async with self._lock:
+            if await self.clusterer.reconsider(story_id):
+                await self.evaluate(ticker, self.clock.now())
 
     # ================================================================ evaluate
     async def _fill_first_seen(self, stories: Sequence[Story]) -> None:
@@ -1234,6 +1320,12 @@ class Engine:
         now = now or self.clock.now()
         self._recover_groups()
         ticker = ticker.upper()
+        if self.second_opinion is not None and not is_backfill:
+            waits = self._ask_second_opinion(ticker, now)
+            await self.second_opinion.wait(waits)
+            for ask in waits:
+                if ask.answered:
+                    await self.clusterer.reconsider(ask.story_id)
         ps = self.book.state(ticker, now)
         self._states[ticker] = ps
         stories = self.clusterer.stories(ticker)
@@ -1241,7 +1333,8 @@ class Engine:
         await self._fill_first_seen(open_)
         by_id = {s.id: s for s in stories}
         out: list[GateResult] = []
-        for c in self.decider.evaluate(ticker, now, ps, stories):
+        not_cause = self._rejected_causes(ticker)
+        for c in self.decider.evaluate(ticker, now, ps, stories, not_cause=not_cause):
             held = self.gates.standing_level(ticker, "up" if (c.move_day or 0) > 0 else "down")
             if (
                 held
@@ -1259,10 +1352,43 @@ class Engine:
             if divert is not None and divert(c):
                 continue
             out.append(await self.submit(c, now, by_id.get(c.story_id or "")))
+        await self._confirm_causes(open_, now)
         if self.enrichment is not None and not is_backfill:
             for s in open_:
                 self.enrichment.submit(s, judge(s, self.settings, stories).n, ps)
         return out
+
+    async def _confirm_causes(self, stories: Sequence[Story], now: datetime) -> None:
+        """The story a price step names was confirmed since: "Possible cause (1 outlet)" is no
+        longer true. A new label on the same alert, once, never a push [O-97]. It does not
+        wait for the next step: the price may have come back in the meantime."""
+        sure = {s.id: s for s in stories if grade(s) is Cause.LIKELY}
+        for row in list(self.gates.story_alerts.values()):
+            story = sure.get(row.story_id or "")
+            if (
+                story is None
+                or row.cause is not Cause.POSSIBLE
+                or row.ladder_level is None
+                or now - row.created_at > CAUSE_WINDOW
+            ):
+                continue
+            row = self.gates.alerts.get(row.id, row)
+            row.cause, row.reason = Cause.LIKELY, confirmed_text(row.reason)
+            row.corroboration, row.updated_at = story.corroboration, now
+            self.gates.story_alerts[row.id] = row
+            await self._updated(row)
+
+    def _rejected_causes(self, ticker: str) -> set[str]:
+        """Stories Claude read for a price step and found no catalyst in: another story may
+        take their place [O-81]."""
+        return {
+            a.story_id
+            for a in self.gates.story_alerts.values()
+            if a.story_id is not None
+            and ticker in a.tickers
+            and a.ladder_level is not None
+            and a.reason_status is ReasonStatus.NO_CATALYST
+        }
 
     async def submit(
         self, c: AlertCandidate, now: datetime, story: Story | None = None
@@ -1276,7 +1402,7 @@ class Engine:
         if res.action == "new":
             await self._on_new(res.alert, c, story, now)
         elif res.action == "update":
-            await self._on_update(res.alert, c, story, now)
+            await self._on_update(res.alert, c, story, now, res.cause_changed)
         return res
 
     async def _articles_for(self, story: Story) -> list[Article]:
@@ -1348,6 +1474,14 @@ class Engine:
         self, alert: Alert, c: AlertCandidate, story: Story | None, now: datetime
     ) -> None:
         composed = await self._compose(alert, c, story, now)
+        named = next(
+            (s for s in self.clusterer.stories(c.ticker) if s.id == c.cause_story_id), None
+        )
+        if story is None and named is not None and alert.kind is AlertKind.PRICE_ONLY:
+            # a 2.5% digest row names the open story in the same words, and does not own it:
+            # the story keeps its own alert, and the link is there
+            alert.reason, alert.reason_status = named.headline, ReasonStatus.UNSUMMARISED
+            name_cause(alert, named, now)
         alert.updated_at = now
         await self._write(alert)
         self._fingerprints[alert.id] = _fingerprint(alert)
@@ -1372,20 +1506,28 @@ class Engine:
             return
         # A deferred upgrade may have replaced the row while the summary was in flight.
         alert = self.gates.alerts.get(alert.id, alert)
+        if alert.story_id != story.id:
+            return  # a better cause replaced this one while Claude was reading [O-81]
+        # as the story is now: it may have been confirmed since
+        live = self.clusterer.stories(story.ticker)
+        story = next((s for s in live if s.id == story.id), story)
         alert.reason, alert.reason_status = patched.reason, patched.reason_status
         alert.updated_at = self.clock.now()
         name_cause(alert, story, alert.updated_at)
         await self._updated(alert)
 
     async def _on_update(
-        self, alert: Alert, c: AlertCandidate, story: Story | None, now: datetime
+        self,
+        alert: Alert,
+        c: AlertCandidate,
+        story: Story | None,
+        now: datetime,
+        cause_changed: bool = False,
     ) -> None:
-        if (
-            story is not None
-            and alert.story_id == story.id
-            and alert.reason_status is ReasonStatus.NO_CATALYST
-            and alert.kind is AlertKind.PRICE_ONLY
-        ):
+        first_cause = (
+            alert.reason_status is ReasonStatus.NO_CATALYST and alert.kind is AlertKind.PRICE_ONLY
+        )
+        if story is not None and alert.story_id == story.id and (cause_changed or first_cause):
             # the cause arrived for a price-only alert: same alert, new reason [O-15]
             await self._compose(alert, c, story, now)
             alert.updated_at = now
@@ -1459,8 +1601,13 @@ class Engine:
 
     # ================================================================ digest [D-10, O-32, O-47]
     def _digest_since(self, now: datetime) -> datetime:
+        # As far back as a catch-up reads: its rows carry the time of the news, and another
+        # digest check may have run between the wake and the catch-up. Delivered rows are stamped.
+        # Not past the rows kept in memory: the price loop asks this, and it never waits for
+        # Mongo. Only after days away does the last digest reach further back than that.
         base = self.last_digest_at or now
-        return base - timedelta(days=1)
+        hot = timedelta(hours=self.settings.storage.hot_window_h)
+        return min(base - timedelta(days=1), now - min(self.backfiller.cap, hot))
 
     async def build_digest(self, reason: str | DigestReason) -> Digest:
         now = self.clock.now()
@@ -1513,7 +1660,11 @@ class Engine:
         while True:
             await self._nap_until(self.clock.now() + SWEEP_EVERY)
             async with self._lock:
-                await self.clusterer.sweep(self.clock.now())
+                now = self.clock.now()
+                await self.clusterer.sweep(now)
+                live = {s.id for s in self.clusterer.stories() if s.status is StoryStatus.OPEN}
+                for alert_id in self.gates.prune(now, live):
+                    self._fingerprints.pop(alert_id, None)
 
     async def _snapshot_loop(self) -> None:
         every = timedelta(seconds=self.settings.storage.snapshot_interval_s)
@@ -1646,6 +1797,9 @@ class Engine:
                 "spend_today_usd": None if budget is None else round(budget.usd_today(), 4),
                 "spend_month_usd": None if budget is None else round(budget.usd_month(), 4),
             },
+            "second_opinion": {"enabled": False, "disabled_reason": "config"}
+            if self.second_opinion is None
+            else self.second_opinion.status(),
             "supervisor": {"alive": self.supervisor.alive(), "children": self.supervisor.status()},
             "bus": {
                 "last_seq": self.bus.last_seq,

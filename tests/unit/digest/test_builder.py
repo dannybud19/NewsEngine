@@ -223,6 +223,18 @@ async def test_price_only_items_have_headline_and_line() -> None:
     assert it.url is None  # no story, no link to give
 
 
+async def test_a_big_old_move_does_not_hide_a_new_one_from_the_page() -> None:
+    """``GET /digest`` over several days: one row per stock and trading day."""
+    st = Setup()
+    moves = {uk(2026, 12, 16, 15, 0): 3.6, uk(2026, 12, 17, 15, 0): 2.7}
+    for t, move in moves.items():
+        c = cand("NVDA", at=t, move=move, tier=Tier.DIGEST, level=0, priority=3)
+        await st.add(c, t)
+    first, last = moves
+    d = await st.builder.preview(first - M, last + M)
+    assert sorted(i.move_pct or 0 for i in d.items) == [2.7, 3.6]
+
+
 async def test_digested_level_from_rows_feeds_carry_over() -> None:
     """The step the digest showed is the carry-over baseline [O-41, O-63]."""
     st = Setup()

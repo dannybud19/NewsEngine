@@ -148,9 +148,16 @@ class ClaudeSummariser:
         )
 
     async def summarise(self, req: SummaryRequest) -> SummaryResult:
+        text, usage, model = await self.complete(self.request_kwargs(req))
+        return validate_and_build(
+            req, text, usage, model=model, created_at=req.as_of, max_words=self.cfg.max_words
+        )
+
+    async def complete(self, kwargs: dict[str, Any]) -> tuple[str, Usage, str]:
+        """One call: the answer's text, what it cost and the model that gave it."""
         client = self._get_client()
         self.calls += 1
-        msg = await self._create_with_retry(client, self.request_kwargs(req))
+        msg = await self._create_with_retry(client, kwargs)
         usage = self._usage(msg)
         if _attr(msg, "stop_reason") == "refusal":
             raise SummariserRefused(str(_attr(msg, "stop_details") or "refusal"), usage=usage)
@@ -159,14 +166,7 @@ class ClaudeSummariser:
             for b in (_attr(msg, "content") or [])
             if _attr(b, "type") == "text"
         )
-        return validate_and_build(
-            req,
-            text,
-            usage,
-            model=str(_attr(msg, "model", None) or self.cfg.model),
-            created_at=req.as_of,
-            max_words=self.cfg.max_words,
-        )
+        return text, usage, str(_attr(msg, "model", None) or self.cfg.model)
 
     async def _create_with_retry(self, client: Any, kwargs: dict[str, Any]) -> Any:
         """Up to ``retry_attempts`` requests, retrying only transient errors (429 rate limit,

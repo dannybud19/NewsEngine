@@ -1,7 +1,7 @@
 // @ts-check
 // The one place that holds state, and the one place for every value worked out from it.
 
-import { causeRank, nyDay, symbols, weekday } from "./text.js";
+import { causeRank, day, nyDay, symbols, weekday } from "./text.js";
 
 /** @typedef {any} Alert */
 
@@ -82,7 +82,9 @@ export const isReplay = () =>
   Boolean(state.health) && Math.abs(Date.parse(state.health.now) - Date.now()) > DAY;
 
 // ------------------------------------------------------------------ read and unread
-/** @type {{ at: number, ids: Record<string, { r: number, u: boolean, t: number }> }} */
+/** `at`: everything before it was marked read. `look`: when he last read anything.
+ * `ids`: single alerts, `t` when the alert was made and `on` when he read it.
+ * @type {{ at: number, look?: number, ids: Record<string, { r: number, u: boolean, t: number, on?: number }> }} */
 let read = { at: 0, ids: {} };
 let readKey = "";
 
@@ -142,11 +144,12 @@ export function markRead(alerts) {
   let any = false;
   for (const a of alerts) {
     if (!a || !isUnread(a)) continue;
-    read.ids[a.id] = { r: causeRank(a), u: causeFound(a), t: Date.parse(a.created_at) };
+    read.ids[a.id] = { r: causeRank(a), u: causeFound(a), t: Date.parse(a.created_at), on: clock.now() };
     any = true;
     if (state.popup?.id === a.id) state.popup = null;
   }
   if (any) {
+    read.look = clock.now();
     saveRead();
     changed();
   }
@@ -154,7 +157,7 @@ export function markRead(alerts) {
 
 export function markAllRead() {
   markRead([...state.alerts.values()]);
-  read.at = clock.now();
+  read.at = read.look = clock.now();
   saveRead();
   set({ popup: null, allQuieter: false });
   state.expanded.clear();
@@ -178,16 +181,29 @@ export function grow(a) {
 }
 
 // ------------------------------------------------------------------ lists
-/** How far back the page looks: a day, or the weekend too on a Monday. */
-export function dayWindow() {
-  const now = clock.now();
-  return now - (weekday(now) === "Mon" ? 72 : 24) * HOUR;
-}
-/** Where "while you were away" starts. */
-export const awayFrom = () => Math.max(dayWindow(), read.at);
+/** How far the engine catches up after a sleep. Five minutes less, so that it can answer from
+ * memory. */
+const REACH = 72 * HOUR - 5 * MIN;
 
-/** @param {Alert} a */
-const inWindow = (a) => Date.parse(a.created_at) >= awayFrom() || causeFound(a);
+/** Where "while you were away" starts: when he last read, and at least as far back as the engine
+ * catches up. The first time there is nothing to go by: a day, or the weekend on a Monday. */
+export function awayFrom() {
+  const now = clock.now();
+  if (!read.at && !Object.keys(read.ids).length) return now - (weekday(now) === "Mon" ? 72 : 24) * HOUR;
+  return Math.max(read.at, now - 7 * DAY, Math.min(read.look ?? now, now - REACH));
+}
+/** What to ask the engine for: news of a sleep can be older than the last time he read. */
+export const askFrom = () => Math.min(awayFrom(), clock.now() - REACH);
+
+/** What he read stays listed for the rest of that day. @param {Alert} a */
+function inWindow(a) {
+  if (causeFound(a)) return true;
+  const mark = read.ids[a.id];
+  const from = awayFrom();
+  if (Date.parse(a.created_at) >= from) return !mark || day(mark.on ?? mark.t) === day(clock.now());
+  // Its own time is earlier, but a digest brought it after he last read.
+  return !mark && Date.parse(a.delivered?.digest ?? "") >= from;
+}
 /** @param {Alert} a @param {Alert} b */
 const newestFirst = (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at);
 
@@ -218,7 +234,7 @@ export function digestView() {
   const rows = state.digest
     .map((item) => ({ id: item.alert_id ?? item.story_id, item, alert: state.alerts.get(item.alert_id) }))
     .filter((r) => r.id && !sentIds.has(r.id))
-    .filter((r) => (r.alert ? inWindow(r.alert) && !toldByGroup(r.item, r.alert) : read.at < dayWindow()));
+    .filter((r) => (r.alert ? inWindow(r.alert) && !toldByGroup(r.item, r.alert) : !read.at));
   const held = rows.filter((r) => r.item.tier === "digest_priority");
   const quieter = rows.filter((r) => r.item.tier !== "digest_priority");
   const named = new Set([...sent.flatMap(symbols), ...rows.flatMap((r) => r.item.ticker.split(/[^A-Z.]+/))]);

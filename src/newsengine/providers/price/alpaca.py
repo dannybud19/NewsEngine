@@ -4,7 +4,9 @@
   Each symbol maps to ``{latestTrade, latestQuote, minuteBar, dailyBar, prevDailyBar}``. The
   price is ``latestTrade.p`` at ``latestTrade.t``; ``prevDailyBar.c`` is the previous close
   and ``prevDailyBar.t`` dates it, so ``prev_close_date`` is set: Alpaca is the dated source
-  that can pin the session reference close [O-39].
+  that can pin the session reference close [O-39]. ``dailyBar`` is sent along with its date as
+  ``day_close``: until the first trade of a new day it is the last close, and
+  ``prevDailyBar`` the one before.
 - Bars: ``GET /v2/stocks/{symbol}/bars?timeframe=5Min&start&end&feed=iex``, paged with
   ``next_page_token``.
 - Keys go in the ``APCA-API-KEY-ID`` / ``APCA-API-SECRET-KEY`` headers (never recorded).
@@ -105,6 +107,7 @@ class AlpacaPrice:
                 continue
             trade = snap.get("latestTrade")
             prev = snap.get("prevDailyBar") or {}
+            daily = snap.get("dailyBar") or {}
             if not isinstance(trade, dict) or not trade.get("t"):
                 # one symbol without a trade must not sink the batch [review #16 item 6]
                 log.info("alpaca.symbol_skipped", ticker=ticker, reason="no latestTrade")
@@ -114,6 +117,8 @@ class AlpacaPrice:
                 observed = parse_ts(trade.get("t"))
                 pc = float(prev.get("c") or 0)
                 pc_date = ny_date(parse_ts(prev["t"])) if pc > 0 and prev.get("t") else None
+                dc = float(daily.get("c") or 0)
+                dc_date = ny_date(parse_ts(daily["t"])) if dc > 0 and daily.get("t") else None
             except (TypeError, ValueError, BadData) as exc:
                 log.warning("alpaca.symbol_skipped", ticker=ticker, reason=str(exc))
                 continue
@@ -125,6 +130,8 @@ class AlpacaPrice:
                     price=price,
                     prev_close=pc if pc > 0 else None,
                     prev_close_date=pc_date,
+                    day_close=dc if dc_date is not None else None,
+                    day_close_date=dc_date,
                     observed_at=observed,
                     fetched_at=now,
                     source=self.name,

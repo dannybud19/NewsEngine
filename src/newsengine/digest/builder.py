@@ -79,10 +79,11 @@ def _shown(a: Alert) -> float | None:
 
 def _told(pushes: Iterable[Alert]) -> Callable[[Alert], bool]:
     """Whether a push already told him what a digest row says: it named the same story. Not for
-    a price step made after the last such push, whose fall he was never shown [O-82]."""
+    a price step made after the last such push, whose fall he was never shown [O-82]. A
+    market-wide push never shows the story it holds [O-85]."""
     last: dict[str, datetime] = {}
     for a in pushes:
-        if a.story_id is not None:
+        if a.story_id is not None and a.kind is not AlertKind.MARKET_WIDE:
             last[a.story_id] = max(a.created_at, last.get(a.story_id, a.created_at))
 
     def told(row: Alert) -> bool:
@@ -207,6 +208,7 @@ class DigestBuilder:
                 a.delivered = {**a.delivered, DIGEST_DELIVERED: now}
                 if self.gates is not None:
                     self.gates.note_delivered(a.id, DIGEST_DELIVERED, now)
+                    self.gates.mark_told(a, now)
                 a.updated_at = now
                 try:
                     await self.store.update_alert(a)
@@ -226,8 +228,11 @@ class DigestBuilder:
         items = pair_items(digest.items, self.cfg, self.article_for_url)
         return digest.model_copy(update={"items": items})
 
-    async def _pick(self, rows: Sequence[Alert]) -> list[tuple[Alert, list[Alert], Story | None]]:
-        """One entry per story (or market-wide alert, or price-only ticker), in digest order."""
+    async def _pick(
+        self, rows: Sequence[Alert], *, by_day: bool = False
+    ) -> list[tuple[Alert, list[Alert], Story | None]]:
+        """One entry per story (or market-wide alert, or price-only ticker), in digest order.
+        ``by_day``: one price-only entry per ticker and trading day."""
         groups: dict[str, list[Alert]] = {}
         for r in rows:
             if r.story_id is not None:
@@ -236,6 +241,8 @@ class DigestBuilder:
                 key = f"mw:{r.id}"
             else:
                 key = f"price:{'+'.join(r.tickers)}"
+                if by_day:
+                    key += f":{r.session_day}"
             groups.setdefault(key, []).append(r)
         picked: list[tuple[Alert, list[Alert], Story | None]] = []
         for members in groups.values():
@@ -263,7 +270,8 @@ class DigestBuilder:
             pushes = await self.store.alerts(since=start, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT)
             told = _told(a for a in pushes if a.created_at <= until)
             rows = [r for r in rows if not told(r)]
-        picked = await self._pick(rows)
+        # an old move must not stand in for a new one: clients ask for several days at once
+        picked = await self._pick(rows, by_day=True)
         return self.render(
             Digest(
                 id="dg_preview_" + sha1_hex(f"{since}|{until.isoformat()}")[:12],
@@ -337,7 +345,10 @@ class DigestBuilder:
             deferred=a.deferred,
             story_id=a.story_id,
             alert_id=a.id,
-            event_type=story.event_type if story is not None else None,
+            # a group is about the market, whatever story hangs on it
+            event_type=None
+            if story is None or a.kind is AlertKind.MARKET_WIDE
+            else story.event_type,
             tier=a.tier,
             move_pct=_shown(a),
             priority=a.priority,

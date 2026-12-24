@@ -220,6 +220,10 @@ class PriceQuote(_Frozen):
     # NY trading date of ``prev_close``, only when the provider dates it (Alpaca
     # ``prevDailyBar.t``); undated closes are a cross-check, never the reference [O-39]
     prev_close_date: date | None = None
+    # the newest regular close the provider knows, with its NY trading date: before the open
+    # and at the weekend this is the reference, and ``prev_close`` is the one before it
+    day_close: Price | None = None
+    day_close_date: date | None = None
     observed_at: UtcDatetime  # provider timestamp of the trade/quote
     fetched_at: UtcDatetime  # our clock
     source: str

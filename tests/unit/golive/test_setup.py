@@ -179,10 +179,11 @@ def typed(folder: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., Person
 async def test_whole_run_then_stop_halfway(
     typed: Callable[..., Person], folder: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    (folder / ".env").write_text("NE_API__PORT=8790\n")
     typed("zzid", "zzsecretkey", "Jo B", "jo@example.org", "", "", "", "")
     assert await setup.main(net=net()) == 0  # Alpaca alone is enough
     out = capsys.readouterr().out
-    assert "Ready. Worth a look" in out and "make run" in out
+    assert "Ready. Worth a look" in out and "make run" in out and "127.0.0.1:8790/ui/" in out
     assert "zz" not in out
 
     typed("", "")  # then Ctrl-D at the third question

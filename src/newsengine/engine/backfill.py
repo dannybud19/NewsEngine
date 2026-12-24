@@ -357,10 +357,14 @@ class Backfiller:
         digest, at once, never a push. Price steps are left to the live evaluation."""
         if not articles:
             return
+        await self.gap_news(articles, now)
+        await self.engine.digest_if_due(now, woke=True)
+
+    async def gap_news(self, articles: Sequence[Article], now: datetime) -> None:
+        """Digest rows, never a push; price steps are left to the live evaluation."""
         await self.engine.on_news(
             articles, now, is_backfill=True, divert=lambda c: c.origin == "ladder"
         )
-        await self.engine.digest_if_due(now, woke=True)
 
     async def _replay_detached(
         self,

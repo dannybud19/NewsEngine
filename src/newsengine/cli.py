@@ -30,6 +30,9 @@ copy ends with one line and touches nothing. Ctrl-C, a bad config and a folder i
 to end with one line too. The log is plain text on a terminal and JSON everywhere else;
 ``app.log_json`` in config.toml (or ``NE_APP__LOG_JSON``) forces one of them.
 
+``score-news`` runs the labelled headlines in ``tests/fixtures/news_judgement`` through the
+rules, and with ``--with-claude`` through the second opinion too: is it worth switching on? [O-96]
+
 ``setup``, ``doctor`` and ``service`` (``newsengine.golive``, O-90) are the way to go live: ask
 for the keys and test them, say in plain words what is wrong, and keep the engine running on a
 Mac.
@@ -122,6 +125,9 @@ def _parser() -> argparse.ArgumentParser:
         metavar="KEY=VALUE",
         help="trial = base with this change, e.g. price.trigger_pct=3 (repeatable)",
     )
+    n = sub.add_parser("score-news", help="how well the news rules judge headlines, and Claude")
+    n.add_argument("--with-claude", action="store_true", help="also ask Claude; asks before paying")
+    n.add_argument("--config", type=Path, default=None)
     f = sub.add_parser("feed", help="follow the live stream in this terminal (P8b)")
     f.add_argument(
         "--url",
@@ -312,6 +318,7 @@ def demo_settings(settings: Settings, state_dir: str) -> Settings:
     data["clustering"] = {**data["clustering"], "embedder": "hashing"}
     data["storage"] = {**data["storage"], "backend": "memory"}  # the demo never touches Mongo
     data["summariser"] = {**data["summariser"], "enabled": False}
+    data["second_opinion"] = {**data["second_opinion"], "enabled": False}
     data.update(DEMO_KEYS)
     return Settings(_env_file=None, **data)
 
@@ -617,6 +624,11 @@ def _run(args: argparse.Namespace) -> int:
         return feed(args)
     if args.cmd == "serve":
         return asyncio.run(serve(args))
+    if args.cmd == "score-news":
+        from newsengine.replay.score_news import score_news
+
+        configure_logging("ERROR", json=False)
+        return asyncio.run(score_news(read_settings(args.config), with_claude=args.with_claude))
     if args.cmd == "doctor":
         from newsengine.golive import doctor
 

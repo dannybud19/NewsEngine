@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from newsengine import cli
 from newsengine.golive import checks, doctor
 from newsengine.golive.checks import Check, Net
 from newsengine.providers.http import DEFAULT_USER_AGENT
+from tests.conftest import REPO_ROOT
 from tests.unit.golive.world import FEED, HOSTS, KEYS, good, net, settings
 
 CHECKS = dict(checks.NET_CHECKS)
@@ -226,6 +228,18 @@ def test_hours_in_both_zones() -> None:
     assert c.level == "ok" and "Mon to Fri, 09:00 to 18:00 Europe/London" in c.text
     c = checks.check_hours(settings(), now, timezone(timedelta(hours=8), "WITA"))
     assert c.level == "note" and "(WITA) that is 17:00 to 02:00" in c.text
+
+
+def test_his_own_settings_go_in_env_not_in_config_toml(clean_env: Path) -> None:
+    """The lines README gives: ``git pull`` never touches ``.env``."""
+    (clean_env / "config.toml").write_text((REPO_ROOT / "config.toml").read_text())
+    readme = (REPO_ROOT / "README.md").read_text()
+    lines = [x for x in readme.splitlines() if re.match(r"NE_\w+=", x)]
+    assert len(lines) == 4
+    (clean_env / ".env").write_text("\n".join(lines))
+    s = cli.read_settings(None)
+    assert (s.price.trigger_pct, s.quiet_hours.start, s.quiet_hours.end) == (5, "10:00", "17:00")
+    assert s.summariser.monthly_budget_usd == 5 and len(s.symbols) == 5
 
 
 def test_the_port_line_works_in_env(clean_env: Path) -> None:

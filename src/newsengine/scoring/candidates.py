@@ -20,6 +20,7 @@ from typing import Literal
 
 from newsengine.models import (
     AlertKind,
+    Cause,
     Confidence,
     Corroboration,
     Direction,
@@ -67,6 +68,8 @@ class AlertCandidate:
     direction: Direction | None = None
     observed_at: datetime | None = None  # provider time of the poll; one poll = one value
     ref_provisional: bool = False  # O-50: price-only alerts wait for a dated close
+    cause: Cause | None = None  # price step with a story: how likely it is the cause [O-81]
+    cause_story_id: str | None = None  # 2.5% digest row: names a story without owning it
     price_stale: bool = False  # the price is dead: a news row, no percentage shown [O-84]
     event_type: str | None = None  # story event type, for quiet_hours_breakthrough [O-01]
     second_source_confirms: bool = False  # split guard release [O-32]

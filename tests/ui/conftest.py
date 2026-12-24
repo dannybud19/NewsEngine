@@ -4,6 +4,7 @@ no refused style or script, and not one request to anywhere but its own server."
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -81,6 +82,12 @@ def open_page(browser: Browser) -> Iterator[Open]:
         )
         page.goto(engine.url + path)
         page.wait_for_selector(".pill .face")
+        # An event sent before the stream is open is lost, and one sent while the first answers
+        # are on their way can arrive with them.
+        until = time.monotonic() + 3
+        while not getattr(engine, "streams", True) and time.monotonic() < until:
+            page.wait_for_timeout(20)
+        page.wait_for_timeout(250)
         if not path.startswith("/ui/pill"):
             page.wait_for_selector("#watchlist .stock")
         return page

@@ -9,7 +9,9 @@ simply skips it (no crash, D-02).
 
 Info fields used: ``regularMarketPrice``/``regularMarketTime``, ``preMarketPrice``/
 ``preMarketTime``, ``postMarketPrice``/``postMarketTime``, ``regularMarketPreviousClose``
-(undated: a cross-check only, never the pinned reference) [O-39].
+(undated: a cross-check only, never the pinned reference) [O-39]. Before the open
+``regularMarketPrice`` is itself the last close, dated by its time, and
+``regularMarketPreviousClose`` the one before it: the PriceBook ignores the second then.
 
 Pacing: at most one quote call every ``min_interval_s`` (5 min, O-20), also when it is the
 chain's fallback; a call inside that window raises :class:`PacedOut` (a ``QuotaExhausted``),
@@ -34,7 +36,7 @@ from newsengine.clock import Clock
 from newsengine.logging import get_logger
 from newsengine.market.calendar import MarketCalendar
 from newsengine.market.sessions import is_extended
-from newsengine.models import BarRes, PriceBar, PriceQuote, Session
+from newsengine.models import BarRes, PriceBar, PriceQuote, Session, ny_date
 from newsengine.providers.base import Capability
 from newsengine.providers.price.common import check_quotes
 from newsengine.recording.recorder import Recorder
@@ -192,10 +194,14 @@ class YFinancePrice:
             if price is not None:
                 log.info("yfinance.untimed", ticker=ticker)
             return None
+        traded = _epoch(regular[1])
+        traded_day = None if traded is None or regular[0] is None else ny_date(traded)
         return PriceQuote(
             ticker=ticker,
             price=price,
             prev_close=_positive(info.get("regularMarketPreviousClose")),
+            day_close=regular[0] if traded_day is not None else None,
+            day_close_date=traded_day,
             observed_at=observed,
             fetched_at=now,
             source=self.name,

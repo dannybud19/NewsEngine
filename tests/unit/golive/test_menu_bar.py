@@ -5,6 +5,9 @@ from __future__ import annotations
 import ast
 import importlib.util
 import itertools
+import json
+import shutil
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
@@ -13,7 +16,6 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from newsengine import wording
 from newsengine.models import DigestItem, Tier
 from tests.conftest import REPO_ROOT
 
@@ -34,6 +36,8 @@ def alert(id_: str, minutes_ago: float, tier: str = "interrupt", **more: Any) ->
         "reference_type": "prev_regular_close",
         "price_stale": False,
         "reason": f"Reason of {id_}.",
+        "reason_status": "fallback",
+        "cause": "none",
         "url": None,
         "deferred": False,
         "delivered": {},
@@ -128,23 +132,62 @@ def test_mark_stays_until_seen(bar: ModuleType, engine: Engine, show: Any) -> No
     assert show()[0] == "●"
 
 
-def test_since_is_sent_and_is_at_most_a_day_or_the_weekend(
+def test_how_far_back_it_asks(bar: ModuleType, engine: Engine, show: Any) -> None:
+    show()
+    assert engine.since == [NOW - bar.REACH] * 2
+    engine.since.clear()
+    bar.mark_seen((NOW - timedelta(days=5)).isoformat())
+    show()
+    assert engine.since[0] == NOW - timedelta(days=5)
+    engine.since.clear()
+    bar.mark_seen((NOW - timedelta(days=50)).isoformat())
+    show()
+    assert engine.since[0] == NOW - timedelta(days=7)
+
+
+def test_first_use_shows_a_day_not_the_history(engine: Engine, show: Any) -> None:
+    engine.alerts = [
+        alert(
+            "old", 60 * 50, "digest", delivered={"digest": (NOW - timedelta(days=2)).isoformat()}
+        ),
+        alert("late", 60 * 50, "digest", delivered={"digest": NOW.isoformat()}),  # after a sleep
+        alert("new", 60, "digest"),
+    ]
+    out = "\n".join(show())
+    assert "Reason of new." in out and "Reason of late." in out and "Reason of old." not in out
+
+
+def test_news_of_a_long_sleep_is_shown_until_seen(
     bar: ModuleType, engine: Engine, show: Any
 ) -> None:
-    show()
-    assert engine.since == [NOW - timedelta(hours=24)] * 2
-    engine.now = datetime(2026, 12, 21, 12, tzinfo=UTC)  # a Monday
-    engine.since.clear()
-    show()
-    assert engine.since[0] == engine.now - timedelta(hours=72)
-    bar.mark_seen((engine.now - timedelta(hours=1)).isoformat())
-    engine.since.clear()
-    show()
-    assert engine.since[0] == engine.now - timedelta(hours=1)
-    bar.mark_seen((engine.now + timedelta(days=9)).isoformat())  # another clock: the demo's
-    engine.since.clear()
-    show()
-    assert engine.since[0] == engine.now - timedelta(hours=72)
+    """Lid shut Thu 24 Dec 18:20, chip ban Fri 10:00, lid open Sat 12:00."""
+    bar.mark_seen("2026-12-24T18:15:00Z")
+    ban = {"created_at": "2026-12-25T10:00:00Z", "deferred": True, "tickers": ["NVDA"]}
+    engine.now = datetime(2026, 12, 26, 12, 1, tzinfo=UTC)
+    brought = {"digest": "2026-12-26T12:00:30Z"}
+    engine.alerts = [alert("ban", 0, "digest_priority", **ban, delivered=brought)]
+    out = show()
+    assert out[0].startswith("NVDA ▼4.5% |") and any(x.startswith("Reason of ban.") for x in out)
+    bar.mark_seen(engine.now.isoformat())
+    assert "Nothing new." in show()
+    engine.now = datetime(2026, 12, 28, 9, 1, tzinfo=UTC)
+    assert "Nothing new." in show()
+    # Marked before the lid was shut on Friday evening, but found only at the wake
+    bar.mark_seen("2026-12-25T18:00:00Z")
+    engine.now = datetime(2026, 12, 26, 12, 1, tzinfo=UTC)
+    assert any(x.startswith("Reason of ban.") for x in show())
+
+
+def test_a_row_seen_before_its_digest_does_not_come_back(
+    bar: ModuleType, engine: Engine, show: Any
+) -> None:
+    engine.alerts = [alert("al_night", 90, "digest_priority", deferred=True)]
+    [seen] = [x for x in show() if x.startswith("Mark seen")]
+    assert 'param3="al_night"' in seen
+    bar.mark_seen(NOW.isoformat(), "al_night")
+    engine.now += timedelta(minutes=5)
+    engine.alerts[0]["delivered"] = {"digest": engine.now.isoformat()}
+    assert "Nothing new." in show()
 
 
 def test_held_back_rows(engine: Engine, show: Any) -> None:
@@ -169,10 +212,16 @@ def test_dead_price_and_group_and_hold(engine: Engine, show: Any) -> None:
     assert show()[0] == "○"
     engine.alerts = [
         alert("old", 9, price_stale=True),
-        alert("all", 5, members=["AAPL", "MSFT", "NVDA"], tickers=["AAPL", "MSFT", "NVDA"]),
+        alert(
+            "all",
+            5,
+            kind="market_wide",
+            members=["AAPL", "MSFT", "NVDA"],
+            tickers=["AAPL", "MSFT", "NVDA"],
+        ),
     ]
     out = show()
-    assert out[0].startswith("AAPL +2 ▼4.5% +1 |")
+    assert out[0].startswith("AAPL +2 up to ▼4.5% +1 |")
     assert any("AMZN no live price |" in x for x in out)
     assert any(x.startswith("Price alerts on hold") for x in out)
 
@@ -188,13 +237,14 @@ def test_prints_the_engines_own_words_when_it_sends_them(
         if path == "/health":
             found["price_alerts"] = told
         if path.startswith("/digest"):
-            found["items"][0]["move_text"] = "-4.5% since the news"
+            found["items"][0]["one_line"] = "The digest's other headline"
         return found
 
     monkeypatch.setattr(bar, "get", get)
     out = show()
     assert "Price alerts on hold: no price yet." in out
-    assert any("AMZN -4.5% since the news |" in x for x in out)
+    assert any(x.startswith("Reason of work. |") for x in out)  # the alert's words, as the page
+    assert not any("other headline" in x for x in out)
     told["why"] = None
     engine.on_hold = True
     assert not any("on hold" in x for x in show())  # the engine's answer wins
@@ -236,11 +286,76 @@ def test_engine_off(
     assert out.startswith("NE off") and "make service" in out
 
 
-def test_move_says_what_wording_says(bar: ModuleType) -> None:
-    moves = [None, -4.5, -0.04, 0.0, 0.04, 1.2, 0.25]
-    for day, news, early in itertools.product(moves, moves, [False, True]):
-        a = {"move_pct": day, "move_since_news_pct": news, "kind": "early_move" if early else "x"}
-        assert bar.move(a)[1] == wording.move_text(day, news, early_move=early)
+PAGE = """
+import * as t from "./text.js";
+let input = "";
+for await (const part of process.stdin) input += part;
+const { now, alerts } = JSON.parse(input);
+console.log(JSON.stringify(alerts.map((a) => {
+  const m = t.alertMove(a, now);
+  const number = m.value === null ? "" : t.pct(m.value);
+  const rest = m.value === null ? "" : m.rest;
+  const move = [number, m.unit, rest].filter(Boolean).join(" ");
+  return [t.shortSymbols(a), t.upTo(a), move, t.why(a).text];
+})));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node to run the page's own code")
+def test_says_what_the_page_says(bar: ModuleType) -> None:
+    """The same alerts through the page's text.js and through this script."""
+    alerts = [
+        alert(
+            "a",
+            ago,
+            move_pct=day,
+            move_prev_close_pct=2.2,
+            move_since_news_pct=news,
+            ladder_level=level,
+            kind=kind,
+            reference_type=ref,
+            reason_status=status,
+            story_id=story,
+            cause=cause,
+            members=["AAPL", "MSFT", "NVDA"] if kind == "market_wide" else [],
+            direction="down",
+            reason=reason,
+        )
+        for day, news, level, kind, ref, status, (story, cause), reason, ago in itertools.product(
+            [-6.5, 0.04],
+            [None, 0.0, 1.3, -2.0],
+            [None, 4],
+            ["early_move", "price_only", "market_wide"],
+            ["prev_regular_close", "session_close"],
+            ["fallback", "pending", "summarised", "no_catalyst"],
+            [(None, None), ("s", None), ("s", "none"), ("s", "likely")],
+            ["", "Likely cause: Weak forecast", "Weak forecast"],
+            [5, 60 * 24],
+        )
+    ]
+    alerts.append(alert("stale", 5, price_stale=True))
+    ui = REPO_ROOT / "src" / "newsengine" / "api" / "ui"
+    done = subprocess.run(
+        ["node", "--input-type=module", "-e", PAGE],
+        cwd=ui,
+        input=json.dumps({"now": NOW.isoformat(), "alerts": alerts}),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for a, page in zip(alerts, json.loads(done.stdout), strict=True):
+        ours = [bar.name(a), bar.up_to(a).strip(), bar.move(a, NOW)[1], bar.said(a, {})]
+        if a["price_stale"]:
+            ours[1] = page[1]
+        assert ours == page, a
+
+
+def test_a_price_step_shows_the_fall_of_the_day(engine: Engine, show: Any) -> None:
+    """A 6.5% fall read "MSFT 0.0%" because the price had turned a little after the story."""
+    fall = {"move_pct": -6.5, "move_since_news_pct": 0.02, "ladder_level": 4}
+    engine.alerts = [alert("x", 30, tickers=["MSFT"], **fall)]
+    out = show()
+    assert out[0].startswith("MSFT ▼6.5% |") and any("MSFT -6.5% today |" in x for x in out)
 
 
 def test_reads_the_fields_the_engine_sends(bar: ModuleType) -> None:

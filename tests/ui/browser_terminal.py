@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from typing import Any
 
@@ -363,6 +363,64 @@ def test_yesterday_is_never_called_today(engine: FakeEngine, open_page: Open) ->
     page.wait_for_selector(".row >> text=since that day's close")
     assert "that day" in page.inner_text(".row >> nth=0")
     assert "today" not in page.inner_text(".digest") + hero + why
+
+
+def test_news_of_a_long_sleep_is_shown_until_read(engine: FakeEngine, open_page: Open) -> None:
+    """Lid shut Thu 18:20, chip ban Fri 10:00, lid open Sat 12:00. The week before, so
+    that the page always takes it for one and the same replay."""
+    engine.health_changes = {"started_at": "2026-12-17T08:00:00Z"}
+    ban = "U.S. blocks Nvidia chip sales"
+    engine.now = datetime(2026, 12, 17, 18, 15, tzinfo=UTC)
+    first = engine.alert(
+        "AAPL", 2.6, 60, tier="digest", cause="none", reason="Apple recalls power bank"
+    )
+    engine.item(first)
+    page = open_page(engine)
+    page.keyboard.press("d")
+    page.wait_for_selector(".row >> text=Apple recalls")
+    page.click("text=Mark all read")
+    page.keyboard.press("Escape")
+
+    def reopen(at: datetime) -> str:
+        engine.now = at
+        page.reload()
+        page.wait_for_selector("#watchlist .stock")
+        page.wait_for_timeout(500)
+        page.keyboard.press("d")
+        page.wait_for_selector(".digest")
+        page.wait_for_timeout(300)
+        return page.inner_text(".digest")
+
+    engine.now = datetime(2026, 12, 18, 10, tzinfo=UTC)
+    held = engine.alert(
+        "NVDA", -4.4, 0, tier="digest_priority", deferred=True, cause="none", reason=ban
+    )
+    saturday = datetime(2026, 12, 19, 12, 1, tzinfo=UTC)
+    engine.alerts[held.id] = held.model_copy(update={"delivered": {"digest": saturday}})
+    engine.item(held)
+    text = reopen(saturday)
+    assert ban in text and "Apple recalls" not in text
+    page.keyboard.press("Escape")  # what was on screen is read now
+    page.wait_for_timeout(300)
+    assert ban in reopen(saturday + timedelta(minutes=5))  # still listed the same day
+    page.keyboard.press("Escape")
+    assert ban not in reopen(datetime(2026, 12, 21, 9, 1, tzinfo=UTC))
+
+
+def test_first_visit_lists_a_day_not_the_history(engine: FakeEngine, open_page: Open) -> None:
+    engine.now = datetime(2026, 12, 19, 12, 1, tzinfo=UTC)
+    for name, ago, brought in (("old", 50, 49), ("late", 50, 0.1), ("new", 2, None)):
+        a = engine.alert(
+            "NVDA", -3, ago * 60, id=name, tier="digest", cause="none", reason=f"The {name} one"
+        )
+        done = {} if brought is None else {"digest": engine.at(-brought * 60)}
+        engine.alerts[a.id] = a.model_copy(update={"delivered": done})
+        engine.item(a)
+    page = open_page(engine)
+    page.keyboard.press("d")
+    page.wait_for_selector(".row >> text=The new one")
+    text = page.inner_text(".digest")
+    assert "The late one" in text and "The old one" not in text
 
 
 def test_alert_names_on_the_chart_do_not_touch(engine: FakeEngine, open_page: Open) -> None:
