@@ -166,7 +166,7 @@ newsengine/                                  repo root
 
 ```
   +---------------------------------------------------------------+
-  | cli, __main__, api, feed, replay                               |  entry points
+  | cli, __main__, api (with api/ui), feed, replay, golive         |  entry points
   +---------------------------------------------------------------+
   | engine (pipeline, supervisor, wake, backfill, retention)       |  wiring + maintenance
   +---------------------------------------------------------------+
@@ -176,13 +176,13 @@ newsengine/                                  repo root
   +---------------------------------------------------------------+
   | providers, recording, reliability, scheduling, market          |  ingestion kit
   +---------------------------------------------------------------+
-  | store, localdb                                                 |  persistence
+  | store (with store/local.py), localdb, lock                     |  persistence
   +---------------------------------------------------------------+
-  | models, taxonomy, config, clock, logging                       |  foundation (no I/O)
+  | models, taxonomy, config, clock, logging, wording              |  foundation (no I/O)
   +---------------------------------------------------------------+
 ```
 
-A test in P1 (`tests/unit/test_layering.py`) walks the AST of `src/newsengine` and fails if a lower layer imports a higher one. Retention lives in `engine/` because it needs `market/calendar` and `prices/rollup`; in `store/` it would break this test when it lands (O-38, consultant P1-E).
+A test in P1 (`tests/unit/test_layering.py`) walks the AST of `src/newsengine` and fails if a lower layer imports a higher one. `lock` (one engine per state folder) and `golive` (`doctor`, `setup`, `service`, log rotation, menu bar) are reserved for the modules planned in O-88 to O-90. Retention lives in `engine/` because it needs `market/calendar` and `prices/rollup`; in `store/` it would break this test when it lands (O-38, consultant P1-E).
 
 ### 2.2 Dependencies
 

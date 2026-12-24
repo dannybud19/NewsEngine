@@ -131,6 +131,19 @@ class Corroboration(StrEnum):
     SINGLE_SOURCE = "single_source"
 
 
+class Cause(StrEnum):
+    """How sure the engine is that the attached story explains the move [O-80].
+
+    LIKELY:   a named event type about this company, confirmed
+    POSSIBLE: the same, not confirmed; shown with its outlet count
+    NONE:     judged, and nothing that may be named as the cause
+    """
+
+    LIKELY = "likely"
+    POSSIBLE = "possible"
+    NONE = "none"
+
+
 class Direction(StrEnum):
     UP = "up"
     DOWN = "down"
@@ -422,6 +435,12 @@ class Alert(_Mutable):
     window_start: UtcDatetime | None = None  # market-wide grouping window [O-24]
     confidence: Confidence = Confidence.HIGH
     corroboration: Corroboration | None = None  # None for price-only alerts [P1-D]
+    # None = never judged: a row stored before O-80. Show it like ``Cause.NONE``, and never
+    # read it as "the engine looked and found nothing"
+    cause: Cause | None = None
+    # The price was dead when this was made [O-84]: ``price`` and ``move_pct`` keep the last
+    # known numbers for the gates, and no reader may show them as the current move
+    price_stale: bool = False
     reason: str
     reason_status: ReasonStatus = ReasonStatus.PENDING
     url: str | None = None
@@ -556,3 +575,4 @@ class ProviderStatus(_Frozen):
     quota_used: int | None = None
     quota_left: int | None = None
     sticky_until: UtcDatetime | None = None
+    last_error: str | None = None  # why it last failed, for /health; never a key or a URL
