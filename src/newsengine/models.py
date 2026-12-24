@@ -382,6 +382,9 @@ class Story(_Mutable):
     # scorer floors it at 0.95 when a primary source is present (research 03 s5.1)
     confidence: float | None = Field(default=None, ge=0, le=1)
     corrected: bool = False
+    # "denial" (somebody says it is not so) and "about_other" (may be another company's event):
+    # the event type stays, the story may be digested but never interrupts [O-83]
+    flags: list[str] = Field(default_factory=list)
     follows: str | None = None
     alerted_tier: Tier | None = None
     price_path: list[PricePoint] = Field(default_factory=list)
