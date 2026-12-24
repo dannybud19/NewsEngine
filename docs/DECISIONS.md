@@ -133,3 +133,22 @@ Where a revision conflicts with an earlier row, the revision wins.
 |---|---|
 | D-25 | Keep all 8 current defaults: interrupt window Mon to Fri 09:00 to 18:00 UK with everything else in the digest (O-47, O-01); confirmed critical news interrupts before a price move (O-33); caps 1 per stock per hour, 2 per hour, 6 per day with 7%+ and critical exempt (O-13, O-40, O-49); Twelve Data stays cut (O-46); small-move earnings go to the digest (O-16); price-only moves wait one confirm poll (O-40); Mongo `$vectorSearch` for dedupe (O-22); summaries kept 6 months (O-74) |
 | D-26 | O-77 confirmed: on a cold start with no history and Mongo down, a move already present on the first quote is held rather than alerted |
+
+## Autonomous run, 24 Dec 2026 (issue #28)
+
+Danny asked for an unattended audit, build, review and merge run ("you can judge whats good and bad, what to push to build and not"). Six auditors, then a two-member council; the rulings below are the orchestrator's. Danny's D-xx rows are unchanged. His request is read as lifting D-22 ("no new features") for this run.
+
+| ID | Topic | Decision |
+|---|---|---|
+| O-80 | Cause of a move | Alerts carry a `cause` grade. `likely`: a named event type about this company, confirmed. `possible`: the same, not confirmed. `none`: anything else. Texts: "Likely cause: ...", "Possible cause (N outlets): ...", "No clear cause yet." Opinion, price explainers and Form 4 are never quoted beside a move. Weak stories stay attached in storage; only the choice and the words change (detaching broke 252 tests) |
+| O-81 | Choosing the story | Best grade, then type severity, then newest. Never newest alone. A better grade may replace a worse one once, on ladder rows only, within 2 h, as an update and never a second push |
+| O-82 | Nothing vanishes | At the start of a work window the digest includes every undelivered digest row, not only deferred ones. Caps are unchanged |
+| O-83 | Doubt | News that may be about another company, or a denial, is demoted from interrupt to digest, never to silence |
+| O-84 | Dead price | News rows pass when the price is dead (D-25 already lets critical news interrupt before a move). The alert carries `price_stale` and shows no percentage. Price rows and early moves stay blocked |
+| O-85 | News during a market-wide move | An interrupt-tier news row passes on its own even if a group holds the story. Stories stay attached to groups |
+| O-86 | Outlet lookups | A lookup result joins a story only if it classifies to the same event type |
+| O-87 | Catch-up | News catch-up starts from the news watermark, EDGAR uses the per-company list, and live polls never look back past the end of a gap that failed to backfill |
+| O-88 | No Mongo address | Rows are kept in a local SQLite file when `MONGODB_URI` is empty. Mongo is used whenever the address is set (D-11 unchanged). Rows are not copied to Mongo later. Flagged to Danny |
+| O-89 | UI | Plain ES modules with no build step, served by the engine at `/ui`: digest, terminal, pill. No outside requests, strict CSP |
+| O-90 | Daily run | LaunchAgent through `newsengine service install`, plus `doctor` and `setup`. Not Docker, not a Mac app. A native notch window waits for a session on Danny's Mac because it cannot be compiled or tested here |
+| O-91 | Not now | `ml` by default (measured: no gain), websockets, splitting the big files, removing recovery code, new company feeds, a Claude check before interrupts (D-13, ask Danny), a time zone that follows the Mac (D-17, D-25, ask Danny) |
