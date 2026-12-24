@@ -30,7 +30,7 @@ What each key does, daily use and troubleshooting: [README.md](../README.md).
 
 ## This run (24 Dec 2026, issue #28)
 
-Six audits, two council reports, then one package per area (O-80 to O-92).
+Six audits, two council reports, then one package per area (O-80 to O-94).
 
 | Package | What it brings | Pull request |
 |---|---|---|
@@ -39,9 +39,9 @@ Six audits, two council reports, then one package per area (O-80 to O-92).
 | P5 | Rows in a local file when there is no Mongo address (O-88) | #31 |
 | P6 | Web UI: terminal, digest, pill (O-89) | #32 |
 | P3 | Catch-up after sleep (O-87) | #33 |
-| P1 | News judgement (O-83, O-86) | see the pull request list |
-| P2 | Cause of a move, nothing vanishes, dead price (O-80 to O-85) | see the pull request list |
-| P7 | `setup`, `doctor`, `service`, menu bar script, these pages (O-90) | see the pull request list |
+| P1 | News judgement (O-83, O-86) | #34 |
+| P2 | Cause of a move, nothing vanishes, dead price (O-80 to O-85) | #36 |
+| P7 | `setup`, `doctor`, `service`, menu bar script, these pages (O-90) | #35 |
 
 `gh api repos/dannybud19/NewsEngine/pulls` shows what is still open.
 
@@ -52,7 +52,7 @@ Six audits, two council reports, then one package per area (O-80 to O-92).
 | Is this MacBook open in front of him from 09:00 to 18:00? If the lid stays shut, almost everything becomes an evening digest | Hours stay as they are (D-17, D-25) |
 | Rows in a local file while there is no Mongo address? (D-11, O-88) | Yes, and Mongo wins whenever the address is set |
 | Should the hours follow the Mac's time zone, or cross midnight? | No. `make doctor` shows them in both zones |
-| A Claude check before an interrupt? (D-13) | Not built. Decide after two weeks of real alerts |
+| Switch on the second opinion from Claude? (D-13, O-96) | Off. `make score-news` with his key says whether it is worth it |
 | Which MacBook and macOS version? | Needed for the pill at the notch |
 
 ## Next

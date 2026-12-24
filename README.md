@@ -94,6 +94,23 @@ shows a quiet dot, and the name of a stock you missed until you choose **Mark se
 `AMZN ▼4.5%` an alert you have not seen. `NE off` the engine is not running. The menu bar and the
 web page do not know what you read in the other one.
 
+**A second opinion from Claude** (optional, off). The news rules are careful: on headlines they had
+never seen, 9 in 10 of their alerts were right, but they missed about 6 in 10 big events. Those
+stay quiet until the price moves. Claude can read the headlines the rules are unsure about. See
+first whether that helps:
+
+```
+make score-news
+```
+
+It shows the cost (a few cents), asks before it spends, and ends with "Worth switching on" or
+"Leave it off". To switch it on, set `enabled = true` under `[second_opinion]` in `config.toml`, then
+`make service`. Expect about $0.40 a month, never more than $0.05 a day.
+
+- It can find an event the rules missed. Two major newsrooms or the company must still report it.
+- It can move an alert to the digest when it is only talk. It never hides anything.
+- An alert waits 4 seconds at most for it. No answer means the rules decide.
+
 **Change what matters.** Edit `config.toml`: the stocks, the 4% bar, the hours, the budget.
 
 ## When something is wrong
@@ -104,7 +121,7 @@ Start with `make doctor`. It says what to do in one sentence for each problem.
 |---|---|
 | "refused this (HTTP 401)" | The key is wrong or was replaced. Make a new one, then `make setup` |
 | "Price alerts on hold" | The Alpaca key is missing or refused. Or it is a minute after the start: wait |
-| "Another program uses port 8787" | Stop it, or add `NE_API__PORT=8788` to `.env`, then `make service` |
+| "Another program uses port 8787" | Stop it, or add `NE_API__PORT=8788` to `.env`, then `make service`. The menu bar follows |
 | "No module named newsengine" | Use the `make` commands, or `.venv/bin/newsengine` |
 | `make status` says not running | `make logs` shows the reason on its last lines |
 | Every price is old | Normal early and late in the day, when few people trade. In US market hours (14:30 to 21:00 UK): `make doctor` |

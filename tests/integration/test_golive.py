@@ -3,6 +3,7 @@ for ``setup``, and a stand-in ``launchctl`` that starts the real engine. No Mac 
 
 from __future__ import annotations
 
+import contextlib
 import os
 import plistlib
 import pty
@@ -10,6 +11,7 @@ import select
 import signal
 import subprocess
 import sys
+import termios
 import threading
 import time
 from collections.abc import Iterator
@@ -117,40 +119,119 @@ def test_port_state() -> None:
 
 
 # ---------------------------------------------------------------- setup in a real terminal
-def test_setup_does_not_echo_keys(tmp_path: Path) -> None:
+SLOW_SETUP = """
+import asyncio, httpx
+from newsengine import cli
+from newsengine.golive import setup
+from newsengine.golive.checks import Net
+from tests.unit.golive.world import good
+
+async def slow(request):
+    await asyncio.sleep(1.5)
+    return good(request)
+
+setup.Net = lambda: Net(transport=httpx.MockTransport(slow))
+raise SystemExit(cli.main(["setup"]))
+"""
+
+
+class Screen:
+    """A person at a real terminal: sees what is printed, types, presses Ctrl-C."""
+
+    def __init__(self, folder: Path, *argv: str) -> None:
+        self.text = ""
+        self.read_to = 0
+        self.echo_is_back = True
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:  # pragma: no cover (the child)
+            os.chdir(folder)
+            env = {**ENV, "PYTHONPATH": str(REPO_ROOT)}
+            os.execve(sys.executable, [sys.executable, *argv], env)
+
+    def _more(self, seconds: float) -> bool:
+        if not select.select([self.fd], [], [], seconds)[0]:
+            return False
+        try:
+            data = os.read(self.fd, 4096)
+        except OSError:  # the other side is gone
+            return False
+        self.text += data.decode()
+        return bool(data)
+
+    def wait_for(self, words: str) -> None:
+        while words not in self.text[self.read_to :]:
+            assert self._more(30), self.text
+        self.read_to = self.text.index(words, self.read_to) + len(words)
+
+    def type(self, text: str) -> None:
+        os.write(self.fd, text.encode())
+
+    def end(self, seconds: float = 30) -> int:
+        """The exit code, or -9 when it had to be killed."""
+        until = time.monotonic() + seconds
+        while self._more(max(0.0, until - time.monotonic())):
+            pass
+        while time.monotonic() < until:
+            done, status = os.waitpid(self.pid, os.WNOHANG)
+            if done:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(self.pid, signal.SIGKILL)
+            _, status = os.waitpid(self.pid, 0)
+        with contextlib.suppress(termios.error):  # Linux still answers here
+            self.echo_is_back = bool(termios.tcgetattr(self.fd)[3] & termios.ECHO)
+        os.close(self.fd)
+        return os.waitstatus_to_exitcode(status)
+
+
+def test_setup_never_shows_a_key_even_one_pasted_too_early(tmp_path: Path) -> None:
     (tmp_path / "config.toml").touch()
-    answers = ["zzid", "zzsecretkey", "Jo B", "jo@example.org", "zzfinn", "", "", ""]
-    pid, fd = pty.fork()
-    if pid == 0:  # pragma: no cover (the child)
-        os.chdir(tmp_path)
-        os.execve(sys.executable, [sys.executable, "-m", "newsengine", "setup", "--offline"], ENV)
-    screen = b""
-    asked = 0
-    try:
-        while select.select([fd], [], [], 60)[0]:
-            try:
-                data = os.read(fd, 4096)
-            except OSError:  # the other side is gone
-                break
-            if not data:
-                break
-            screen += data
-            last = screen.rsplit(b"\n", 1)[-1].rstrip()
-            if last.startswith(b"  ") and last.endswith(b":") and answers:
-                os.write(fd, answers.pop(0).encode() + b"\n")
-                asked += 1
-                screen += b"\n"
-    finally:
-        os.close(fd)
-        os.waitpid(pid, 0)
-    text = screen.decode()
-    assert not answers, text
-    assert "Jo B" in text  # a name is shown, a key never
-    assert "zz" not in text, text
+    who = Screen(tmp_path, "-c", SLOW_SETUP)
+    who.wait_for("Key ID (hidden, Enter skips):")
+    who.type("zzid\n")
+    who.wait_for("Secret key (hidden, Enter skips):")
+    who.type("zzsecretkey\n")
+    who.wait_for("Testing...")
+    who.type("zzsecretkey\nzzagain")  # did it work? paste it once more
+    who.wait_for("Your name (Enter skips):")
+    who.type("Jo B\n")
+    who.wait_for("Your email (Enter skips):")
+    who.type("jo@example.org\n")
+    who.wait_for("Testing...")
+    who.type("zzfinn\n")  # the next key, before it is asked for
+    for _ in range(4):
+        who.wait_for("skips):")
+        who.type("\n")
+    who.wait_for("Checking everything.")
+    assert who.end() == 0, who.text
+    assert "Jo B" in who.text  # a name is shown, a key never
+    assert "zz" not in who.text, who.text
     saved = read_env(tmp_path / ".env")
-    names = ("ALPACA_API_KEY_ID", "ALPACA_API_SECRET_KEY", "FINNHUB_API_KEY")
-    assert [saved[n] for n in names] == ["zzid", "zzsecretkey", "zzfinn"]
+    assert saved["SEC_USER_AGENT"] == "NewsEngine Jo B jo@example.org"
+    assert saved["ALPACA_API_SECRET_KEY"] == "zzsecretkey"  # pragma: allowlist secret
+    assert "FINNHUB_API_KEY" not in saved
     assert (tmp_path / ".env").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("at", ["Key ID", "Secret key", "Testing...", "Your name", "Your email"])
+def test_one_ctrl_c_stops_setup(tmp_path: Path, at: str) -> None:
+    (tmp_path / "config.toml").touch()
+    who = Screen(tmp_path, "-c", SLOW_SETUP)
+    answers = {"Key ID": "zzid", "Secret key": "zzsecretkey", "Testing...": "", "Your name": "Jo"}
+    for place, answer in [*answers.items(), ("Your email", "")]:
+        who.wait_for(place)
+        if place != "Testing...":
+            who.wait_for("): ")
+        if place == at:
+            break
+        if answer:
+            who.type(answer + "\n")
+    who.type("\x03")
+    assert who.end(8) == 130, who.text
+    assert who.echo_is_back
+    assert who.text.rstrip().endswith("stopped") and "Traceback" not in who.text
+    assert (tmp_path / ".env").exists() == at.startswith("Your")  # what was saved stays
 
 
 # ---------------------------------------------------------------- the service
@@ -224,7 +305,7 @@ async def test_install_status_restart_uninstall(
         assert f"process {first}" in capsys.readouterr().out
         assert await service.install(cfg, mac, repo) == 0  # again: a new process
         assert (tools / "pid").read_text() != first
-        assert service.uninstall(mac) == 0
+        assert await service.uninstall(mac) == 0
     finally:
         if (tools / "pid").exists():
             os.kill(int((tools / "pid").read_text()), signal.SIGKILL)

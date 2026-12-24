@@ -23,6 +23,7 @@ from typing import Any
 
 import pytest
 
+from newsengine.classify import classify_text
 from newsengine.clock import FakeClock
 from newsengine.cluster import Clusterer, HashingEmbedder
 from newsengine.config import DEFAULT_TICKERS, ClusteringSettings, Settings
@@ -31,8 +32,9 @@ from newsengine.news.normalise import to_article
 from newsengine.news.relevance import RelevanceGate
 from newsengine.scoring.score import NewsVerdict, judge
 from newsengine.store.memory import InMemoryStore
+from newsengine.taxonomy import EventType
 from tests.conftest import REPO_ROOT
-from tests.unit.cluster.helpers import T0
+from tests.unit.cluster.helpers import T0, make_article
 
 CFG = Settings(_env_file=None)
 GATE = RelevanceGate(DEFAULT_TICKERS)
@@ -143,3 +145,113 @@ async def test_another_companys_news_is_digested_not_pushed(ticker: str, headlin
     story, v = out
     assert story.flags == ["about_other"]
     assert not v.critical and not v.heavy and v.n >= DIGEST_FROM
+
+
+# ------------------------------------------------------------------ review of PR #34
+@pytest.mark.parametrize(
+    ("ticker", "headline"),
+    [
+        # "U.S." with dots is the government too
+        ("NVDA", "U.S. bans Nvidia chip sales to China"),
+        ("AAPL", "U.S. bans import of Apple Watches"),
+        ("NVDA", "U.S. restricts Nvidia chip exports to China"),
+        ("NVDA", "U.S. tells Nvidia to stop selling AI chips to China"),
+        ("NVDA", "U.K. bans Nvidia chip exports to Russia"),
+        ("NVDA", "E.U. bans sales of Nvidia chips to Russia"),
+        ("NVDA", "Biden bans Nvidia chip exports to China"),
+        # endings of an exit
+        ("AAPL", "Apple CFO Kevan Parekh to leave this year"),
+        ("MSFT", "Microsoft CFO Amy Hood to depart this summer"),
+        ("GOOGL", "Alphabet CFO exits in latest shake-up"),
+        ("GOOGL", "Alphabet CFO Anat Ashkenazi departs less than two years into job"),
+        ("NVDA", "Jensen Huang, Nvidia CEO, takes medical leave"),
+        ("NVDA", "Nvidia CEO Jensen Huang, 63, to step down"),
+        ("NVDA", "CEO of Nvidia resigns"),
+        ("MSFT", "Microsoft stunned as CEO Nadella quits"),
+        # second names of the company
+        ("AMZN", "Amazon stock falls as e-commerce giant lowers forecast"),
+        ("AAPL", "Apple earnings: iPhone maker lowers forecast"),
+        ("MSFT", "Microsoft drops after software giant cuts guidance"),
+        ("GOOGL", "Alphabet shares fall after search giant lowers outlook"),
+        ("NVDA", "Nvidia warns investors of $5.5 billion charge on H20 chips"),
+        # a side remark is not a denial
+        ("AAPL", "Apple CEO John Ternus resigns, denies rift with board"),
+        ("NVDA", "Nvidia cuts forecast, says no plans for layoffs"),
+    ],
+)
+async def test_true_news_still_pushes(ticker: str, headline: str) -> None:
+    out = await judged(ticker, headline)
+    assert out is not None and out[1].critical, headline
+
+
+@pytest.mark.parametrize(
+    ("ticker", "headline"),
+    [
+        ("AAPL", "Apple warns of iPhone shipment delays"),
+        ("AAPL", "Apple warns memory chip shortage will hit iPhone supply"),
+        ("NVDA", "Nvidia warns supply constraints will persist"),
+        ("AMZN", "Amazon warns consumers are pulling back"),
+        ("NVDA", "Nvidia's chief executive leaves with $3 billion payout"),
+        ("AAPL", "Ottawa bans sale of Apple devices"),
+        ("NVDA", "Nvidia CEO says export controls hurt US"),
+        ("GOOGL", "Google Cloud CEO Thomas Kurian to step down"),
+        ("NVDA", "Micron lifts sales forecast on demand from Nvidia"),
+    ],
+)
+async def test_unknown_wording_is_digested_never_silent(ticker: str, headline: str) -> None:
+    out = await judged(ticker, headline)
+    assert out is not None
+    story, v = out
+    assert story.flags and not v.critical and not v.heavy
+    assert v.n >= DIGEST_FROM, headline
+
+
+@pytest.mark.parametrize(
+    ("ticker", "headline"),
+    [
+        ("NVDA", "Nvidia CEO Jensen Huang hits out at US chip curbs"),
+        ("NVDA", "Jensen Huang lashes out at AI doomers"),
+        ("AMZN", "Amazon CEO Jassy retires Echo Show brand"),
+        ("AAPL", "Apple denies report that Ternus is leaving"),
+        ("AAPL", "Apple CEO to step down, report says; company denies it"),
+    ],
+)
+async def test_these_never_push(ticker: str, headline: str) -> None:
+    out = await judged(ticker, headline)
+    assert out is not None and not out[1].critical
+
+
+@pytest.mark.parametrize(
+    ("ticker", "first", "second"),
+    [
+        (
+            "AMZN",
+            "Amazon stock falls as e-commerce giant lowers forecast",
+            "Amazon cuts third-quarter forecast",
+        ),
+        (
+            "MSFT",
+            "Microsoft CEO Satya Nadella to step down",
+            "Microsoft stunned as CEO Nadella quits",
+        ),
+        (
+            "NVDA",
+            "US bans Nvidia chip sales to China",
+            "Nvidia says it will comply after US bans chip sales to China",
+        ),
+    ],
+)
+async def test_two_newsrooms_still_confirm_each_other(ticker: str, first: str, second: str) -> None:
+    clock = FakeClock(T0)
+    cl = clusterer(clock)
+    await cl.ingest([make_article(first, ticker, T0)])
+    clock.advance(180)
+    await cl.ingest([make_article(second, ticker, clock.now(), outlet="bloomberg")])
+    [story] = cl.stories(ticker)
+    assert judge(story, CFG).critical
+
+
+def test_a_title_of_pages_does_not_hold_up_the_engine() -> None:
+    title = "nvidia ceo " * 1000 + "leaves"
+    c = classify_text(title, aliases=["NVDA", "Nvidia"], executives=["Jensen Huang"])
+    assert c.event_type in EventType

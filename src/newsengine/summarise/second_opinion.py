@@ -159,7 +159,7 @@ class SecondOpinion:
         call = settings.summariser.model_copy(
             update={
                 **cfg.model_dump(exclude={"enabled", "deadline_s"}),
-                "estimate_input_tokens": 1000,
+                "estimate_input_tokens": 1500,
             }
         )
         self.claude = ClaudeSummariser(call, client, api_key=key, clock=clock)

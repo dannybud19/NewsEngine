@@ -20,9 +20,12 @@ The four critical types (they may interrupt before the price moves) are not plai
 Each one also asks **whose** news it is: the watched company must be the one that guides, that
 loses its CEO, that a government acts on, or that is being bought. The answer is yes, no
 ("Microsoft to buy Nvidia chips" is no takeover of Nvidia) or doubt. Doubt, like a denial
-("Apple denies ..."), keeps the event type and sets a flag, ``about_other`` or ``denial``; the
-scorer then sends the story to the digest instead of interrupting [O-83]. Without ``aliases``
-nobody is watching, so the wording alone decides.
+("Apple denies ..."), keeps the event type and sets a flag (``about_other``, ``unsure`` or
+``denial``); the scorer then sends the story to the digest instead of interrupting [O-83].
+Without ``aliases`` nobody is watching, so the wording alone decides.
+
+The rule for new patterns: what is not known to be harmless is ``unsure``, never ``OTHER``.
+``_floor`` holds the rough wordings that must reach the digest whatever the finer rules say.
 
 No LLM classifier in the MVP (O-27). Event types come only from ``taxonomy`` (O-23).
 """
@@ -49,11 +52,13 @@ SNIPPET_CONFIDENCE: Final[float] = 0.6
 HEDGE_FACTOR: Final[float] = 0.7
 NO_MATCH_CONFIDENCE: Final[float] = 0.5  # OTHER when nothing matched
 SNIPPET_CHARS: Final[int] = 300
+HEADLINE_CHARS: Final[int] = 300  # a title of pages would hold up the engine
 RUMOUR_FLAG: Final[str] = "rumour"
 DENIAL_FLAG: Final[str] = "denial"  # somebody says it is not so
-# may be another company's event, or only the background of this company's story
-ABOUT_OTHER_FLAG: Final[str] = "about_other"
-DOUBT_FLAGS: Final[frozenset[str]] = frozenset({DENIAL_FLAG, ABOUT_OTHER_FLAG})
+ABOUT_OTHER_FLAG: Final[str] = "about_other"  # another company's event
+# this company's, but only the background of the story, or worded in a way the rules do not know
+UNSURE_FLAG: Final[str] = "unsure"
+DOUBT_FLAGS: Final[frozenset[str]] = frozenset({DENIAL_FLAG, ABOUT_OTHER_FLAG, UNSURE_FLAG})
 # Only with the second opinion on [O-96]: every article of the story's type has it
 RAISED_FLAG: Final[str] = "claude_raised"
 QUESTIONED_FLAG: Final[str] = "claude_questioned"  # no interrupt at a flat price
@@ -260,7 +265,9 @@ _HEDGE = _rx(
     r"\brumou?r(?:s|ed)?\b",
     r"\bexplor(?:es|ing)\b",
     # wished for, threatened or drafted, not done
-    r"\b(?:mulls?|threatens?|threatened|proposes?|drafts?)\b",
+    r"\b(?:mulls?|proposes?|drafts?)\b",
+    r"\bthreaten(?:s|ed)?\s+(?:to\b|.{0,30}\bwith\b|(?:new |\d+% )*(?:tariffs?|bans?|sanctions))",
+    r"\b(?:analysts?|investors?|traders?|wall street) (?:expects?|sees?|predicts?|bets?)\b",
     r"\b(?:senators?|lawmakers?|critics|activists|unions?|groups?)\b.{0,20}"
     r"\b(?:urges?|push(?:es)?|calls?|press(?:es)?|asks?|wants?|seeks?)\b",
 )
@@ -293,15 +300,28 @@ _CLAUSE = re.compile(
     r"[,;:]|\b(?:as|after|while|when|because|since|before|but|despite|amid|though)\b", re.I
 )
 # ... unless what follows still points back at the company.
-_SAME_SUBJECT = re.compile(
-    r"(?:(?:it|its|he|she|they|the|company|chipmaker|chip|maker|tech|giant|firm|group|"
+_SAME_SUBJECT: Final = (
+    r"(?:it|its|he|she|they|the|company|firm|group|(?:tech|technology) (?:giant|titan|major)|giant|"
+    r"world's|largest|biggest|most valuable|american|us|u\.s\.|takes|goes|chief executive|"
     r"management|board|now|also|again|then|will|to|has|says?|sharply|unexpectedly|"
     # its own numbers: "as sales outlook tops estimates"
     r"revenues?|sales|profits?|earnings|income|margins?|growth|cloud|ai|azure|aws|ads?|"
     r"services|operating|quarterly|annual|full-year|(?:first|second|third|fourth)-quarter|"
-    r"q[1-4]|on|over|weak|strong|soft|upbeat|downbeat)\s*)*",
-    re.IGNORECASE,
+    r"q[1-4]|on|over|weak|strong|soft|upbeat|downbeat)(?!\w)"
 )
+# What newsrooms call each company the second time they name it. Not shared: in "Nvidia falls
+# as e-commerce giant cuts forecast" somebody else cuts.
+_SECOND_NAMES: Final[dict[str, str]] = {
+    "nvidia": r"(?:ai |ai chip |chip |gpu )?(?:giant|leader|darling|bellwether)|chip ?maker|"
+    r"(?:ai )?chip (?:maker|designer)|gpu maker",
+    "apple": r"i(?:phone|pad)[ -]maker|mac maker",
+    "microsoft": r"software (?:giant|maker|company|major)|windows (?:maker|giant)|"
+    r"xbox (?:maker|owner)",
+    "google": r"(?:internet |online )?(?:search|internet|advertising|ad) (?:giant|company|leader)|"
+    r"google(?:'s)? (?:parent|owner)|youtube (?:owner|parent)|android maker",
+    "amazon": r"(?:online |internet |world's largest )?(?:e-?commerce|online|retail|cloud) "
+    r"(?:giant|retailer|company|leader|titan)|(?:online |internet )?retailer|e-?tailer",
+}
 # Names that share headlines with the watched five. Only used to notice that a sentence is
 # about one of them; a missing name costs nothing but that hint.
 _OTHERS = re.compile(
@@ -320,6 +340,7 @@ class Who:
     firm: re.Pattern[str]  # the company only
     leader: re.Pattern[str] | None  # full names
     surname: re.Pattern[str] | None  # surnames, trusted only next to the company's name
+    itself: re.Pattern[str]  # words that point back at the company
 
     def mentions(self, text: str) -> list[re.Match[str]]:
         """Where the text names the company itself, not somebody described by it."""
@@ -344,17 +365,25 @@ def _watch(aliases: tuple[str, ...], executives: tuple[str, ...]) -> Who | None:
     names |= {_CORP_SUFFIX.sub("", n).strip() for n in names} - {""}
     people = {e.strip().lower() for e in executives if e.strip()}
     firm = names - people - _PRODUCT_NAMES
+    surnames = sorted({re.escape(p.split()[-1]) for p in people})
+    second = [rx for name, rx in _SECOND_NAMES.items() if name in names]
     return Who(
         any_name=_names(sorted(names | people), plural=True),
         firm=_names(sorted(firm or names)),
         leader=_names(sorted(people)) if people else None,
         surname=_names(sorted({p.split()[-1] for p in people})) if people else None,
+        itself=re.compile(
+            rf"(?:(?:{'|'.join([*second, *surnames, _SAME_SUBJECT])})\s*)*", re.IGNORECASE
+        ),
     )
 
 
 def watch(aliases: Sequence[str], executives: Sequence[str] = ()) -> Who | None:
     """None when there is no company to watch: then the wording alone decides."""
     return _watch(tuple(aliases), tuple(executives))
+
+
+_NOBODY = re.compile(rf"(?:{_SAME_SUBJECT}\s*)*", re.IGNORECASE)
 
 
 def _is_subject(text: str, start: int, who: Who) -> bool:
@@ -364,14 +393,32 @@ def _is_subject(text: str, start: int, who: Who) -> bool:
     if not before:
         return False
     gap = text[before[-1].end() : start]
-    if _OTHERS.search(gap):
-        return False
+    return _OTHERS.search(gap) is None and _points_back(gap, who)
+
+
+_ASIDE = re.compile(r",[^,]*,")  # ", 63, " and ", who succeeded Tim Cook, "
+
+
+def _points_back(gap: str, who: Who | None) -> bool:
+    """What stands between a name and a verb starts no clause with a subject of its own."""
+    gap = _ASIDE.sub(" ", gap)
     clauses = list(_CLAUSE.finditer(gap))
-    return not clauses or _SAME_SUBJECT.fullmatch(gap[clauses[-1].end() :].strip()) is not None
+    if not clauses:
+        return True
+    rest = gap[clauses[-1].end() :].strip()
+    return (who.itself if who is not None else _NOBODY).fullmatch(rest) is not None
 
 
-# (type, may be another company's, where in the text)
-_Hit = tuple[EventType, bool, int] | None
+_SURE: Final = ""
+# (type, _SURE or the flag that says why not, where in the text)
+_Hit = tuple[EventType, str, int] | None
+
+
+def _whose(text: str, start: int, who: Who) -> str:
+    """The flag for an event at ``start`` that is not clearly the watched company's: somebody
+    else is named, or the company is there and only the wording is unknown."""
+    named = any(m.end() <= start for m in who.mentions(text))
+    return UNSURE_FLAG if named and not _OTHERS.search(text) else ABOUT_OTHER_FLAG
 
 
 # ------------------------------------------------------------------ guidance
@@ -394,7 +441,7 @@ _GUIDE: Final = (
     rf"{_METRIC}\s+(?:targets?|goals?|estimates?|projections?))"
 )
 _CMP: Final = (
-    r"(?:quarter|(?:full|fiscal|next)[- ]year|q[1-4]|20\d\d|estimates?|expectations|"
+    r"(?:quarter|(?:full|fiscal)[- ]year|q[1-4]|20\d\d|estimates?|expectations|"
     r"consensus|targets?|below|above|decline|fall|drop|short|slow\w*|street)"
 )
 _CAPEX: Final = r"(?:capex|capital (?:spending|expenditures?))"
@@ -413,7 +460,7 @@ _GUIDANCE = _rx(
     r"exceed|below|above|spook|dent)\w*\b",
     r"\b(?:guidance|outlook|forecast)\b.{0,25}\bdisappoint(?:s|ed)?\b",
     r"\bwarn(?:s|ed|ing)?\b(?!.{0,60}\b(?:hack|phish|scam|flaw|vulnerab|malware|fake|counterfeit|"
-    r"fraud)\w*).{0,60}\b(?:revenues?|profits?|sales|earnings|margins?|guidance|outlook|"
+    r"fraud)\w*).{0,60}\b(?:growth|revenues?|profits?|sales|earnings|margins?|guidance|outlook|"
     r"shortfall|demand|spending|costs?)\b",
     r"(?<!\bthat )\bforecasts? .{0,40}\b(?:revenue|sales|profit|earnings|growth|margins?)\b",
     rf"\bforecasts? .{{0,40}}\b{_CAPEX}\b",
@@ -424,7 +471,8 @@ _GUIDANCE = _rx(
     r".{0,25}\b(?:this|next) (?:fiscal )?(?:quarter|year)\b",
     rf"\bsees\b.{{0,30}}\b{_CAPEX}\b",
     # money it tells investors it will lose: "to record $5.5B charge"
-    r"\b(?:faces?|records?|takes?|books?|expects?|flags?|warns? of)\b.{0,20}\$[\d.,]+.{0,35}"
+    r"\b(?:faces?|records?|takes?|books?|expects?|flags?|warns? (?:investors |shareholders )?of)\b"
+    r".{0,20}\$[\d.,]+.{0,35}"
     r"\b(?:charge|hit|write-?(?:down|off)|impairment)\b"
     r"(?!.{0,25}\b(?:fines?|settlement|lawsuit|ruling|verdict)\b)",
     r"\bwrites? (?:off|down)\b.{0,20}\$[\d.,]+",
@@ -442,7 +490,7 @@ _GUIDANCE = _rx(
     rf"\b{_METRIC}\s+(?:\w+\s+){{0,2}}?(?:will|to|would)\s+(?:\w+\s+){{0,2}}?(?:miss|fall|decline|"
     rf"drop|come in|be)\b.{{0,40}}\b(?:{_GUIDE}|targets?|expectations|estimates|quarter|year)\b",
 )
-_FROM = re.compile(r"(?:\s+\w+){0,2}?\s+(?:from|by|at|for)\s+(?:\w+\s+)?", re.IGNORECASE)
+_FROM = re.compile(r"\s+(?:from|by|at)\s+(?:the\s+)?", re.IGNORECASE)
 
 
 def _guidance(text: str, who: Who | None) -> _Hit:
@@ -450,24 +498,26 @@ def _guidance(text: str, who: Who | None) -> _Hit:
     if not hits:
         return None
     if who is None:
-        return _E.GUIDANCE, False, hits[0].start()
+        return _E.GUIDANCE, _SURE, hits[0].start()
     named = {m.start() for m in who.mentions(text)}
     for m in hits:
         # or after it: "profit warning from Apple", "weak forecast by Amazon"
         after = _FROM.match(text, m.end())
         if _is_subject(text, m.start(), who) or (after is not None and after.end() in named):
-            return _E.GUIDANCE, False, m.start()
-    return _E.GUIDANCE, True, hits[0].start()
+            return _E.GUIDANCE, _SURE, m.start()
+    return _E.GUIDANCE, _whose(text, hits[0].start(), who), hits[0].start()
 
 
 # ------------------------------------------------------------------ government action
 
 _GOV: Final = (
-    r"\b(?:us|usa|u\.s\.|united states|america|china|chinese|beijing|washington|eu|european union|"
-    r"brussels|governments?|regulators?|commerce department|white house|trump|president|congress|"
+    r"\b(?:us|usa|u\.s\.(?:a\.)?|u\.k\.|e\.u\.|united states|america|china|chinese|beijing|"
+    r"washington|eu|european union|brussels|governments?|regulators?|commerce department|"
+    r"white house|trump|biden|administration|ministry|president|congress|"
     r"senate|pentagon|fcc|faa|itc|trade (?:agency|commission)|state|india|russia|kremlin|japan|"
     r"south korea|germany|france|italy|spain|uk|britain|turkey|indonesia|iran|brazil|taiwan|"
-    r"netherlands|australia|canada|vietnam|malaysia|saudi arabia|uae)\b"
+    r"netherlands|australia|canada|vietnam|malaysia|saudi arabia|uae)"
+    r"(?!\w)"  # not \b: "U.S." ends in a dot
 )
 _CONTROLS: Final = (
     r"(?:tariffs?|dut(?:y|ies)|bans?|curbs?|restrictions?|lev(?:y|ies)|embargo|"
@@ -531,7 +581,8 @@ _BACKGROUND = re.compile(r"\b(?:as|after|amid|despite|since|following)\b", re.IG
 _REACTION = re.compile(
     r"\b(?:shares?|stock|falls?|fell|drops?|slumps?|sinks?|slides?|plunges?|tumbles?|slips?|"
     r"rises?|rose|jumps?|soars?|surges?|rall(?:y|ies)|gains?|climbs?|loses?|halts?|pauses?|stops?|"
-    r"names?|named|appoints?|taps|interim|successor)\b",
+    r"names?|named|appoints?|taps|interim|successor|hit|reels?|stunned|shocked|rocked|shaken|"
+    r"turmoil)\b",
     re.IGNORECASE,
 )
 
@@ -550,6 +601,22 @@ def _next_comma(text: str, start: int) -> int:
 def _is_background(text: str, start: int) -> bool:
     lead = _BACKGROUND.search(text, 0, start)
     return lead is not None and _REACTION.search(text, 0, lead.start()) is None
+
+
+def _only_talk(text: str, m: re.Match[str]) -> bool:
+    """ "Nvidia CEO says export controls hurt US", "Chinese firms rent Nvidia chips to dodge US
+    ban": about rules that stand already."""
+    return (
+        m.re is _GOV_NOUN
+        and re.search(
+            r"\b(?:says?|said|calls?|critici[sz]es|slams|blasts|hails|defends|warns|"
+            r"discuss(?:es)?|(?:hits|lashes|speaks) out (?:at|against)|evad\w+|dodg\w+|skirt\w*|"
+            r"circumvent\w*|bypass\w*)\s+(?:(?:the|new|chip|us|u\.s\.)\s+){0,3}$",
+            text[: m.start()],
+            re.IGNORECASE,
+        )
+        is not None
+    )
 
 
 def _own_ban(text: str, m: re.Match[str], who: Who) -> bool:
@@ -584,13 +651,17 @@ def _gov_action(text: str, who: Who | None) -> _Hit:
     if not hits:
         return None
     if who is None:
-        return _E.GOV_ACTION, False, min(m.start() for m in hits)
+        return _E.GOV_ACTION, _SURE, min(m.start() for m in hits)
     ours = who.mentions(text)
+    flag = ABOUT_OTHER_FLAG
     for m in hits:
         later = _LATER.search(text, m.end())
         end = later.start() if later else len(text)
         named = [n for n in ours if n.start() < end]
-        if not named or _UNHURT.search(text) or _is_background(text, m.start()):
+        if not named or _UNHURT.search(text):
+            continue
+        if _is_background(text, m.start()) or _only_talk(text, m):
+            flag = UNSURE_FLAG
             continue
         # another company in the same sentence takes the action, ours only watches
         earlier = list(_LATER.finditer(text, 0, m.start()))
@@ -600,8 +671,8 @@ def _gov_action(text: str, who: Who | None) -> _Hit:
         if any(begin <= n.start() < clause_end for n in named) or not _OTHERS.search(
             text, begin, clause_end
         ):
-            return _E.GOV_ACTION, False, m.start()
-    return _E.GOV_ACTION, True, hits[0].start()
+            return _E.GOV_ACTION, _SURE, m.start()
+    return _E.GOV_ACTION, flag, hits[0].start()
 
 
 # ------------------------------------------------------------------ an executive leaves
@@ -621,19 +692,24 @@ _MONTH: Final = (
 # leave guidance unchanged and exit meetings.
 _NO_OBJECT: Final = (
     r"(?=\s*(?:$|[,;:.!?)\u2013\u2014-]|(?:as|after|amid|following|by|next|effective|over|"
-    r"abruptly|unexpectedly|suddenly|immediately|with immediate|"
-    r"to (?:join|lead|run|start|head|take|pursue|focus|become)|in (?:an?|"
+    r"less than|later|this (?:year|month|week|quarter|spring|summer|autumn|fall|winter)|"
+    r"on (?:mon|tues|wednes|thurs|fri)day|abruptly|unexpectedly|suddenly|"
+    r"immediately|with immediate|"
+    r"to (?!visit|meet|attend|see|tour)\w+|in (?:an?|"
     + _MONTH
-    + r"|20\d\d|shock|surprise|abrupt|sudden|early|"
-    r"late)|at (?:the )?end|for (?!(?:\w+ )?" + _PLACES + r")|"
+    + r"|latest|20\d\d|shock|surprise|abrupt|sudden|early|"
+    r"late)|at (?:the )?(?:end|year)|for (?!(?:\w+ )?" + _PLACES + r")|"
     r"(?:the |his |her |its |their )?(?:role|post|job|position|helm|company|firm|board|"
     r"chipmaker|top job)|(?:hours|days|weeks|months|years))\b|FIRM))"
 )
-_GO: Final = r"(?:leav(?:e|es|ing)|left|depart(?:s|ed|ing)?|exit(?:s|ed|ing)?|quit(?:s|ting)?)"
+_GO: Final = (
+    r"(?:leav(?:e|es|ing)|left|depart(?:s|ed|ing)?|exit(?:s|ed|ing)?|quit(?:s|ting)?|"
+    r"retir(?:e|es|ed|ing))"
+)
 _OUT: Final = (
     r"(?:resign(?:s|ed|ing)?|step(?:s|ped|ping)? (?:down|aside)|ousted|sacked|"
     r"fired(?!\s+(?:back|up|off))|(?:dismissed|removed|replaced)(?=\s+(?:as|by|after|from)\b)|"
-    r"retir(?:e|es|ed|ing)|dies|died|medical leave|leave of absence|parts? ways|out (?:as|at)|"
+    r"dies|died|medical leave|leave of absence|parts? ways|out (?:as|at)|"
     r"to exit|(?:to )?hands? (?:over )?(?:the )?reins)"
 )
 # "Huang's resignation", "CEO departure"; but not "Jassy announces departure of an AI manager"
@@ -650,6 +726,14 @@ _BACK = _rx(
     rf".{{0,20}}\b{_TOP_ROLE}",
 )
 _PERSON_FIRST = _rx(rf"\b{_OUT}\b", rf"\b{_GO}\b{_NO_OBJECT}")
+# Known to be harmless; any other ending that is not in _NO_OBJECT leaves the exit unsure.
+_ELSEWHERE = re.compile(
+    r"\s+(?:for\s+)?(?:(?:the|a|an|his|her|its|to|its)\s+)?(?:\w+\s+)?"
+    rf"(?:{_PLACES}|u\.?s\.?|stage|meeting|summit|event|talks|room|door|open|impression|mark|"
+    r"conference|dinner|call|unchanged|behind)\b",
+    re.IGNORECASE,
+)
+_ANY_GO = _rx(rf"\b{_GO}\b")
 _ROLE_LAST = _rx(
     rf"\b(?:{_OUT}|{_GO})(?:\s+(?:as|from)\b|,).{{0,40}}?\b(?P<role>{_TOP_ROLE})",
     rf"\b(?:resignation|departure|exit|ouster|death|retirement) of\b.{{0,30}}?\b"
@@ -673,42 +757,62 @@ def _exit_rx(who: Who) -> tuple[re.Pattern[str], re.Pattern[str]]:
     return go, _rx(rf"{_REMOVES}(?:\w+\s+){{0,3}}?(?P<who>{target})")
 
 
+_FORCED_OUT = re.compile(r"(?:'s)?\s+(?:(?:is|was|forced|pushed|to be)\s+)*", re.IGNORECASE)
+
+
 def _exec_exit(text: str, who: Who | None) -> _Hit:
     if _BACK.search(text):  # "Huang returns as Nvidia CEO": he is not leaving
-        return _E.EXEC_CHANGE_PLANNED, False, 0
+        return _E.EXEC_CHANGE_PLANNED, _SURE, 0
     go = _PERSON_FIRST if who is None else _exit_rx(who)[0]
-    exits = [m for m in go.finditer(text) if not _NOT_EXIT.match(text, m.end())]
+    exits = [(m, _SURE) for m in go.finditer(text) if not _NOT_EXIT.match(text, m.end())]
+    known = {m.start() for m, _ in exits}
+    exits += [
+        (m, UNSURE_FLAG)
+        for m in _ANY_GO.finditer(text)
+        if m.start() not in known
+        and not _NOT_EXIT.match(text, m.end())
+        and not _ELSEWHERE.match(text, m.end())
+    ]
     roles = [m for m in re.finditer(rf"\b{_TOP_ROLE}", text, re.I) if not _was(text, m.start())]
-    # who is leaving: (position, whose executive); True = ours
-    people = [(m, who is None or _runs(text, m, who)) for m in roles]
+    # who is leaving, and the flag when that is not our CEO or CFO
+    people = [(m, _runs(text, m, who)) for m in roles]
     if who is not None:
-        people += [(m, True) for m in _own_people(text, who)]
-    found: list[bool] = []
-    for p, ours in people:
-        for x in exits:
+        people += [(m, _SURE) for m in _own_people(text, who)]
+    found: list[str] = []
+
+    def leaves(flag: str, at: int) -> None:
+        found.append(flag or (UNSURE_FLAG if _is_background(text, at) else _SURE))
+
+    for p, flag in people:
+        for x, unknown in exits:
             gap = text[p.end() : x.start()]
-            if 0 <= x.start() - p.end() <= 40 and not _new_subject(gap):
-                found.append(ours and not _is_background(text, x.start()))
+            if not 0 <= len(gap) <= 60 or x.start() < p.end():
+                continue
+            if x.group().lower().startswith("out ") and not _FORCED_OUT.fullmatch(gap):
+                continue  # "Huang hits out at US chip curbs"
+            if not _new_subject(gap, who):
+                leaves(flag or unknown, x.start())
         noun = _NOUN_GAP.match(text, p.end())
         if noun is not None and re.compile(_OUT_NOUN, re.I).match(text, noun.end()):
-            found.append(ours and not _is_background(text, noun.end()))
+            leaves(flag, noun.end())
         removed = None if who is None else _exit_rx(who)[1].search(text)
         if removed is not None and removed.start("who") <= p.start() < removed.end("who"):
-            found.append(ours)
+            found.append(flag)
     for m in _ROLE_LAST.finditer(text):  # "Nadella stepping down as Microsoft chief executive"
         role = next(r for r in (m.group("role"), m.group("role2")) if r)
         at = m.end() - len(role)
         found += [
-            ours or (who is not None and _is_ours(text, m.start(), at, who))
-            for p, ours in people
+            _SURE if who is not None and _is_ours(text, m.start(), at, who) else flag
+            for p, flag in people
             if p.start() == at
         ]
     for m in _GIVES_UP.finditer(text):
-        found.append(who is None or _is_ours(text, m.start(), m.start("role"), who))
+        ours = who is None or _is_ours(text, m.start(), m.start("role"), who)
+        found.append(_SURE if ours else ABOUT_OTHER_FLAG)
     if found:
-        return _E.EXEC_EXIT, not any(found), 0
+        return _E.EXEC_EXIT, min(found, key=(_SURE, UNSURE_FLAG, ABOUT_OTHER_FLAG).index), 0
     if who is not None and _DIVISION_HEAD.search(text) and who.mentions(text):
-        return _E.EXEC_CHANGE_PLANNED, False, 0
+        return _E.EXEC_CHANGE_PLANNED, _SURE, 0
     return None
 
 
@@ -743,28 +847,46 @@ _SPEAKS = re.compile(
 )
 
 
-def _new_subject(gap: str) -> bool:
+def _new_subject(gap: str, who: Who | None) -> bool:
     spoke = _SPEAKS.search(gap)
     if spoke is not None:  # "Nadella says the AI chief is leaving"
-        return _SAME_SUBJECT.fullmatch(gap[spoke.end() :].strip()) is None
-    clauses = list(_CLAUSE.finditer(gap))
-    if not clauses:
-        return False
-    rest = gap[clauses[-1].end() :].strip()
-    return _SAME_SUBJECT.fullmatch(rest) is None
+        rest = gap[spoke.end() :].strip()
+        return (who.itself if who is not None else _NOBODY).fullmatch(rest) is None
+    return not _points_back(gap, who)
 
 
-def _runs(text: str, role: re.Match[str], who: Who) -> bool:
-    """The role belongs to the watched company: "Nvidia CEO", "CEO of Nvidia"."""
-    after = re.compile(r"\s+(?:of|at)\s+(?:\w+\s+)?", re.I).match(text, role.end())
-    if after is not None and who.firm.match(text, after.end()):
-        return True
+# "Google Cloud CEO" runs a division: news, but not a push.
+_DIVISION = re.compile(
+    r"\b(?:cloud|gaming|games|ads|advertising|services|health|music|studios?|labs?|research|"
+    r"deepmind|waymo|verily|devices|stores?|search|news|maps|security|china|asia|europe|uk|india|"
+    r"japan|linkedin|github|xbox|activision|twitch|whole foods|web|retail|robotics|automotive|"
+    r"unit|subsidiary|division)\b",
+    re.IGNORECASE,
+)
+
+
+def _runs(text: str, role: re.Match[str], who: Who | None) -> str:
+    """Nothing when the role belongs to the watched company ("Nvidia CEO", "CEO of Nvidia"),
+    else the flag."""
+    if who is None:
+        return _SURE
+    of = re.compile(r"\s+(?:of|at)\s+", re.I).match(text, role.end())
+    if of is not None:
+        word = re.compile(r"\w+\s+").match(text, of.end())
+        if any(who.firm.match(text, m.end()) for m in (of, word) if m is not None):
+            return _SURE
+        return ABOUT_OTHER_FLAG
     before = [m for m in who.mentions(text) if m.end() <= role.start()]
-    if not before or who.firm.fullmatch(before[-1].group()) is None:
-        return False
-    gap = text[before[-1].end() : role.start()]
-    words = re.sub(r"^'s?", "", gap).split()
-    return len(words) <= 3 and not _CLAUSE.search(gap) and not _OTHERS.search(gap)
+    if not before:
+        return ABOUT_OTHER_FLAG
+    gap = re.sub(r"^'s?", "", text[before[-1].end() : role.start()])
+    if who.firm.fullmatch(before[-1].group()) is None or _OTHERS.search(gap):
+        return ABOUT_OTHER_FLAG
+    if not _CLAUSE.search(gap):
+        if _DIVISION.search(gap):
+            return UNSURE_FLAG
+        return _SURE if len(gap.split()) <= 3 else ABOUT_OTHER_FLAG
+    return _SURE if _CLAUSE.search(gap) and _points_back(gap, who) else ABOUT_OTHER_FLAG
 
 
 def _own_people(text: str, who: Who) -> list[re.Match[str]]:
@@ -855,37 +977,37 @@ def _deal(text: str, who: Who | None) -> _Hit:
     return None if role is None else (*role, 0)
 
 
-def _deal_role(text: str, who: Who | None) -> tuple[EventType, bool] | None:
+def _deal_role(text: str, who: Who | None) -> tuple[EventType, str] | None:
     target = _TARGET_WORDS.search(text)
     if target is None and _ACQUIRE_WORDS.search(text) is None:
         return None
     if who is None:
-        return (_E.TAKEOVER_TARGET if target else _E.MA_ACQUIRER), False
+        return (_E.TAKEOVER_TARGET if target else _E.MA_ACQUIRER), _SURE
     private = re.search(rf"\btak(?:e|es|ing) {who.firm.pattern} private\b", text, re.I)
     if private is not None:
-        return _E.TAKEOVER_TARGET, False
+        return _E.TAKEOVER_TARGET, _SURE
     passive = _PASSIVE_BY.search(text)
     if passive is not None:
         if _is_subject(text, passive.start(), who):
-            return _E.TAKEOVER_TARGET, False
+            return _E.TAKEOVER_TARGET, _SURE
         ours = {m.start() for m in who.mentions(text)}
         after = [m.start() for m in who.any_name.finditer(text) if m.start() >= passive.end()]
         if after:  # "Activision agrees to be acquired by Microsoft"
-            return _E.MA_ACQUIRER, ours.isdisjoint(after)
+            return _E.MA_ACQUIRER, ABOUT_OTHER_FLAG if ours.isdisjoint(after) else _SURE
         if who.mentions(text[: passive.start()]):
             # "Microsoft buys Activision, the latest studio to be acquired": who is the target
             # is unclear, so it is digested, never pushed
-            return _E.TAKEOVER_TARGET, True
+            return _E.TAKEOVER_TARGET, ABOUT_OTHER_FLAG
     verbs = list(_ACQUIRE_VERB.finditer(text))
     if any(_buys_all(text, v, who) for v in verbs):
-        return _E.TAKEOVER_TARGET, False
+        return _E.TAKEOVER_TARGET, _SURE
     if any(_is_subject(text, v.start(), who) for v in verbs):
-        return _E.MA_ACQUIRER, False
+        return _E.MA_ACQUIRER, _SURE
     if any(_describes(text, v, who) for v in verbs):
-        return _E.TAKEOVER_TARGET, True
+        return _E.TAKEOVER_TARGET, ABOUT_OTHER_FLAG
     if verbs and any(m.start() >= verbs[0].end() for m in who.any_name.finditer(text)):
-        return _E.BIG_DEAL, False  # its chips, its shares, one of its units
-    return (_E.TAKEOVER_TARGET if target else _E.MA_ACQUIRER), True
+        return _E.BIG_DEAL, _SURE  # its chips, its shares, one of its units
+    return (_E.TAKEOVER_TARGET if target else _E.MA_ACQUIRER), ABOUT_OTHER_FLAG
 
 
 # ------------------------------------------------------------------ denials
@@ -900,15 +1022,32 @@ _DENIAL = _rx(
     r"\bnot (?:stepping down|resigning|leaving|quitting|retiring|in talks|for sale|planning|"
     r"going anywhere|considering|cutting|lowering|being (?:acquired|bought|replaced))\b",
     r"\b(?:no|not have) (?:plans?|intention|talks|truth)\b",
-    r"\b(?:won't|will not) (?:step down|resign|leave|quit|sell itself|be (?:sold|acquired))\b",
+    r"\b(?:won't|will not) (?:step down|resign|retire|leave|quit|sell itself|"
+    r"be (?:sold|acquired))\b",
     r"\b(?:calls?|called|says?|said|reports?|rumou?rs?|claims?)\b.{0,70}"
     r"\b(?:false|untrue|incorrect|inaccurate|wrong|baseless|unfounded)\b",
 )
 
 
-def is_denial(text: str) -> bool:
-    """The headline says the event did not happen or is not planned [O-83]."""
-    return _DENIAL.search(text) is not None
+# "..., company denies it" still speaks about the event before the comma
+_DENIES_THAT = re.compile(
+    r"\b(?:den(?:y|ies|ied)|dismisses|rejects)\s*(?:(?:it|this|that|the|such|any)\s*)?"
+    r"(?:reports?|claims?|rumou?rs?|story|speculation)?\s*[.!]?$|"
+    r"\bcalls? (?:it|this|that|(?:the )?(?:report|claim|rumou?r)s?)\b",
+    re.IGNORECASE,
+)
+
+
+def _denies(text: str, who: Who | None, event: EventType) -> bool:
+    """The headline says the event did not happen or is not planned [O-83]. Not when it reports
+    the event first and denies something else: "Apple CEO resigns, denies rift with board"."""
+    m = _DENIAL.search(text)
+    if m is None:
+        return False
+    cut = max(text.rfind(c, 0, m.start()) for c in ",;:")
+    if cut <= 0 or _DENIES_THAT.search(text[cut:]):
+        return True
+    return _found(text[:cut], who).get(event) != _SURE
 
 
 @dataclass(frozen=True, slots=True)
@@ -918,29 +1057,71 @@ class Classification:
     rumour: bool = False
     second_type: EventType | None = None
     denial: bool = False
-    about_other: bool = False
+    doubt: str = ""  # ABOUT_OTHER_FLAG, UNSURE_FLAG or nothing
     raised: bool = False  # the type comes from Claude, not from the rules [O-96]
     questioned: bool = False  # Claude does not see a critical event in it [O-96]
 
     @property
     def doubts(self) -> tuple[str, ...]:
         """The flags that keep a story out of the interrupts [O-83]."""
-        return tuple(
-            f for f, on in ((DENIAL_FLAG, self.denial), (ABOUT_OTHER_FLAG, self.about_other)) if on
-        )
+        return tuple(f for f in (DENIAL_FLAG if self.denial else "", self.doubt) if f)
 
 
-def _found(text: str, who: Who | None) -> dict[EventType, bool]:
-    """Every type the text matches -> True when it may be another company's event.
+# A company that warns about its business does it in endless ways ("warns supply constraints
+# will persist"). Warnings to users and customers, and about security, are not that.
+_WARNS = re.compile(r"\bwarn(?:s|ed|ing)?\b", re.IGNORECASE)
+_NOT_BUSINESS = _rx(
+    r"\b(?:windows|gmail|outlook|exchange|android|security|hack\w*|phish\w*|scam\w*|flaws?|bugs?|"
+    r"vulnerab\w*|malware|ransomware|spyware|cyber\w*|attacks?|fake|counterfeit\w*|fraud\w*|"
+    r"patch|zero-day|password\w*)\b",
+    # spoken to, not spoken about: "warns customers of", but "warns consumers are pulling back"
+    r"\bwarn(?:s|ed|ing)?\s+(?:[\w.-]+\s+){0,3}?(?:users?|customers|consumers|sellers|shoppers|"
+    r"owners|developers|employees|staff|parents|workers)\b"
+    r"(?!\s+(?:are|is|were|have|will|may|could|spend\w*)\b)",
+)
+_ROUGH_BAN = _rx(
+    r"\bban(?:s|ned|ning)?\b.{0,40}\b(?:exports?|imports?|sales?|devices?|chips?|products?)\b"
+)
+_ROUGH_EXIT = _rx(
+    rf"\b{_TOP_ROLE}.{{0,40}}\b(?:{_OUT}|{_GO})\b", rf"\b{_OUT}\b.{{0,40}}\b{_TOP_ROLE}"
+)
+_FLOOR_SEVERITY: Final = 4  # a type from here on reaches the digest by itself
+
+
+_BANK_SAYS = re.compile(r"(?:forecasts?|sees|expects?|projects?|predicts?)\b", re.IGNORECASE)
+
+
+def _floor(text: str, who: Who) -> EventType | None:
+    """Rough wordings of the critical types that no finer rule knew: digest, not silence."""
+    if _WARNS.search(text) and who.mentions(text) and not _NOT_BUSINESS.search(text):
+        return _E.GUIDANCE
+    m = _ROUGH_BAN.search(text)
+    if m is not None and not _is_subject(text, m.start(), who):
+        return _E.GOV_ACTION  # by somebody not on the list of governments
+    m = _ROUGH_EXIT.search(text)
+    if m is None or _was(text, m.start()):
+        return None
+    out = re.search(r"\bout (?:as|at)$", m.group(), re.I)
+    harmless = _ELSEWHERE.match(text, m.end()) or _NOT_EXIT.match(text, m.end())
+    return None if out or harmless else _E.EXEC_EXIT
+
+
+def _found(text: str, who: Who | None, *, floor: bool = False) -> dict[EventType, str]:
+    """Every type the text matches -> the flag that says why it is in doubt, or nothing.
     Higher severity first; ties keep the order of ``EventType``."""
-    found = {t: False for t, rx in _POSITIVE if rx.search(text)}
+    found = {t: _SURE for t, rx in _POSITIVE if rx.search(text)}
     at: dict[EventType, int] = {}
     for finder in (_deal, _gov_action, _guidance, _exec_exit):
         hit = finder(text, who)
         if hit is not None:
             found[hit[0]], at[hit[0]] = hit[1], hit[2]
     analyst = dict(_POSITIVE)[_E.ANALYST].search(text)
-    if analyst is not None and (found.get(_E.GUIDANCE) or analyst.start() < at.get(_E.GUIDANCE, 0)):
+    guides = at.get(_E.GUIDANCE)
+    if (
+        analyst is not None
+        and guides is not None
+        and (found[_E.GUIDANCE] or (analyst.start() < guides and _BANK_SAYS.match(text, guides)))
+    ):
         # "Analysts lower Microsoft estimates", "raises Nvidia price target, forecasts 40%
         # growth": the bank's forecast, not the company's
         del found[_E.GUIDANCE]
@@ -948,6 +1129,10 @@ def _found(text: str, who: Who | None) -> dict[EventType, bool]:
         found.pop(_E.MA_ACQUIRER, None)  # "HSBC upgrades Nvidia to buy"
     if _E.EXEC_EXIT in found and _PLANNED_RETIREMENT.search(text):
         found[_E.EXEC_CHANGE_PLANNED] = found.pop(_E.EXEC_EXIT)
+    if floor and who is not None and not any(SPEC[t].severity >= _FLOOR_SEVERITY for t in found):
+        rough = _floor(text, who)
+        if rough is not None:
+            found[rough] = UNSURE_FLAG if who.mentions(text) else ABOUT_OTHER_FLAG
     # Same severity: the one said first is the news, the other its reason ("Nvidia cuts revenue
     # forecast on China curbs").
     order = sorted(found, key=lambda t: (-SPEC[t].severity, at.get(t, 0), _ORDER[t]))
@@ -977,7 +1162,7 @@ def classify_text(
 ) -> Classification:
     """Classify a headline (and optional snippet) with the rules alone, for the watched
     company named by ``aliases`` and led by ``executives``."""
-    head = _plain(headline)
+    head = _plain(headline)[:HEADLINE_CHARS]
     watched = watch(aliases, executives)
     # A headline that never names the company got here on other evidence (its own feed, the
     # provider's tag): it cannot say whose news it is, so its wording alone decides.
@@ -986,7 +1171,7 @@ def classify_text(
     forced = _negative(head)
     if forced is not None:
         return Classification(forced, conf_primary or HEADLINE_CONFIDENCE)
-    found = _found(head, who)
+    found = _found(head, who, floor=True)
     source_text = head
     confidence = HEADLINE_CONFIDENCE
     if not found and snippet:
@@ -1001,10 +1186,10 @@ def classify_text(
     second = rest[0] if rest else None
     if top is _E.EARNINGS and _EARNINGS_TO_OPINION.search(source_text):
         return Classification(_E.OPINION, conf_primary or confidence, second_type=_E.EARNINGS)
-    denial = is_denial(source_text)
+    denial = _denies(source_text, who if source_text is head else watched, top)
     if conf_primary is not None:
         return Classification(
-            top, conf_primary, second_type=second, denial=denial, about_other=found[top]
+            top, conf_primary, second_type=second, denial=denial, doubt=found[top]
         )
     rumour = bool(_HEDGE.search(source_text))
     if rumour:
@@ -1015,7 +1200,7 @@ def classify_text(
         rumour=rumour,
         second_type=second,
         denial=denial,
-        about_other=found[top],
+        doubt=found[top],
     )
 
 

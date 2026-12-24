@@ -1273,13 +1273,18 @@ async def test_wake_preserves_second_reports_seven_percent_step():
     # The first story pushed on the drop. Main digested the second at -7.5%.
     # A reversal to +7.5% has not climbed above that story's digest baseline.
     [push] = await moving_deal(173253, wake=True, reversals=True)
-    assert (push[0], push[1], push[5], push[9]) == ("alert", "2026-12-16T15:02:00+00:00", 2, BUY)
+    assert (push[0], push[1], push[5], push[9]) == (
+        "alert",
+        "2026-12-16T15:02:00+00:00",
+        2,
+        f"Possible cause (1 outlet): {BUY}",
+    )
 
 
 async def test_joined_deal_preserves_two_independent_moves():
     events = await moving_deal(2)
     assert [(e[0], e[1], e[5], e[9]) for e in events] == [
-        ("alert", "2026-12-16T15:05:00+00:00", 2, BUY),
+        ("alert", "2026-12-16T15:05:00+00:00", 2, f"Possible cause (1 outlet): {BUY}"),
         ("alert", "2026-12-16T15:05:00+00:00", 1, "Nvidia agrees to be acquired by Microsoft"),
     ]
 

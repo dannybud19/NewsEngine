@@ -96,6 +96,7 @@ async def test_a_refused_key_is_not_saved_unless_asked(folder: Path) -> None:
     await make(folder, who, n).step(FINNHUB)
     assert read_env(folder / ".env")["FINNHUB_API_KEY"] == "zzgood"  # pragma: allowlist secret
     assert "refused" in who.screen and "zz" not in who.screen
+    assert "Testing..." in who.screen and "make setup" not in who.screen
 
     who = Person("zzbad", "", "")  # gives up: the old one stays
     await make(folder, who, n).step(FINNHUB)
@@ -128,21 +129,26 @@ async def test_half_a_pair_changes_nothing(folder: Path) -> None:
 
 async def test_sec_line_from_name_and_email(folder: Path) -> None:
     (folder / ".env").write_text('SEC_USER_AGENT="NewsEngine your-name your-email@example.com"\n')
-    who = Person("José B", "j@example.org", "Jo B", "nonsense", "Jo B", "jo@example.org")
+    who = Person("José B", "Jo B", "nonsense", "jo@example.org")
     await make(folder, who).step(SEC)
     assert read_env(folder / ".env")["SEC_USER_AGENT"] == "NewsEngine Jo B jo@example.org"
-    assert "Enter skips" in who.shown[1]  # the placeholder does not count as saved
+    questions = [x for x in who.shown if x.startswith("  Your")]
+    assert ["name" in q for q in questions] == [True, True, False, False]
+    assert all("Enter skips" in q for q in questions)  # the placeholder is not "saved"
+    who = Person("Someone Else", "")  # Enter at the email leaves the step as it was
+    await make(folder, who).step(SEC)
+    assert read_env(folder / ".env")["SEC_USER_AGENT"] == "NewsEngine Jo B jo@example.org"
 
 
 async def test_a_broken_saved_key_can_be_replaced(folder: Path) -> None:
-    (folder / ".env").write_text(
-        'MASSIVE_API_KEY="a b"\nFINNHUB_API_KEY="c d"\n'
-    )  # pragma: allowlist secret
+    broken = 'MASSIVE_API_KEY="a b"\nFINNHUB_API_KEY="c d"\n'  # pragma: allowlist secret
+    (folder / ".env").write_text(broken)
     who = Person("zzgood")
     s = make(folder, who)
     s.settings({})
     await s.step(FINNHUB)
-    assert read_env(folder / ".env") == {"MASSIVE_API_KEY": "a b", "FINNHUB_API_KEY": "zzgood"}
+    saved = read_env(folder / ".env")
+    assert (saved["MASSIVE_API_KEY"], saved["FINNHUB_API_KEY"]) == ("a b", "zzgood")
 
 
 async def test_offline_sends_nothing(folder: Path) -> None:

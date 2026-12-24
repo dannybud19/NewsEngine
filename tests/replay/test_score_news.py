@@ -48,7 +48,7 @@ async def test_perfect_answers_are_worth_it(capsys: Any, monkeypatch: Any) -> No
     client = FakeClaude(labels())
     out = await run(capsys, monkeypatch, client, with_claude=True)
     assert f"about {len(client.calls)} headlines for at most $0.0" in out
-    assert "Worth switching on" in out and "of the 23 missed events" in out
+    assert "Worth switching on" in out and "missed events and stays precise" in out
     assert f"{len(client.calls)} of {len(client.calls)} questions answered" in out
     assert "Cost: $0.0" in out
 

@@ -133,11 +133,13 @@ def test_status_and_logs(
     assert service.logs(m, 5) == 1
     m.log.parent.mkdir(parents=True)
     lines = [f"2026-12-17 09:00:0{i} [warning  ] w{i}" for i in range(5)]
+    lines.insert(3, "2026-12-17 09:00:02 [warning  ] cluster.embedder_fallback wanted=minilm")
     m.log.write_text("\n".join([*lines, "2026-12-17 09:01:00 [info     ] fine"]) + "\n")
     launchd.loaded = True
     assert service.status(settings(), m) == 0
     out = capsys.readouterr().out
     assert "process 4242" in out and "w4" in out and "w1" not in out and "fine" not in out
+    assert "minilm" not in out  # expected on every start
     assert service.logs(m, 2) == 0
     assert capsys.readouterr().out.splitlines() == [
         lines[-1],
@@ -145,17 +147,38 @@ def test_status_and_logs(
     ]
 
 
-def test_uninstall_keeps_his_data(
+async def test_uninstall_keeps_his_data(
     home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     launchd = Launchd(loaded=True)
     m = mac(home, launchd, monkeypatch)
     m.plist.parent.mkdir(parents=True)
     m.plist.touch()
-    assert service.uninstall(m) == 0
+    assert await service.uninstall(m) == 0
     assert not m.plist.exists() and "no longer starts" in capsys.readouterr().out
-    assert service.uninstall(m) == 0
+    assert await service.uninstall(m) == 0
     assert "was not installed" in capsys.readouterr().out
+
+
+async def test_uninstall_waits_for_a_slow_stop(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    launchd = Launchd(loaded=True)
+    m = mac(home, launchd, monkeypatch)
+    left = [4]
+
+    def slow(args: list[str]) -> tuple[int, str]:
+        if args[0] == "bootout":
+            return 0, ""  # still stopping
+        left[0] -= 1
+        launchd.loaded = left[0] > 0
+        return launchd(args)
+
+    m.launchctl = slow
+    assert await service.uninstall(m) == 0
+    left[0] = 999
+    assert await service.uninstall(m) == 1
+    assert "did not stop it" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("cmd", ["install", "uninstall", "status", "logs"])

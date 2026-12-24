@@ -35,7 +35,7 @@ def op(type_: str, *, about: bool = True, happened: bool = True) -> Opinion:
     return Opinion(about_company=about, event_type=T(type_), happened=happened)
 
 
-def cls(type_: str, **doubt: bool) -> Classification:
+def cls(type_: str, **doubt: Any) -> Classification:
     return Classification(T(type_), 0.85, **doubt)
 
 
@@ -78,7 +78,7 @@ def weak(clock: FakeClock, a: Article, **kw: Any) -> Story:
 # ------------------------------------------------------------------ what an answer may do
 def test_an_answer_never_lowers_a_type_and_never_silences() -> None:
     for t in EventType:
-        for doubt in ({}, {"denial": True}, {"about_other": True}):
+        for doubt in ({}, {"denial": True}, {"doubt": "about_other"}, {"doubt": "unsure"}):
             c = Classification(t, 0.85, **doubt)
             for u in EventType:
                 for about in (True, False):
@@ -109,7 +109,7 @@ def test_no_answer_takes_a_story_out_of_the_digest(fake_clock: FakeClock) -> Non
         op(u.value, about=x, happened=y) for u in T for x in (True, False) for y in (True, False)
     ]
     for t in T:
-        for doubt in ({}, {"denial": True}):
+        for doubt in ({}, {"denial": True}, {"doubt": "unsure"}):
             c = cls(t.value, **doubt)
             for before in T:
                 for mark in marks:
@@ -136,7 +136,7 @@ def test_no_answer_takes_a_story_out_of_the_digest(fake_clock: FakeClock) -> Non
         (cls("exec_exit"), op("exec_exit"), (T.EXEC_EXIT, False, False)),
         (cls("exec_exit"), op("opinion"), (T.EXEC_EXIT, False, True)),
         (cls("gov_action"), op("gov_action", happened=False), (T.GOV_ACTION, False, True)),
-        (cls("exec_exit", about_other=True), op("exec_exit"), (T.EXEC_EXIT, True, False)),
+        (cls("exec_exit", doubt="about_other"), op("exec_exit"), (T.EXEC_EXIT, True, False)),
     ],
 )
 def test_effects(rules: Classification, answer: Opinion, want: tuple[Any, ...]) -> None:

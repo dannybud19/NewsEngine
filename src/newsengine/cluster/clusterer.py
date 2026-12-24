@@ -49,6 +49,7 @@ from newsengine.classify.rules import (
     QUESTIONED_FLAG,
     RAISED_FLAG,
     RUMOUR_FLAG,
+    UNSURE_FLAG,
     Classification,
     classify,
 )
@@ -265,10 +266,10 @@ class Clusterer:
     def members(self, story_id: str) -> list[Article]:
         """The loaded articles of a story, its headline first."""
         lv = self._stories.get(story_id)
-        found = (
-            [self._articles[i] for i in lv.story.article_ids if i in self._articles] if lv else []
-        )
-        return sorted(found, key=self._headline_rank)
+        if lv is None:
+            return []
+        found = [self._articles[i] for i in lv.story.article_ids if i in self._articles]
+        return sorted(found, key=lambda m: self._headline_rank(m, lv.story))
 
     async def reconsider(self, story_id: str) -> list[StoryUpdate]:
         """A second opinion on the story has arrived [O-96]: take the better type, then join
@@ -372,7 +373,7 @@ class Clusterer:
         return a.event_type if a is not None else None
 
     def _doubts(self, aid: str, ticker: str) -> frozenset[str]:
-        """``denial`` and ``about_other``, for one ticker [O-83]."""
+        """``denial``, ``about_other`` and ``unsure``, for one ticker [O-83]."""
         c = self._class.get((aid, ticker))
         return frozenset(c.doubts) if c is not None else frozenset()
 
@@ -777,7 +778,7 @@ class Clusterer:
             lv.salient |= self._salient(m, s.ticker)
         if not members:
             return
-        head = min(members, key=self._headline_rank)
+        head = min(members, key=lambda m: self._headline_rank(m, s))
         s.headline_article_id, s.headline, s.one_line = head.id, head.title, head.one_line
         count = count_outlets(members, min(m.seen_at for m in members))
         s.outlets = sorted(count.outlets)
@@ -800,7 +801,7 @@ class Clusterer:
 
     def _story_doubts(self, s: Story, members: Sequence[Article]) -> list[str]:
         """What the articles of the story's own type leave in doubt. One denial is enough;
-        "about another company" needs all of them."""
+        "about another company" and "unsure" need all of them."""
         own = [
             self._doubts(m.id, s.ticker)
             for m in members
@@ -811,6 +812,8 @@ class Clusterer:
             out.append(DENIAL_FLAG)
         if own and all(ABOUT_OTHER_FLAG in d for d in own):
             out.append(ABOUT_OTHER_FLAG)
+        elif own and all(d & {ABOUT_OTHER_FLAG, UNSURE_FLAG} for d in own):
+            out.append(UNSURE_FLAG)
         if self.refine is not None:
             judged = [
                 self._class.get((m.id, s.ticker))
@@ -823,12 +826,13 @@ class Clusterer:
                 out.append(QUESTIONED_FLAG)
         return out
 
-    @staticmethod
-    def _headline_rank(m: Article) -> tuple[int, int, datetime, str]:
-        """Company source or tier-1 newsroom first, then earliest; never a syndicated copy."""
+    def _headline_rank(self, m: Article, s: Story) -> tuple[int, int, int, datetime, str]:
+        """Company source or tier-1 newsroom first, then earliest; never a syndicated copy, and
+        not one that only mentions the event while another reports it."""
         tier = tier_for_outlet(m.outlet_id)
         best = is_primary(m) or tier is SourceTier.MAJOR
-        return (1 if m.syndicated_of else 0, 0 if best else 1, m.published_at, m.id)
+        vague = UNSURE_FLAG in self._doubts(m.id, s.ticker)
+        return (1 if m.syndicated_of else 0, int(vague), 0 if best else 1, m.published_at, m.id)
 
     async def _finish(self, touched: dict[str, _Touched]) -> list[StoryUpdate]:
         out: list[StoryUpdate] = []
