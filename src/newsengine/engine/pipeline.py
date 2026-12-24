@@ -622,7 +622,7 @@ class Engine:
         news_waits = False
         for sym in self.symbols:
             st = self.book.state(sym, now)
-            news_waits |= st.price is None or st.ref_price is None
+            news_waits |= st.price is None
             if st.price is None:
                 why[sym] = NO_PRICE_YET
             elif st.ref_price is None or st.ref_provisional:
@@ -1166,8 +1166,14 @@ class Engine:
                             async with self.netgate.cycle():
                                 articles, rejects = await self.news_poller.poll(now)
                             gap, articles = self.news_poller.split_gap(articles)
-                            await self.backfiller.late_news(gap, now)
-                            await self.on_news(articles, now)
+                            await self.heartbeat.check()
+                            if self.catch_up_blocking:
+                                # the laptop slept during this poll: what it brought is news
+                                # from the gap, for the digest of the catch-up that is next
+                                await self.backfiller.gap_news([*gap, *articles], self.clock.now())
+                            else:
+                                await self.backfiller.late_news(gap, now)
+                                await self.on_news(articles, now)
                     if self.enrichment is not None:
                         self.enrichment.schedule_rechecks(now)
                 finally:
@@ -1459,8 +1465,10 @@ class Engine:
 
     # ================================================================ digest [D-10, O-32, O-47]
     def _digest_since(self, now: datetime) -> datetime:
+        # As far back as a catch-up reads: its rows carry the time of the news, and another
+        # digest check may have run between the wake and the catch-up. Delivered rows are stamped.
         base = self.last_digest_at or now
-        return base - timedelta(days=1)
+        return base - max(self.backfiller.cap, timedelta(days=1))
 
     async def build_digest(self, reason: str | DigestReason) -> Digest:
         now = self.clock.now()

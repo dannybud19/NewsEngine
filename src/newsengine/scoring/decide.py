@@ -22,7 +22,9 @@ count [O-39, O-59, O-76]. After today's regular close the ladder measures from t
 an after-hours earnings drop climbs its own ladder [O-76].
 
 A DEAD price stops all price rows and the early bar, but not the news rows: they carry
-``price_stale`` and show no percentage [O-84].
+``price_stale`` and show no percentage [O-84]. A price without a reference close is treated the
+same way: on a new day, before the first quote, there is no move to measure, and a story that
+waited for one could be closed (24 h after its last article) before anybody heard of it.
 
 News rows (P6b) [D-07, D-08, O-13, O-14, O-16, O-33, O-35, O-38]. For every open story of
 the ticker the news score N is computed (``scoring.score``) and the best row is proposed:
@@ -55,7 +57,7 @@ per story, the early bar).
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
 from newsengine.config import Settings
@@ -225,8 +227,11 @@ class Decider:
         stories: Sequence[Story] = (),
     ) -> list[AlertCandidate]:
         ps = price_state
-        if ps.price is None or ps.ref_price is None or ps.observed_at is None:
+        if ps.price is None or ps.observed_at is None:
             return []
+        if ps.ref_price is None:  # no close to measure from yet: no move, so a dead price
+            ps = replace(ps, ref_price=ps.price, ref_time=ps.observed_at, freshness=Freshness.DEAD)
+        assert ps.price is not None and ps.observed_at is not None
         # A dead price (no extended-hours trades, a provider outage) never makes a price row or
         # an early move, but news does not wait for it [O-33, O-84].
         dead = ps.freshness is Freshness.DEAD
