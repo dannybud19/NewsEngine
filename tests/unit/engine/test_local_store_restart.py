@@ -194,8 +194,8 @@ async def saved(lap: Laptop, kind: str) -> list[dict[str, Any]]:
 async def test_a_file_that_refuses_writes_stops_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only the rows file fails (a full disk would stop local.sqlite3 too): prices, news and the push go on, one warning, and once
-    there is room again everything that was missed is written."""
+    """Only the rows file fails (a full disk would stop local.sqlite3 too). Prices, news and
+    the push go on, one warning, and later everything that was missed is written."""
     lap = Laptop(tmp_path, uk(*DAY, 12))
     say(lap.market, uk(*DAY, 13), "Reuters", "Apple CEO Tim Cook to step down in January")
     say(lap.market, uk(*DAY, 13, 1), "Bloomberg", "Tim Cook steps down as Apple CEO")
