@@ -55,8 +55,8 @@ pretend market and no Alpaca, a 7.5% move on the first day gave no alert at all.
 gave one after 2 minutes.
 
 **You can start it at any hour.** It asks Alpaca for the last closing price at once, also at night
-and at the weekend. Until that close is confirmed, no alert about a price move is sent, with or
-without a story behind it. Big confirmed news about a company still gets through.
+and at the weekend. Until that close is confirmed, a price move with no news behind it waits, and
+the page says "Price alerts on hold". Big confirmed news about a company still gets through.
 
 > The background service and the menu bar script are tested with stand-ins only. **Nobody has run
 > them on a real Mac yet.** If the service gives trouble, `make run` does the same job in a
@@ -133,7 +133,7 @@ Start with `make doctor`. It says what to do in one sentence for each problem.
 - Some real news is missed or filed low when the wording is unusual or hedged ("nears a deal"), and
   some small news is tagged as something bigger.
 - Before the US market opens (09:00 to 14:30 UK in winter), free prices can be minutes old. The page
-  then says "prices old".
+  can then say "prices old".
 - With the lid shut nothing is sent. What happened is in the digest when you open it.
 - The hours follow London, also when you travel. `make doctor` shows them in your own time.
 - The web page and the menu bar do not share what you have read.
