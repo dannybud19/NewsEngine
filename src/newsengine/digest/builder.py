@@ -20,8 +20,9 @@ only interrupt one ladder step higher [O-41, O-63].
 
 Delivery timing (``due``) [O-32, O-47, D-10]: at the first tick inside the UK work window when
 items were deferred since the last digest (any digest-tier row made outside the work window
-is deferred, flat-price overnight earnings included); on wake and on restart when anything was
-deferred or backfilled.
+is deferred, flat-price overnight earnings included), or when any row at all is undelivered:
+one held back by a cap, or made at a quiet moment of the working day [O-82]; on wake and on
+restart when anything was deferred or backfilled.
 """
 
 from __future__ import annotations
@@ -148,11 +149,14 @@ class DigestBuilder:
         gone = [r for r in rows if r.story_id is not None and r.story_id in pushed]
         return keep, gone
 
-    async def pending_count(self, since: datetime | None, until: datetime) -> int:
+    async def pending_count(
+        self, since: datetime | None, until: datetime, *, every: bool = False
+    ) -> int:
         """Undelivered digest rows that were deferred (made outside the work window) or
-        backfilled, leaving out stories already pushed (the ``due`` input)."""
+        backfilled, leaving out stories already pushed (the ``due`` input). ``every`` counts
+        all undelivered rows: the question at the start of a work window [O-82]."""
         rows, _ = await self._collect(since, until)
-        return sum(1 for r in rows if r.deferred or r.is_backfill)
+        return sum(1 for r in rows if every or r.deferred or r.is_backfill)
 
     # ------------------------------------------------------------ build
     async def build(

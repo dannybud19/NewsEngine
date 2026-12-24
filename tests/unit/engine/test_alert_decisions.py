@@ -122,3 +122,58 @@ async def test_a_dead_price_never_makes_a_price_alert(tmp_path: Path) -> None:
     eng = await run(m, tmp_path, uk(*THU, 16, 30))
     assert await eng.store.alerts(limit=10) == []
     await eng.stop()
+
+
+# ------------------------------------------------------------------ work-start digest [O-82]
+def ruling_at_lunch(m: FakeMarket) -> None:
+    """Named and confirmed, but not a critical type, and the price is flat: a digest row."""
+    title = "Judge rules Google must share search data with rivals"
+    say(m, "GOOGL", uk(*THU, 13), *newsrooms(title, title))
+
+
+async def digests(eng: Any) -> list[tuple[str, datetime, list[str]]]:
+    return [
+        (e.payload["reason"], e.ts, [i["ticker"] for i in e.payload["items"]])
+        for e in await bus_events(eng, "digest")
+    ]
+
+
+@pytest.mark.parametrize("restart", [None, (17, 30), (9, 5)])
+async def test_a_quiet_row_of_the_day_is_in_the_next_digest_once(
+    tmp_path: Path, restart: tuple[int, int] | None
+) -> None:
+    m = FakeMarket(FakeClock(uk(*THU, 12, 30)))
+    ruling_at_lunch(m)
+    day = THU if restart == (17, 30) else FRI
+    eng = await run(m, tmp_path, uk(*FRI, 11), restart_at=uk(*day, *restart) if restart else None)
+    [(reason, at, tickers)] = await digests(eng)
+    assert reason == "work_start" and at == uk(*FRI, 9) and tickers == ["GOOGL"]
+    assert await pushes(eng) == []
+    await eng.stop()
+
+
+async def test_a_lid_closed_over_nine_o_clock_only_delays_it(tmp_path: Path) -> None:
+    m = FakeMarket(FakeClock(uk(*THU, 12, 30)))
+    ruling_at_lunch(m)
+    lid = (uk(*THU, 17), uk(*FRI, 10))
+    eng = await run(m, tmp_path, uk(*FRI, 12), lid_closed=lid)
+    [(reason, at, tickers)] = await digests(eng)
+    assert reason == "work_start" and tickers == ["GOOGL"]
+    assert uk(*FRI, 10) <= at <= uk(*FRI, 10, 2)
+    await eng.stop()
+
+
+@pytest.mark.parametrize("news", [False, True])
+async def test_a_wake_at_ten_with_nothing_deferred_sends_no_digest(
+    tmp_path: Path, news: bool
+) -> None:
+    """Asleep inside one work window: a quiet row of that morning still waits [D-10]."""
+    m = FakeMarket(FakeClock(uk(*THU, 9, 1)))
+    if news:
+        title = "Judge rules Google must share search data with rivals"
+        say(m, "GOOGL", uk(*THU, 9, 5), *newsrooms(title, title))
+    lid = (uk(*THU, 9, 30), uk(*THU, 10))
+    eng = await run(m, tmp_path, uk(*THU, 12), lid_closed=lid)
+    assert await digests(eng) == []
+    assert len(await eng.store.alerts(limit=10)) == int(news)
+    await eng.stop()

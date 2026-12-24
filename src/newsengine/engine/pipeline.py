@@ -1432,14 +1432,23 @@ class Engine:
         if due is not None and reason is DigestReason.RECONNECT:
             due = reason.value
         if due is None:
-            # nothing pending: still move the work-start marker past today's 09:00
             if (
-                not self.quiet.is_quiet(now)
-                and self.last_digest_at is not None
-                and self.quiet.work_start_crossed(self.last_digest_at, now)
+                self.quiet.is_quiet(now)
+                or self.last_digest_at is None
+                or not self.quiet.work_start_crossed(self.last_digest_at, now)
             ):
+                return None
+            # a new work window: rows of the last one that nothing delivered yet count too,
+            # such as an alert held back by a cap [O-82]
+            if await self.digest_builder.pending_count(self._digest_since(now), now, every=True):
+                if woke or restarted:
+                    # these did not wait for a wake: the next check (within 30 s) sends them
+                    # as the work-start digest, late because the laptop was asleep
+                    return None
+                due = DigestReason.WORK_START.value
+            else:  # nothing pending: still move the work-start marker past today's 09:00
                 self.last_digest_at = now
-            return None
+                return None
         return await self.build_digest(due)
 
     async def _digest_loop(self) -> None:
