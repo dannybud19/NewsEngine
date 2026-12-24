@@ -66,7 +66,15 @@ class Laptop:
         self.eng.localdb.close()
 
     async def run_until(self, t: datetime) -> None:
-        await self.clock.run_until(t)
+        """A minute at a time: the fake clock does not wait for worker threads (the event
+        log, the rows file), so give a poll in progress up to a second of real time to finish.
+        No longer: it may itself be waiting for the fake clock."""
+        while self.clock.now() < t:
+            await self.clock.run_until(min(t, self.clock.now() + MIN))
+            for _ in range(200):
+                if not self.eng._lock.locked():
+                    break
+                await asyncio.sleep(0.005)
 
     async def pushes(self) -> list[dict[str, Any]]:
         events = await self.eng.event_log.since(0) or []
