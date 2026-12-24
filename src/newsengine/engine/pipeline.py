@@ -1388,10 +1388,8 @@ class Engine:
         )
         if story is None and named is not None and alert.kind is AlertKind.PRICE_ONLY:
             # a 2.5% digest row names the open story in the same words, and does not own it:
-            # the story keeps its own alert
+            # the story keeps its own alert, and the link is there
             alert.reason, alert.reason_status = named.headline, ReasonStatus.UNSUMMARISED
-            alert.sources = list(named.sources)
-            alert.url = named.sources[0].url if named.sources else None
             name_cause(alert, named, now)
         alert.updated_at = now
         await self._write(alert)
