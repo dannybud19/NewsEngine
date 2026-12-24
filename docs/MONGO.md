@@ -1,8 +1,30 @@
 # MongoDB: set up, test locally, run (Phase 9b)
 
-NewsEngine runs fine with no database at all (in-memory store + `state/last_known.json` +
-the SQLite event log). Set `MONGODB_URI` and it keeps everything in MongoDB too, with the
-retention tiers of D-12. This page is the how-to for Danny's laptop.
+NewsEngine runs fine with no database at all: with `MONGODB_URI` empty it keeps its rows in one
+local file, `state/rows.sqlite3`. Set `MONGODB_URI` and it keeps everything in MongoDB instead.
+The retention tiers of D-12 apply either way. This page is the how-to for Danny's laptop.
+
+## Without Mongo: the local file
+
+- Stories, articles, alerts, digests, ticks and bars are saved within moments of being made, so
+  a restart, a crash or a `kill -9` keeps them and a story already pushed is not pushed again.
+- **Rows are not copied to Mongo later.** If you set `MONGODB_URI` one day, Mongo starts empty
+  and the local file is left where it is, unused. Empty the setting again and the engine goes
+  back to the file as it was.
+- If only `rows.sqlite3` cannot be written, prices, news and alerts go on. `/health` shows
+  `store.ok: false` with the error and how many rows wait. They are written once it works.
+- **A full disk is different: polling and alerts can stop** until there is space again. The
+  engine also needs `state/local.sqlite3` on that disk, for its call counts and event log.
+- A damaged file is renamed to `rows.sqlite3.damaged-1` and a new one is started with every row
+  that could still be read. The log says `store.file_set_aside`. One bad row is just skipped.
+- A damaged `state/local.sqlite3` is renamed in the same way, with or without Mongo. The new one
+  starts every count at 0: today's provider calls, and what Claude has cost today **and this
+  month**. So the $8 monthly cap starts again from $0. The $0.50 daily cap still applies, also
+  from $0. The log says `localdb.file_set_aside`.
+- Size: about 100 MB after 90 days at 300 articles a day (simulated), then about 20 MB a month,
+  because links, headlines and one-line summaries are kept for good (D-12). It is safe to
+  delete the file while the engine is stopped; you lose the history in it.
+- `/health` says which store is in use: `local_file`, `mongo`, `mongo_degraded` or `memory`.
 
 ## How it fits together
 
@@ -18,12 +40,13 @@ retention tiers of D-12. This page is the how-to for Danny's laptop.
 | `storage.backend` (config.toml) | `MONGODB_URI` | store used |
 |---|---|---|
 | `auto` (default) | set | MongoDB behind the SQLite outbox |
-| `auto` | empty | in-memory |
-| `memory` | anything | in-memory |
+| `auto` | empty | the local file `state/rows.sqlite3` |
+| `memory` | anything | memory only; a restart brings back alerts and prices, not stories |
 | `mongo` | empty | refuses to start, with a message |
 
 `python -m newsengine check-config` prints `"store": "mongo"` or `"memory"` so you can see
-which one you will get. The URI itself is never printed or logged.
+which one you will get ("memory" there means "no Mongo", so the local file too). The URI itself
+is never printed or logged.
 
 ## Users and roles
 

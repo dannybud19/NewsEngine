@@ -106,6 +106,7 @@ from newsengine.scoring.split_guard import SplitGuard
 from newsengine.store.base import Store
 from newsengine.store.durable import DurableStore
 from newsengine.store.ingest import FUTURE_REJECTS_KEY
+from newsengine.store.local import LocalStore
 from newsengine.store.memory import InMemoryStore
 from newsengine.store.snapshot import SNAPSHOT_FILE, Snapshot
 from newsengine.summarise.base import Summariser
@@ -1597,7 +1598,7 @@ class Engine:
         }
 
     def _store_status(self, ok: bool) -> dict[str, Any]:
-        if isinstance(self.store, DurableStore):
+        if isinstance(self.store, DurableStore | LocalStore):
             return self.store.status()
         return {"mode": "memory", "ok": ok, "outbox_depth": 0}
 

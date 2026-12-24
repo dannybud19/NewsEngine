@@ -77,6 +77,31 @@ RECENT_ALERTS = """CREATE TABLE IF NOT EXISTS recent_alerts (
 Params = Sequence[Any]
 
 
+def unusable(exc: Exception, path: Path) -> bool:
+    """True when ``exc`` means that the file at ``path`` itself is damaged or cannot be
+    opened. A lock, a full disk or a read-only disk is not that: the file may be fine."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is None:
+        return False
+    primary = code & 0xFF  # SQLite keeps the detail in the higher bits
+    if primary == sqlite3.SQLITE_CANTOPEN:
+        return path.exists()
+    return primary in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
+def set_aside(path: Path) -> Path:
+    """Rename a damaged SQLite file to the first free ``<name>.damaged-N`` and return that.
+    The write-ahead log goes first: SQLite would replay a leftover one into the new file."""
+    n = 1
+    while (kept := path.with_name(f"{path.name}.damaged-{n}")).exists():
+        n += 1
+    for suffix in ("-wal", "-shm", ""):
+        part = Path(f"{path}{suffix}")
+        if part.exists():
+            part.rename(f"{kept}{suffix}")
+    return kept
+
+
 class _RecoveryWorker:
     """Serialize optional SQLite operations without holding up process exit.
 
@@ -130,6 +155,26 @@ class LocalDB:
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._worker: _RecoveryWorker | None = None
+        try:
+            self._open(recovery=recovery)
+        except sqlite3.Error as exc:
+            # The recovery file has its own fallback. This one is opened at every start, so a
+            # damaged file would keep the engine from ever starting again [D-02].
+            if recovery or not unusable(exc, Path(self.path)):
+                raise
+            kept = set_aside(Path(self.path))
+            get_logger(__name__).warning(
+                "localdb.file_set_aside",
+                file=Path(self.path).name,
+                kept_as=kept.name,
+                error=str(exc)[:200],
+                effect="starting with a new file: call counts and the Claude cost of today and "
+                "of this month start at 0, so the monthly cap starts again (the daily cap still "
+                "applies). Writes still waiting for Mongo stay in the kept file",
+            )
+            self._open(recovery=recovery)
+
+    def _open(self, *, recovery: bool) -> None:
         self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         try:
             self.journal_mode = str(self._conn.execute("PRAGMA journal_mode=WAL").fetchone()[0])
@@ -138,9 +183,18 @@ class LocalDB:
                 self._conn.execute(stmt)
             if not recovery:
                 self._primary_schema()
+                self._check_pages()
         except Exception:
             self._conn.close()
             raise
+
+    def _check_pages(self) -> None:
+        """Damage deep in the file shows only when that page is read, which may be hours in."""
+        found = str(self._conn.execute("PRAGMA quick_check(1)").fetchone()[0])
+        if found != "ok":
+            exc = sqlite3.DatabaseError(found)
+            exc.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+            raise exc
 
     def _primary_schema(self) -> None:
         """The local alert cache, in the primary file only."""
