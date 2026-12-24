@@ -182,7 +182,7 @@ newsengine/                                  repo root
   +---------------------------------------------------------------+
 ```
 
-A test in P1 (`tests/unit/test_layering.py`) walks the AST of `src/newsengine` and fails if a lower layer imports a higher one. `lock` (one engine per state folder) and `golive` (`doctor`, `setup`, `service`, log rotation, menu bar) are reserved for the modules planned in O-88 to O-90. Retention lives in `engine/` because it needs `market/calendar` and `prices/rollup`; in `store/` it would break this test when it lands (O-38, consultant P1-E).
+A test in P1 (`tests/unit/test_layering.py`) walks the AST of `src/newsengine` and fails if a lower layer imports a higher one. `lock` holds one engine per state folder; `golive` is `doctor`, `setup` and `service` (O-90). The menu bar script is `scripts/mac/newsengine.5s.py`, on its own because the Mac's Python runs it. Retention lives in `engine/` because it needs `market/calendar` and `prices/rollup`; in `store/` it would break this test when it lands (O-38, consultant P1-E).
 
 ### 2.2 Dependencies
 
@@ -202,7 +202,7 @@ A test in P1 (`tests/unit/test_layering.py`) walks the AST of `src/newsengine` a
 | Optional extra `ml`: sentence-transformers; extra `yahoo`: yfinance | embeddings, extended-hours fallback | P5, P3 |
 | Dev: pytest, pytest-asyncio >=1.5, respx, hypothesis (property tests only), pytest-socket, asgi-lifespan, ruff, mypy, detect-secrets | offline tests | P1 |
 
-No Motor, no mongomock, no APScheduler, no breaker library (research 05, 06). Cut from the MVP by O-46: Twelve Data, GDELT, the earnings-calendar adapter, the potion/Model2Vec embedder, the hypothesis bus state machine and the launchd script.
+No Motor, no mongomock, no APScheduler, no breaker library (research 05, 06). Cut from the MVP by O-46: Twelve Data, GDELT, the earnings-calendar adapter, the potion/Model2Vec embedder, the hypothesis bus state machine and the launchd script (back since O-90 as `newsengine service`).
 
 ---
 
