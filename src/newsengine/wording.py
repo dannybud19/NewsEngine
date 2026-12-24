@@ -120,6 +120,21 @@ def stale_price_text(
     return f"{NO_LIVE_PRICE}, last {price:.2f} {day}at {local:%H:%M}"
 
 
+# ------------------------------------------------------------------ price alerts on hold
+CLOSE_NOT_CONFIRMED: Final = "previous close not confirmed yet"  # O-50
+NO_PRICE_YET: Final = "no price yet"
+STEP_HELD: Final = "the move seen at start-up may already have been sent"  # O-77
+
+
+def on_hold_text(whys: Sequence[str], *, news_waits: bool = False) -> str | None:
+    """``Price alerts on hold: previous close not confirmed yet. News alerts still work.``
+    ``news_waits``: a stock has had no price at all, and its news alerts need one too."""
+    if not whys:
+        return None
+    news = "News alerts also need a first price." if news_waits else "News alerts still work."
+    return f"Price alerts on hold: {'; '.join(dict.fromkeys(whys))}. {news}"
+
+
 # ------------------------------------------------------------------ the whole market
 def market_wide_text(moved: int, watched: int, direction: Direction) -> str:
     """``3 of your 5 fell together``. Names no cause."""

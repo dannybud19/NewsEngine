@@ -20,6 +20,9 @@ from typing import Any
 
 from rich.markup import escape
 
+from newsengine.models import Direction
+from newsengine.wording import NO_LIVE_PRICE, leads_with_news, move_text, shown_direction
+
 SESSION_TAG = {"regular": "REG", "pre": "PRE", "post": "POST", "closed": "CLSD"}
 ALERT_MARKER = {
     "alert": "[bold red]\\[alert][/]",
@@ -58,6 +61,22 @@ def _move(pct: Any) -> str:
     return f"[{colour}]{f'{v:+.1f}%':>6}[/]"
 
 
+def _alert_move(a: dict[str, Any]) -> str:
+    """The number an alert leads with: the same rule as ``alerts.presentation.lead_text``."""
+    if a.get("price_stale"):
+        return f"[yellow]{NO_LIVE_PRICE}[/]"
+    after_bell = a.get("reference_type") == "session_close"
+    day, since = a.get("move_prev_close_pct" if after_bell else "move_pct"), None
+    if a.get("ladder_level") is None:  # a price step leads with the day's move
+        since = a.get("move_since_news_pct")
+    early = a.get("kind") == "early_move"
+    if not leads_with_news(day, since, early_move=early):
+        return _move(a.get("move_pct"))
+    way = shown_direction(day, since, early_move=early)
+    colour = {None: "white", Direction.UP: "green", Direction.DOWN: "red"}[way]
+    return f"[{colour}]{move_text(day, since, early_move=early)}[/]"
+
+
 def _session(raw: Any) -> str:
     return f"{SESSION_TAG.get(str(raw), str(raw).upper()):<4}"
 
@@ -81,7 +100,7 @@ def _alert(event: str, a: dict[str, Any], tz: tzinfo | None) -> str:
     parts = [
         f"[dim]{when}[/]",
         f"[bold]{escape(tickers):<5}[/]",
-        _move(a.get("move_pct")),
+        _alert_move(a),
         _session(a.get("session")),
         *tags,
         reason,
@@ -129,6 +148,8 @@ def _digest(d: dict[str, Any], tz: tzinfo | None) -> str:
     for i in items[:MAX_DIGEST_ITEMS]:
         tag = "  [magenta]unconfirmed[/]" if i.get("unconfirmed") else ""
         mv = "" if i.get("move_pct") is None else f"  {_move(i['move_pct'])}"
+        if i.get("move_text"):
+            mv = f"  {escape(str(i['move_text']))}"
         text = escape(str(i.get("one_line") or i.get("headline") or ""))
         if i.get("urls"):
             mv = ""

@@ -21,6 +21,9 @@ crash. A new reference (re-pin, new session day, or today's close after the bell
 count [O-39, O-59, O-76]. After today's regular close the ladder measures from that close, so
 an after-hours earnings drop climbs its own ladder [O-76].
 
+A DEAD price stops all price rows and the early bar, but not the news rows: they carry
+``price_stale`` and show no percentage [O-84].
+
 News rows (P6b) [D-07, D-08, O-13, O-14, O-16, O-33, O-35, O-38]. For every open story of
 the ticker the news score N is computed (``scoring.score``) and the best row is proposed:
 
@@ -76,6 +79,7 @@ from newsengine.scoring.candidates import (
     direction_of,
     level_int,
 )
+from newsengine.scoring.cause import cause_order
 from newsengine.scoring.score import NewsVerdict, judge, move_since_news
 from newsengine.scoring.split_guard import SplitGuard
 from newsengine.taxonomy import EventType
@@ -184,8 +188,9 @@ class Decider:
         heavy_since: datetime | None = None,
         verdicts: dict[str, NewsVerdict] | None = None,
     ) -> Story | None:
-        """The story a ladder move is attached to [O-15]: the most recently active open story
-        for ``ticker`` seen within the last 60 min; failing that (P6b), the highest-scoring
+        """The story a ladder move is attached to [O-15]: of the open stories for ``ticker``
+        seen within the last 60 min the best possible cause, by grade, then type severity,
+        then newest [O-81]; failing that (P6b), the highest-scoring
         heavy story first seen since ``heavy_since`` (the reference close), so an overnight
         earnings story stays the cause of the pre-market move it explains."""
         live = [
@@ -196,7 +201,7 @@ class Decider:
             and now - STORY_ATTACH_WINDOW <= s.last_seen <= now + timedelta(minutes=5)
         ]
         if live:
-            return max(live, key=lambda s: s.last_seen)
+            return max(live, key=cause_order)
         if heavy_since is None or not verdicts:
             return None
         heavy = [
@@ -220,8 +225,9 @@ class Decider:
         ps = price_state
         if ps.price is None or ps.ref_price is None or ps.observed_at is None:
             return []
-        if ps.freshness is Freshness.DEAD:
-            return []
+        # A dead price (no extended-hours trades, a provider outage) never makes a price row or
+        # an early move, but news does not wait for it [O-33, O-84].
+        dead = ps.freshness is Freshness.DEAD
         ticker = ticker.upper()
         ref = self._ref(ticker, ps)
         move = (ps.price - ref) / ref * 100.0
@@ -238,19 +244,19 @@ class Decider:
             tr.streaks.clear()
             tr.confirmed.clear()
         levels = (self.digest_pct, *self.ladder)
-        if tr.last_obs is None or ps.observed_at > tr.last_obs:
+        if not dead and (tr.last_obs is None or ps.observed_at > tr.last_obs):
             tr.last_obs = ps.observed_at
             self._count(tr, move, ps.observed_at, ps.extended, levels)
 
         hit = [
             lvl
             for lvl in self.ladder
-            if lvl in tr.confirmed and abs(move) >= self._threshold(lvl, ps.extended)
+            if not dead and lvl in tr.confirmed and abs(move) >= self._threshold(lvl, ps.extended)
         ]
         mine = [s for s in stories if s.ticker.upper() == ticker and s.status is StoryStatus.OPEN]
         verdicts = {s.id: judge(s, self.cfg, stories) for s in mine}
         story = self.attached_story(ticker, now, mine, heavy_since=ps.ref_time, verdicts=verdicts)
-        low = ps.extended or ps.confidence is Confidence.LOW
+        low = dead or ps.extended or ps.confidence is Confidence.LOW
         base = dict(
             ticker=ticker,
             session_day=ps.session_day,
@@ -270,6 +276,7 @@ class Decider:
             direction=direction_of(move),
             observed_at=ps.observed_at,
             ref_provisional=ps.ref_provisional,
+            price_stale=dead,
             tickers=(ticker,),
             prev_close_price=prev,
             move_prev_close=None if prev is None else (ps.price - prev) / prev * 100.0,
@@ -309,8 +316,10 @@ class Decider:
                         **base,  # type: ignore[arg-type]
                     )
                 )
-        elif self.digest_pct in tr.confirmed and abs(move) >= self._threshold(
-            self.digest_pct, ps.extended
+        elif (
+            not dead
+            and self.digest_pct in tr.confirmed
+            and abs(move) >= self._threshold(self.digest_pct, ps.extended)
         ):
             out.append(
                 AlertCandidate(
@@ -338,7 +347,8 @@ class Decider:
         """``move_since_news``, ``news_ref_price``, ``news_ref_time`` for a story [O-35]."""
         if story.first_seen_price is None:
             return {"move_since_news": None, "news_ref_price": None, "news_ref_time": None}
-        msn = move_since_news(story, ps.price)
+        # a dead price cannot have reacted to the news: no number rather than a false 0.0%
+        msn = None if ps.freshness is Freshness.DEAD else move_since_news(story, ps.price)
         return {
             "move_since_news": msn,
             "news_ref_price": story.first_seen_price,
@@ -383,7 +393,7 @@ class Decider:
         move: float,
         base: dict[str, object],
     ) -> AlertCandidate | None:
-        early = self.early_confirmed(story, ps) and v.heavy
+        early = ps.freshness is not Freshness.DEAD and self.early_confirmed(story, ps) and v.heavy
         trigger = self._threshold(self.ladder[0], ps.extended)
         score_txt = f"decide:N {v.n:.1f} {story.event_type.value}"
         common: dict[str, object] = {
