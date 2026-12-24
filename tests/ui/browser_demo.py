@@ -112,7 +112,7 @@ def test_one_day(demo: Demo, open_page: Open) -> None:
     demo.wait("16:27")
     page.keyboard.press("5")
     page.wait_for_selector("#why >> text=found 17 min after the move", timeout=10_000)
-    assert "1 outlet, unconfirmed" in page.inner_text("#why")
+    assert page.inner_text("#why").count("1 outlet") == 1
     assert len(grown()) == 2, "the later story changed the text and did not grow the pill"
     shot("demo-1627-amzn-terminal")
 
@@ -147,6 +147,8 @@ def test_one_day(demo: Demo, open_page: Open) -> None:
     for key, words in (("1", "since the news"), ("3", "+5.5%"), ("4", "Market-wide")):
         page.keyboard.press(key)
         page.wait_for_selector(f"#why >> text={words}", timeout=5000)
+    # GOOGL's own move when the group fell, not the -4.3% of the one that fell most.
+    assert "GOOGL" in page.inner_text("#why .facts") and "-4.3%" not in page.inner_text("#why")
 
     demo.wait("01:10", day=17)
     page.wait_for_timeout(3000)

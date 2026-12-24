@@ -4,14 +4,16 @@
 import { h, link } from "./dom.js";
 import * as t from "./text.js";
 
-/** An arrow in colour beside a white number. Never colour alone. @param {number | null | undefined} v */
-export const move = (v) =>
+/** An arrow in colour beside a white number. Never colour alone.
+ * @param {number | null | undefined} v @param {string} [lead] words before the number */
+export const move = (v, lead = "") =>
   typeof v === "number"
     ? h(
         "span",
         { class: "move" },
         h("i", { class: `arrow ${t.arrow(v)}`, "aria-hidden": "true" }),
         sr(t.arrow(v) === "flat" ? "flat " : `${t.arrow(v)} `),
+        lead && `${lead} `,
         t.pct(v),
       )
     : h("span", { class: "move" }, "--");

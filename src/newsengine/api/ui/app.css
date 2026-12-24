@@ -242,7 +242,7 @@ h2 b { color: var(--ink); }
 .notch .shape { width: calc(var(--notch-w) + 56px); }
 .notch[data-waiting="true"] .shape { width: calc(var(--notch-w) + 96px); }
 .notch[data-state="missed"] .shape,
-.notch:is([data-state="offline"], [data-state="nonet"], [data-state="stale"]) .shape { width: calc(var(--notch-w) + 196px); }
+.notch:is([data-state="offline"], [data-state="nonet"], [data-state="stale"]) .shape { width: calc(var(--notch-w) + 216px); }
 .pill[data-state="alert"] .shape { width: 460px; }
 .pill[data-state="digest"] .shape { width: 480px; }
 .float:is([data-state="alert"], [data-state="digest"]) .shape { border-radius: 20px; box-shadow: 0 16px 48px #000c; }

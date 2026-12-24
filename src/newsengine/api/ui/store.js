@@ -1,7 +1,7 @@
 // @ts-check
 // The one place that holds state, and the one place for every value worked out from it.
 
-import { causeRank, symbols, weekday } from "./text.js";
+import { causeRank, nyDay, symbols, weekday } from "./text.js";
 
 /** @typedef {any} Alert */
 
@@ -261,6 +261,16 @@ export const allStale = () =>
 export const lastPriceAt = () =>
   Math.max(...state.tickers.map((t) => (t.as_of ? Date.parse(t.as_of) : 0)), 0);
 export const ticker = (/** @type {string} */ sym) => state.tickers.find((t) => t.symbol === sym);
+
+/** The move of one stock against the previous close at a moment of the current trading day, from
+ * its own prices. Null when there is no price within ten minutes before.
+ * @param {string} sym @param {number} at @returns {number | null} */
+export function ownMoveAt(sym, at) {
+  const ref = ticker(sym)?.ref_price;
+  const p = (state.prices[sym] ?? []).findLast((x) => x.t <= at);
+  if (!ref || !p || at - p.t > 10 * MIN || nyDay(at) !== nyDay(clock.now())) return null;
+  return (p.p / ref - 1) * 100;
+}
 
 /** News for one stock, newest first: the order the numbers follow. @param {string} sym */
 export const newsFor = (sym) => state.stories[sym] ?? [];
