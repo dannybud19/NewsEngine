@@ -1,0 +1,234 @@
+{"split": "dev", "ticker": "MSFT", "group": "event", "type": "guidance", "interrupt": true, "headline": "Microsoft lowers Azure growth forecast for the current quarter"}
+{"split": "held", "ticker": "AMZN", "group": "event", "type": "guidance", "interrupt": true, "headline": "Amazon projects holiday-quarter profit below estimates"}
+{"split": "dev", "ticker": "NVDA", "group": "event", "type": "guidance", "interrupt": true, "headline": "Nvidia issues profit warning, blames memory shortage"}
+{"split": "held", "ticker": "MSFT", "group": "event", "type": "guidance", "interrupt": true, "headline": "Microsoft reduces full-year revenue outlook, citing stronger dollar"}
+{"split": "dev", "ticker": "GOOGL", "group": "event", "type": "guidance", "interrupt": true, "headline": "Alphabet raises full-year revenue outlook as cloud demand surges"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "guidance", "interrupt": true, "headline": "Nvidia trims gross margin forecast as Rubin costs climb"}
+{"split": "dev", "ticker": "AAPL", "group": "event", "type": "guidance", "interrupt": true, "headline": "Apple expects tariffs to add $1.4 billion to costs this quarter"}
+{"split": "held", "ticker": "AAPL", "group": "event", "type": "guidance", "interrupt": true, "headline": "Apple cuts its revenue guidance for the holiday quarter"}
+{"split": "dev", "ticker": "AMZN", "group": "event", "type": "guidance", "interrupt": true, "headline": "Amazon pulls annual guidance after new import duties"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "guidance", "interrupt": true, "headline": "Nvidia now expects quarterly revenue below Wall Street estimates"}
+{"split": "dev", "ticker": "GOOGL", "group": "event", "type": "guidance", "interrupt": true, "headline": "Alphabet says fourth-quarter sales will come in below prior guidance"}
+{"split": "held", "ticker": "MSFT", "group": "event", "type": "guidance", "interrupt": true, "headline": "Microsoft boosts annual operating margin guidance"}
+{"split": "dev", "ticker": "MSFT", "group": "event", "type": "guidance", "interrupt": true, "headline": "Microsoft guides to slower cloud growth, shares slide"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "guidance", "interrupt": true, "headline": "Nvidia lowers fourth-quarter revenue outlook, citing weak China demand"}
+{"split": "dev", "ticker": "AMZN", "group": "event", "type": "guidance", "interrupt": true, "headline": "Amazon bumps up fourth-quarter revenue guidance"}
+{"split": "held", "ticker": "MSFT", "group": "event", "type": "guidance", "interrupt": true, "headline": "Microsoft forecasts quarterly cloud revenue below estimates"}
+{"split": "dev", "ticker": "AMZN", "group": "event", "type": "guidance", "interrupt": true, "headline": "Amazon warns of weaker consumer spending, lowers sales outlook"}
+{"split": "held", "ticker": "AAPL", "group": "event", "type": "guidance", "interrupt": true, "headline": "Apple tells investors holiday sales will miss its earlier target"}
+{"split": "dev", "ticker": "NVDA", "group": "event", "type": "guidance", "interrupt": true, "headline": "Nvidia raises full-year sales target after record data centre bookings"}
+{"split": "held", "ticker": "AMZN", "group": "event", "type": "guidance", "interrupt": true, "headline": "Amazon cuts operating income forecast for the first quarter"}
+{"split": "dev", "ticker": "GOOGL", "group": "event", "type": "guidance", "interrupt": true, "headline": "Alphabet cuts 2027 operating income forecast"}
+{"split": "held", "ticker": "AMZN", "group": "event", "type": "guidance", "interrupt": true, "headline": "Amazon's quarterly sales forecast disappoints Wall Street"}
+{"split": "dev", "ticker": "NVDA", "group": "event", "type": "guidance", "interrupt": true, "headline": "Nvidia slashes sales forecast as cloud customers delay orders"}
+{"split": "held", "ticker": "AAPL", "group": "event", "type": "guidance", "interrupt": true, "headline": "Apple warns iPhone supply problems will hit December-quarter sales"}
+{"split": "dev", "ticker": "GOOGL", "group": "event", "type": "guidance", "interrupt": true, "headline": "Alphabet withdraws its cloud revenue target"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "guidance", "interrupt": true, "headline": "Nvidia warns revenue will fall short of its own forecast"}
+{"split": "dev", "ticker": "GOOGL", "group": "event", "type": "guidance", "interrupt": true, "headline": "Google parent Alphabet warns ad revenue will decline this quarter"}
+{"split": "held", "ticker": "AAPL", "group": "event", "type": "guidance", "interrupt": true, "headline": "Apple lifts March-quarter revenue forecast on strong iPhone demand"}
+{"split": "dev", "ticker": "AAPL", "group": "event", "type": "guidance", "interrupt": true, "headline": "Apple withdraws full-year outlook amid tariff uncertainty"}
+{"split": "dev", "ticker": "AMZN", "group": "event", "type": "gov_action", "interrupt": true, "headline": "US regulator grounds Amazon delivery drones nationwide"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "gov_action", "interrupt": true, "headline": "Nvidia told by US government to stop shipping AI chips to China"}
+{"split": "dev", "ticker": "NVDA", "group": "event", "type": "gov_action", "interrupt": true, "headline": "US halts exports of Nvidia's most advanced AI chips to China"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "gov_action", "interrupt": true, "headline": "Washington blocks Nvidia from shipping H20 chips to Chinese buyers"}
+{"split": "dev", "ticker": "AAPL", "group": "event", "type": "gov_action", "interrupt": true, "headline": "US exempts smartphones from new tariffs in relief for Apple"}
+{"split": "held", "ticker": "AMZN", "group": "event", "type": "gov_action", "interrupt": true, "headline": "US bans federal agencies from using Amazon's cloud"}
+{"split": "dev", "ticker": "AAPL", "group": "event", "type": "gov_action", "interrupt": true, "headline": "Indonesia blocks iPhone 18 sales over local content rules"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "gov_action", "interrupt": true, "headline": "US grants Nvidia licences to resume China chip sales"}
+{"split": "dev", "ticker": "NVDA", "group": "event", "type": "gov_action", "interrupt": true, "headline": "Commerce Department tightens licence rules for Nvidia AI chips"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "gov_action", "interrupt": true, "headline": "Trump clears Nvidia to sell H200 chips in China for a 25% cut"}
+{"split": "dev", "ticker": "AAPL", "group": "event", "type": "gov_action", "interrupt": true, "headline": "US trade agency orders import ban on Apple Watch models"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "gov_action", "interrupt": true, "headline": "White House revokes Nvidia's export licences for the Middle East"}
+{"split": "dev", "ticker": "NVDA", "group": "event", "type": "gov_action", "interrupt": true, "headline": "Beijing urges local firms to shun Nvidia processors"}
+{"split": "held", "ticker": "AMZN", "group": "event", "type": "gov_action", "interrupt": true, "headline": "India bars Amazon from selling its own brands online"}
+{"split": "dev", "ticker": "NVDA", "group": "event", "type": "gov_action", "interrupt": true, "headline": "White House puts 50% tariff on imported chips, Nvidia exposed"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "gov_action", "interrupt": true, "headline": "China orders tech giants to cancel Nvidia chip purchases"}
+{"split": "dev", "ticker": "AMZN", "group": "event", "type": "gov_action", "interrupt": true, "headline": "US ends tariff exemption for small parcels, hitting Amazon sellers"}
+{"split": "held", "ticker": "GOOGL", "group": "event", "type": "gov_action", "interrupt": true, "headline": "Turkey bans access to Google services"}
+{"split": "dev", "ticker": "GOOGL", "group": "event", "type": "gov_action", "interrupt": true, "headline": "Russia blocks YouTube nationwide"}
+{"split": "held", "ticker": "MSFT", "group": "event", "type": "gov_action", "interrupt": true, "headline": "China orders state firms to remove Microsoft software"}
+{"split": "dev", "ticker": "NVDA", "group": "event", "type": "gov_action", "interrupt": true, "headline": "Beijing instructs customs officers to turn away Nvidia's H200 chips"}
+{"split": "held", "ticker": "GOOGL", "group": "event", "type": "gov_action", "interrupt": true, "headline": "US bars Google from exporting its AI chips to China"}
+{"split": "dev", "ticker": "NVDA", "group": "event", "type": "gov_action", "interrupt": true, "headline": "China bars state-funded data centres from using Nvidia chips"}
+{"split": "held", "ticker": "AAPL", "group": "event", "type": "gov_action", "interrupt": true, "headline": "White House slaps new tariffs on Apple products assembled in India"}
+{"split": "dev", "ticker": "AAPL", "group": "event", "type": "gov_action", "interrupt": true, "headline": "China bans iPhone use at state-owned companies"}
+{"split": "held", "ticker": "MSFT", "group": "event", "type": "gov_action", "interrupt": true, "headline": "US bars Microsoft from offering Azure AI services in China"}
+{"split": "dev", "ticker": "AAPL", "group": "event", "type": "gov_action", "interrupt": true, "headline": "Trump imposes 25% tariff on iPhones made outside the US"}
+{"split": "held", "ticker": "MSFT", "group": "event", "type": "gov_action", "interrupt": true, "headline": "US government suspends Microsoft cloud contracts after breach"}
+{"split": "dev", "ticker": "GOOGL", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Google chief Sundar Pichai resigns"}
+{"split": "held", "ticker": "GOOGL", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Alphabet CFO Anat Ashkenazi leaves after two years"}
+{"split": "dev", "ticker": "MSFT", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Satya Nadella to step down as Microsoft CEO"}
+{"split": "held", "ticker": "MSFT", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Amy Hood to leave Microsoft"}
+{"split": "dev", "ticker": "AAPL", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Apple finance chief quits"}
+{"split": "held", "ticker": "MSFT", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Microsoft CEO Nadella takes indefinite medical leave"}
+{"split": "dev", "ticker": "AMZN", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Amazon's Jassy replaced as chief executive"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Colette Kress departs Nvidia after 13 years"}
+{"split": "dev", "ticker": "AMZN", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Amazon CFO Brian Olsavsky resigns with immediate effect"}
+{"split": "held", "ticker": "MSFT", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Microsoft CFO Amy Hood departs for rival"}
+{"split": "dev", "ticker": "AMZN", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Andy Jassy is leaving Amazon"}
+{"split": "held", "ticker": "AMZN", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Amazon CEO Andy Jassy steps down"}
+{"split": "dev", "ticker": "AMZN", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Amazon chief executive quits in shock move"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Nvidia's Huang ousted by board"}
+{"split": "dev", "ticker": "AAPL", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Apple CFO Kevan Parekh is leaving the company"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Jensen Huang steps down as head of Nvidia"}
+{"split": "dev", "ticker": "AAPL", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Apple CEO John Ternus steps down unexpectedly"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Nvidia chief Huang quits after board review"}
+{"split": "dev", "ticker": "AAPL", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Apple's Ternus to exit as chief executive"}
+{"split": "held", "ticker": "GOOGL", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Alphabet fires chief financial officer"}
+{"split": "dev", "ticker": "GOOGL", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Sundar Pichai to step down as Alphabet CEO"}
+{"split": "held", "ticker": "GOOGL", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Pichai out at Google as board picks new leader"}
+{"split": "dev", "ticker": "MSFT", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Microsoft board removes Nadella as chief executive"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Nvidia CEO Jensen Huang resigns"}
+{"split": "dev", "ticker": "MSFT", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Microsoft CEO Nadella resigns, shares sink"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Huang out as Nvidia CEO, Kress named interim chief"}
+{"split": "dev", "ticker": "NVDA", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Nvidia finance chief Colette Kress to leave company"}
+{"split": "held", "ticker": "AAPL", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "John Ternus resigns from Apple"}
+{"split": "dev", "ticker": "AAPL", "group": "event", "type": "exec_exit", "interrupt": true, "headline": "Tim Cook steps down as Apple chairman"}
+{"split": "dev", "ticker": "AMZN", "group": "event", "type": "takeover_target", "interrupt": true, "headline": "Walmart makes $3 trillion bid for Amazon"}
+{"split": "held", "ticker": "MSFT", "group": "event", "type": "takeover_target", "interrupt": true, "headline": "Microsoft board weighs buyout offer from Apollo"}
+{"split": "dev", "ticker": "GOOGL", "group": "event", "type": "takeover_target", "interrupt": true, "headline": "Saudi fund launches takeover bid for Alphabet"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "takeover_target", "interrupt": true, "headline": "Broadcom to acquire Nvidia for $5 trillion"}
+{"split": "dev", "ticker": "AMZN", "group": "event", "type": "takeover_target", "interrupt": true, "headline": "Amazon rejects takeover approach from Walmart"}
+{"split": "held", "ticker": "NVDA", "group": "event", "type": "takeover_target", "interrupt": true, "headline": "SoftBank offers to buy Nvidia in record deal"}
+{"split": "dev", "ticker": "GOOGL", "group": "event", "type": "takeover_target", "interrupt": true, "headline": "Alphabet to be acquired by Berkshire Hathaway"}
+{"split": "held", "ticker": "MSFT", "group": "event", "type": "takeover_target", "interrupt": true, "headline": "Microsoft agrees to be bought by investor group"}
+{"split": "dev", "ticker": "AAPL", "group": "event", "type": "takeover_target", "interrupt": true, "headline": "Berkshire Hathaway to take Apple private"}
+{"split": "held", "ticker": "AAPL", "group": "event", "type": "takeover_target", "interrupt": true, "headline": "Apple receives takeover offer from sovereign wealth fund"}
+{"split": "dev", "ticker": "NVDA", "group": "denial", "type": "guidance", "interrupt": false, "headline": "Nvidia denies report it will cut sales forecast"}
+{"split": "held", "ticker": "GOOGL", "group": "denial", "type": "guidance", "interrupt": false, "headline": "Alphabet denies it plans to lower its revenue outlook"}
+{"split": "dev", "ticker": "AAPL", "group": "denial", "type": "gov_action", "interrupt": false, "headline": "Apple calls report of an iPhone ban in China false"}
+{"split": "held", "ticker": "NVDA", "group": "denial", "type": "gov_action", "interrupt": false, "headline": "White House denies plan to ban Nvidia chip exports"}
+{"split": "dev", "ticker": "GOOGL", "group": "denial", "type": "exec_exit", "interrupt": false, "headline": "Alphabet dismisses rumours of Pichai's exit"}
+{"split": "held", "ticker": "AAPL", "group": "denial", "type": "exec_exit", "interrupt": false, "headline": "Apple denies report that John Ternus is leaving"}
+{"split": "dev", "ticker": "MSFT", "group": "denial", "type": "exec_exit", "interrupt": false, "headline": "Microsoft denies Nadella plans to step down"}
+{"split": "held", "ticker": "AMZN", "group": "denial", "type": "exec_exit", "interrupt": false, "headline": "Amazon says Jassy is not stepping down"}
+{"split": "dev", "ticker": "AMZN", "group": "denial", "type": "takeover_target", "interrupt": false, "headline": "Amazon not in talks to be acquired, company says"}
+{"split": "held", "ticker": "MSFT", "group": "denial", "type": "takeover_target", "interrupt": false, "headline": "Microsoft denies takeover talks with private equity group"}
+{"split": "dev", "ticker": "MSFT", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Microsoft warns customers of critical Exchange flaw"}
+{"split": "held", "ticker": "NVDA", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Intel warns on profit, dragging Nvidia lower"}
+{"split": "dev", "ticker": "MSFT", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Microsoft warns Windows 10 users to upgrade"}
+{"split": "held", "ticker": "AAPL", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Apple raises prices of MacBook Pro range"}
+{"split": "dev", "ticker": "AAPL", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Apple lowers App Store fees for small developers"}
+{"split": "held", "ticker": "NVDA", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Morgan Stanley raises Nvidia price target, forecasts 40% growth"}
+{"split": "dev", "ticker": "GOOGL", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Will Alphabet raise its outlook? Five questions before earnings"}
+{"split": "held", "ticker": "AMZN", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Amazon cuts 14,000 corporate jobs"}
+{"split": "dev", "ticker": "MSFT", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Analysts lower Microsoft revenue estimates before earnings"}
+{"split": "held", "ticker": "NVDA", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Jensen Huang warns US is losing AI race to China"}
+{"split": "dev", "ticker": "NVDA", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Dell lifts AI server forecast on Nvidia demand"}
+{"split": "held", "ticker": "AMZN", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "FedEx lowers guidance after losing Amazon volumes"}
+{"split": "dev", "ticker": "NVDA", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Super Micro slashes revenue forecast as Nvidia chip supply tightens"}
+{"split": "held", "ticker": "AAPL", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Tim Cook expects AI to change how people use phones"}
+{"split": "dev", "ticker": "AMZN", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "AWS chief predicts AI agents will reshape software"}
+{"split": "held", "ticker": "AAPL", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Apple supplier Skyworks cuts quarterly forecast"}
+{"split": "dev", "ticker": "MSFT", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Microsoft revamps Outlook calendar"}
+{"split": "held", "ticker": "GOOGL", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Google's AI weather model raises forecast accuracy"}
+{"split": "dev", "ticker": "AMZN", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Amazon warns sellers about counterfeit listings"}
+{"split": "held", "ticker": "GOOGL", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Google cuts prices on Pixel phones"}
+{"split": "dev", "ticker": "GOOGL", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Snap warns of weak ad market ahead of Alphabet results"}
+{"split": "held", "ticker": "AMZN", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Amazon raises Prime membership price in the UK"}
+{"split": "dev", "ticker": "AAPL", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Foxconn trims outlook as Apple orders soften"}
+{"split": "held", "ticker": "MSFT", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Microsoft pulls Outlook update after users report crashes"}
+{"split": "dev", "ticker": "GOOGL", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Google warns Gmail users about new phishing scam"}
+{"split": "held", "ticker": "AMZN", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Walmart raises full-year outlook as it takes share from Amazon"}
+{"split": "dev", "ticker": "NVDA", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "Nvidia supplier SK Hynix raises sales outlook"}
+{"split": "held", "ticker": "NVDA", "group": "lookalike", "type": "guidance", "interrupt": false, "headline": "What to expect from Nvidia's revenue forecast this week"}
+{"split": "dev", "ticker": "NVDA", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "AMD hit by US export curbs as Nvidia gains share"}
+{"split": "held", "ticker": "MSFT", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "Pentagon awards Microsoft cloud contract"}
+{"split": "dev", "ticker": "NVDA", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "Huawei pitches its AI chips to Nvidia customers in China"}
+{"split": "held", "ticker": "AMZN", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "Amazon halts drone deliveries in Italy"}
+{"split": "dev", "ticker": "NVDA", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "US restricts exports of chipmaking tools from ASML, Nvidia unaffected"}
+{"split": "held", "ticker": "GOOGL", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "YouTube bans ads for online gambling"}
+{"split": "dev", "ticker": "GOOGL", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "Google bans crypto apps that mine in the background"}
+{"split": "held", "ticker": "NVDA", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "Explainer: how US chip export rules affect Nvidia"}
+{"split": "dev", "ticker": "AMZN", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "Trump praises Amazon investment in North Carolina"}
+{"split": "held", "ticker": "AMZN", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "Amazon blocks AI shopping bots from its website"}
+{"split": "dev", "ticker": "MSFT", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "Microsoft bars employees from using DeepSeek app"}
+{"split": "held", "ticker": "MSFT", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "Microsoft suspends cloud services for Israeli army unit"}
+{"split": "dev", "ticker": "AAPL", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "India approves Apple's plan to open more stores"}
+{"split": "held", "ticker": "AAPL", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "Apple bans staff from using ChatGPT"}
+{"split": "dev", "ticker": "GOOGL", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "Google blocks 5 billion bad ads"}
+{"split": "held", "ticker": "GOOGL", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "US government to use Google Gemini across agencies"}
+{"split": "dev", "ticker": "AMZN", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "Amazon restricts reviews on new cookbook"}
+{"split": "held", "ticker": "NVDA", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "Nvidia lobbies against new chip export bill"}
+{"split": "dev", "ticker": "AAPL", "group": "lookalike", "type": "gov_action", "interrupt": false, "headline": "Schools ban smartphones as iPhone use among pupils climbs"}
+{"split": "dev", "ticker": "MSFT", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Azure AI agent service exits preview"}
+{"split": "held", "ticker": "AMZN", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Amazon exits wholesale distribution business in India"}
+{"split": "dev", "ticker": "AAPL", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "How Tim Cook's exit would change Apple"}
+{"split": "held", "ticker": "GOOGL", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Google leaves climate alliance"}
+{"split": "dev", "ticker": "GOOGL", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Google quits office space in San Francisco"}
+{"split": "held", "ticker": "AAPL", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "John Ternus takes over as Apple CEO"}
+{"split": "dev", "ticker": "AAPL", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Former Apple executive resigns from Peloton board"}
+{"split": "held", "ticker": "MSFT", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Microsoft veteran leaves to start AI company"}
+{"split": "dev", "ticker": "NVDA", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Nvidia director to retire from board at annual meeting"}
+{"split": "held", "ticker": "AMZN", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Amazon warehouse workers quit in record numbers"}
+{"split": "dev", "ticker": "MSFT", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Amy Hood steps up cost discipline at Microsoft"}
+{"split": "held", "ticker": "GOOGL", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Sundar Pichai leaves door open to more AI deals"}
+{"split": "dev", "ticker": "AMZN", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Whole Foods CEO to step down"}
+{"split": "held", "ticker": "NVDA", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Jensen Huang leaves Taiwan after week of supplier meetings"}
+{"split": "dev", "ticker": "AAPL", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Apple design chief departs for Meta"}
+{"split": "held", "ticker": "AAPL", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "iPhone maker Foxconn's chairman to step down"}
+{"split": "dev", "ticker": "AMZN", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Andy Jassy tells staff to return to office five days a week"}
+{"split": "held", "ticker": "NVDA", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "CoreWeave finance chief leaves months after Nvidia deal"}
+{"split": "dev", "ticker": "NVDA", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Intel CEO resigns, Nvidia shares steady"}
+{"split": "held", "ticker": "MSFT", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Microsoft gaming chief retires after 38 years"}
+{"split": "dev", "ticker": "AMZN", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Amazon CEO Jassy steps up AI spending"}
+{"split": "held", "ticker": "AMZN", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "AWS quits the race for Pentagon drone contract"}
+{"split": "dev", "ticker": "GOOGL", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "YouTube exits deal with podcast network"}
+{"split": "held", "ticker": "GOOGL", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Sundar Pichai steps onto stage to unveil Gemini 4"}
+{"split": "dev", "ticker": "MSFT", "group": "lookalike", "type": "exec_exit", "interrupt": false, "headline": "Satya Nadella out in front in AI race, investors say"}
+{"split": "dev", "ticker": "AAPL", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "Buffett's Berkshire trims its Apple holding"}
+{"split": "held", "ticker": "NVDA", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "Cathie Wood buys the dip in Nvidia"}
+{"split": "dev", "ticker": "AMZN", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "Amazon agrees to buy warehouse robotics firm"}
+{"split": "held", "ticker": "AAPL", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "Rare Apple-1 computer draws $900,000 bid at auction"}
+{"split": "dev", "ticker": "NVDA", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "Saudi Arabia's Humain to buy 600,000 Nvidia chips"}
+{"split": "held", "ticker": "MSFT", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "Activist investor takes stake in Microsoft"}
+{"split": "dev", "ticker": "NVDA", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "SoftBank sells entire Nvidia stake"}
+{"split": "held", "ticker": "AMZN", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "KKR acquires warehouse leased to Amazon"}
+{"split": "dev", "ticker": "AMZN", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "Shoppers buy more from Amazon on Black Friday"}
+{"split": "held", "ticker": "MSFT", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "State pension fund buys 120,000 Microsoft shares"}
+{"split": "dev", "ticker": "MSFT", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "Microsoft to acquire cybersecurity firm for $5 billion"}
+{"split": "held", "ticker": "AAPL", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "Apple buys small AI music startup"}
+{"split": "dev", "ticker": "GOOGL", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "Berkshire Hathaway takes $4 billion stake in Alphabet"}
+{"split": "held", "ticker": "GOOGL", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "Meta to buy Google AI chips worth billions"}
+{"split": "dev", "ticker": "AMZN", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "Anthropic to buy more computing capacity from Amazon"}
+{"split": "held", "ticker": "GOOGL", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "Perplexity offers to buy Chrome from Google for $34.5 billion"}
+{"split": "dev", "ticker": "AAPL", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "Why I'd buy Apple before any other tech stock"}
+{"split": "held", "ticker": "GOOGL", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "Alphabet closes $32 billion purchase of Wiz"}
+{"split": "dev", "ticker": "NVDA", "group": "lookalike", "type": "takeover_target", "interrupt": false, "headline": "Nvidia to acquire AI startup for $20 billion"}
+{"split": "dev", "ticker": "AMZN", "group": "other", "type": "earnings", "interrupt": false, "headline": "Amazon quarterly profit doubles on cloud strength"}
+{"split": "held", "ticker": "AAPL", "group": "other", "type": "earnings", "interrupt": false, "headline": "Apple posts record quarter on iPhone sales"}
+{"split": "dev", "ticker": "NVDA", "group": "other", "type": "earnings", "interrupt": false, "headline": "Nvidia revenue jumps 60% as data centre sales beat estimates"}
+{"split": "held", "ticker": "GOOGL", "group": "other", "type": "earnings", "interrupt": false, "headline": "Alphabet earnings miss as ad revenue slows"}
+{"split": "dev", "ticker": "MSFT", "group": "other", "type": "earnings", "interrupt": false, "headline": "Microsoft quarterly profit tops expectations"}
+{"split": "dev", "ticker": "AAPL", "group": "other", "type": "major_legal", "interrupt": false, "headline": "EU fines Apple 1.8 billion euros over music streaming"}
+{"split": "held", "ticker": "MSFT", "group": "other", "type": "major_legal", "interrupt": false, "headline": "EU opens antitrust probe into Microsoft Teams"}
+{"split": "dev", "ticker": "GOOGL", "group": "other", "type": "major_legal", "interrupt": false, "headline": "Judge orders Google to share search data with rivals"}
+{"split": "held", "ticker": "GOOGL", "group": "other", "type": "major_legal", "interrupt": false, "headline": "US judge rules Google holds illegal ad tech monopoly"}
+{"split": "dev", "ticker": "NVDA", "group": "other", "type": "major_legal", "interrupt": false, "headline": "Justice Department files antitrust suit against Nvidia"}
+{"split": "held", "ticker": "AMZN", "group": "other", "type": "major_legal", "interrupt": false, "headline": "FTC sues Amazon over Prime sign-ups"}
+{"split": "dev", "ticker": "AMZN", "group": "other", "type": "major_legal", "interrupt": false, "headline": "Amazon to pay $2.5 billion to settle FTC case"}
+{"split": "dev", "ticker": "MSFT", "group": "other", "type": "security_incident", "interrupt": false, "headline": "Microsoft says state-backed hackers read executives' emails"}
+{"split": "held", "ticker": "AMZN", "group": "other", "type": "security_incident", "interrupt": false, "headline": "AWS outage takes down banking apps and websites"}
+{"split": "dev", "ticker": "GOOGL", "group": "other", "type": "security_incident", "interrupt": false, "headline": "Google confirms hackers stole customer data"}
+{"split": "dev", "ticker": "MSFT", "group": "other", "type": "big_deal", "interrupt": false, "headline": "Microsoft signs $10 billion cloud deal with Meta"}
+{"split": "held", "ticker": "AMZN", "group": "other", "type": "big_deal", "interrupt": false, "headline": "Amazon wins $38 billion cloud contract from OpenAI"}
+{"split": "dev", "ticker": "AAPL", "group": "other", "type": "big_deal", "interrupt": false, "headline": "Apple and Google strike multiyear AI partnership"}
+{"split": "held", "ticker": "NVDA", "group": "other", "type": "big_deal", "interrupt": false, "headline": "Nvidia and Anthropic sign $10 billion chip supply deal"}
+{"split": "dev", "ticker": "GOOGL", "group": "other", "type": "capital_action", "interrupt": false, "headline": "Alphabet announces 10-for-1 stock split"}
+{"split": "held", "ticker": "NVDA", "group": "other", "type": "capital_action", "interrupt": false, "headline": "Nvidia board approves $60 billion share repurchase"}
+{"split": "dev", "ticker": "AMZN", "group": "other", "type": "capital_action", "interrupt": false, "headline": "Amazon sells $15 billion of bonds"}
+{"split": "held", "ticker": "AAPL", "group": "other", "type": "capital_action", "interrupt": false, "headline": "Apple raises dividend and adds $100 billion to buyback"}
+{"split": "dev", "ticker": "MSFT", "group": "other", "type": "analyst", "interrupt": false, "headline": "Goldman lifts Microsoft price target to $650"}
+{"split": "held", "ticker": "AAPL", "group": "other", "type": "analyst", "interrupt": false, "headline": "KeyBanc downgrades Apple to underweight"}
+{"split": "dev", "ticker": "NVDA", "group": "other", "type": "analyst", "interrupt": false, "headline": "HSBC upgrades Nvidia to buy"}
+{"split": "dev", "ticker": "MSFT", "group": "other", "type": "product", "interrupt": false, "headline": "Microsoft rolls out Windows 12"}
+{"split": "held", "ticker": "NVDA", "group": "other", "type": "product", "interrupt": false, "headline": "Nvidia unveils Rubin Ultra platform"}
+{"split": "dev", "ticker": "AMZN", "group": "other", "type": "product", "interrupt": false, "headline": "AWS introduces new Trainium chip"}
+{"split": "held", "ticker": "GOOGL", "group": "other", "type": "product", "interrupt": false, "headline": "Google launches Gemini 4 model"}
+{"split": "dev", "ticker": "AAPL", "group": "other", "type": "product", "interrupt": false, "headline": "Apple unveils foldable iPhone"}
+{"split": "dev", "ticker": "AMZN", "group": "other", "type": "legal_minor", "interrupt": false, "headline": "Amazon faces lawsuit from warehouse workers over breaks"}
+{"split": "held", "ticker": "AAPL", "group": "other", "type": "legal_minor", "interrupt": false, "headline": "Apple sued over battery life claims"}
+{"split": "dev", "ticker": "AMZN", "group": "other", "type": "price_explainer", "interrupt": false, "headline": "Amazon shares slip as tech sells off"}
+{"split": "held", "ticker": "NVDA", "group": "other", "type": "price_explainer", "interrupt": false, "headline": "Why Nvidia stock is down today"}
+{"split": "dev", "ticker": "AAPL", "group": "other", "type": "opinion", "interrupt": false, "headline": "Is Apple stock a buy right now?"}
+{"split": "held", "ticker": "NVDA", "group": "other", "type": "opinion", "interrupt": false, "headline": "2 AI stocks to buy instead of Nvidia"}
