@@ -99,10 +99,10 @@ from newsengine.recording.replay import ReplayTransport
 from newsengine.reliability.netgate import NetworkGate
 from newsengine.scheduling import Cadence
 from newsengine.scoring.candidates import AlertCandidate
-from newsengine.scoring.cause import NAMED_TYPES
+from newsengine.scoring.cause import NAMED_TYPES, grade
 from newsengine.scoring.decide import Decider
 from newsengine.scoring.enrich import EnrichmentTrigger
-from newsengine.scoring.gates import UNRECONCILED_ARM_BASE, AlertGates, GateResult
+from newsengine.scoring.gates import CAUSE_WINDOW, UNRECONCILED_ARM_BASE, AlertGates, GateResult
 from newsengine.scoring.score import judge
 from newsengine.scoring.split_guard import SplitGuard
 from newsengine.store.base import Store
@@ -118,6 +118,7 @@ from newsengine.wording import (
     NO_LIVE_PRICE,
     NO_PRICE_YET,
     STEP_HELD,
+    confirmed_text,
     on_hold_text,
 )
 
@@ -1275,7 +1276,8 @@ class Engine:
         await self._fill_first_seen(open_)
         by_id = {s.id: s for s in stories}
         out: list[GateResult] = []
-        for c in self.decider.evaluate(ticker, now, ps, stories):
+        not_cause = self._rejected_causes(ticker)
+        for c in self.decider.evaluate(ticker, now, ps, stories, not_cause=not_cause):
             held = self.gates.standing_level(ticker, "up" if (c.move_day or 0) > 0 else "down")
             if (
                 held
@@ -1293,10 +1295,43 @@ class Engine:
             if divert is not None and divert(c):
                 continue
             out.append(await self.submit(c, now, by_id.get(c.story_id or "")))
+        await self._confirm_causes(open_, now)
         if self.enrichment is not None and not is_backfill:
             for s in open_:
                 self.enrichment.submit(s, judge(s, self.settings, stories).n, ps)
         return out
+
+    async def _confirm_causes(self, stories: Sequence[Story], now: datetime) -> None:
+        """The story a price step names was confirmed since: "Possible cause (1 outlet)" is no
+        longer true. A new label on the same alert, once, never a push [O-97]. It does not
+        wait for the next step: the price may have come back in the meantime."""
+        sure = {s.id: s for s in stories if grade(s) is Cause.LIKELY}
+        for row in list(self.gates.story_alerts.values()):
+            story = sure.get(row.story_id or "")
+            if (
+                story is None
+                or row.cause is not Cause.POSSIBLE
+                or row.ladder_level is None
+                or now - row.created_at > CAUSE_WINDOW
+            ):
+                continue
+            row = self.gates.alerts.get(row.id, row)
+            row.cause, row.reason = Cause.LIKELY, confirmed_text(row.reason)
+            row.corroboration, row.updated_at = story.corroboration, now
+            self.gates.story_alerts[row.id] = row
+            await self._updated(row)
+
+    def _rejected_causes(self, ticker: str) -> set[str]:
+        """Stories Claude read for a price step and found no catalyst in: another story may
+        take their place [O-81]."""
+        return {
+            a.story_id
+            for a in self.gates.story_alerts.values()
+            if a.story_id is not None
+            and ticker in a.tickers
+            and a.ladder_level is not None
+            and a.reason_status is ReasonStatus.NO_CATALYST
+        }
 
     async def submit(
         self, c: AlertCandidate, now: datetime, story: Story | None = None
@@ -1310,7 +1345,7 @@ class Engine:
         if res.action == "new":
             await self._on_new(res.alert, c, story, now)
         elif res.action == "update":
-            await self._on_update(res.alert, c, story, now)
+            await self._on_update(res.alert, c, story, now, res.cause_changed)
         return res
 
     async def _articles_for(self, story: Story) -> list[Article]:
@@ -1382,6 +1417,16 @@ class Engine:
         self, alert: Alert, c: AlertCandidate, story: Story | None, now: datetime
     ) -> None:
         composed = await self._compose(alert, c, story, now)
+        named = next(
+            (s for s in self.clusterer.stories(c.ticker) if s.id == c.cause_story_id), None
+        )
+        if story is None and named is not None and alert.kind is AlertKind.PRICE_ONLY:
+            # a 2.5% digest row names the open story in the same words, and does not own it:
+            # the story keeps its own alert
+            alert.reason, alert.reason_status = named.headline, ReasonStatus.UNSUMMARISED
+            alert.sources = list(named.sources)
+            alert.url = named.sources[0].url if named.sources else None
+            name_cause(alert, named, now)
         alert.updated_at = now
         await self._write(alert)
         self._fingerprints[alert.id] = _fingerprint(alert)
@@ -1406,20 +1451,28 @@ class Engine:
             return
         # A deferred upgrade may have replaced the row while the summary was in flight.
         alert = self.gates.alerts.get(alert.id, alert)
+        if alert.story_id != story.id:
+            return  # a better cause replaced this one while Claude was reading [O-81]
+        # as the story is now: it may have been confirmed since
+        live = self.clusterer.stories(story.ticker)
+        story = next((s for s in live if s.id == story.id), story)
         alert.reason, alert.reason_status = patched.reason, patched.reason_status
         alert.updated_at = self.clock.now()
         name_cause(alert, story, alert.updated_at)
         await self._updated(alert)
 
     async def _on_update(
-        self, alert: Alert, c: AlertCandidate, story: Story | None, now: datetime
+        self,
+        alert: Alert,
+        c: AlertCandidate,
+        story: Story | None,
+        now: datetime,
+        cause_changed: bool = False,
     ) -> None:
-        if (
-            story is not None
-            and alert.story_id == story.id
-            and alert.reason_status is ReasonStatus.NO_CATALYST
-            and alert.kind is AlertKind.PRICE_ONLY
-        ):
+        first_cause = (
+            alert.reason_status is ReasonStatus.NO_CATALYST and alert.kind is AlertKind.PRICE_ONLY
+        )
+        if story is not None and alert.story_id == story.id and (cause_changed or first_cause):
             # the cause arrived for a price-only alert: same alert, new reason [O-15]
             await self._compose(alert, c, story, now)
             alert.updated_at = now
@@ -1549,7 +1602,11 @@ class Engine:
         while True:
             await self._nap_until(self.clock.now() + SWEEP_EVERY)
             async with self._lock:
-                await self.clusterer.sweep(self.clock.now())
+                now = self.clock.now()
+                await self.clusterer.sweep(now)
+                live = {s.id for s in self.clusterer.stories() if s.status is StoryStatus.OPEN}
+                for alert_id in self.gates.prune(now, live):
+                    self._fingerprints.pop(alert_id, None)
 
     async def _snapshot_loop(self) -> None:
         every = timedelta(seconds=self.settings.storage.snapshot_interval_s)

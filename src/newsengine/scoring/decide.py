@@ -56,7 +56,7 @@ per story, the early bar).
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
@@ -82,7 +82,7 @@ from newsengine.scoring.candidates import (
     direction_of,
     level_int,
 )
-from newsengine.scoring.cause import cause_order, grade
+from newsengine.scoring.cause import better, cause_order, grade
 from newsengine.scoring.score import NewsVerdict, judge, move_since_news
 from newsengine.scoring.split_guard import SplitGuard
 from newsengine.taxonomy import EventType
@@ -190,12 +190,14 @@ class Decider:
         *,
         heavy_since: datetime | None = None,
         verdicts: dict[str, NewsVerdict] | None = None,
+        not_cause: Collection[str] = (),
     ) -> Story | None:
         """The story a ladder move is attached to [O-15]: of the open stories for ``ticker``
         seen within the last 60 min the best possible cause, by grade, then type severity,
-        then newest [O-81]; when none of them can be the cause (P6b), the highest-scoring
-        heavy story first seen since ``heavy_since`` (the reference close), so an overnight
-        earnings story stays the cause of the pre-market move it explains."""
+        then newest [O-81]. When none of them can be the cause, or the best one is less sure
+        than it (P6b): the highest-scoring heavy story first seen since ``heavy_since`` (the
+        reference close), so an overnight earnings story stays the cause of the pre-market
+        move it explains."""
         live = [
             s
             for s in stories
@@ -203,9 +205,8 @@ class Decider:
             and s.status is StoryStatus.OPEN
             and now - STORY_ATTACH_WINDOW <= s.last_seen <= now + timedelta(minutes=5)
         ]
-        best = max(live, key=cause_order, default=None)
-        if best is not None and grade(best) is not Cause.NONE:
-            return best
+        best = max(live, key=lambda s: cause_order(s, rejected=s.id in not_cause), default=None)
+        sure = Cause.NONE if best is None or best.id in not_cause else grade(best)
         if heavy_since is None or not verdicts:
             return best
         heavy = [
@@ -213,10 +214,15 @@ class Decider:
             for s in stories
             if s.ticker.upper() == ticker.upper()
             and s.id in verdicts
+            and s.id not in not_cause
             and verdicts[s.id].heavy
             and heavy_since <= s.first_seen <= now
         ]
-        return max(heavy, key=lambda s: (verdicts[s.id].n, s.first_seen)) if heavy else best
+        if not heavy:
+            return best
+        top = max(heavy, key=lambda s: (better(grade(s), sure), verdicts[s.id].n, s.first_seen))
+        # a "possible" story of this hour never beats a confirmed one from last night [O-81]
+        return top if best is None or sure is Cause.NONE or better(grade(top), sure) else best
 
     # ------------------------------------------------------------ evaluate
     def evaluate(
@@ -225,7 +231,10 @@ class Decider:
         now: datetime,
         price_state: PriceState,
         stories: Sequence[Story] = (),
+        *,
+        not_cause: Collection[str] = (),
     ) -> list[AlertCandidate]:
+        """``not_cause``: ids of stories Claude already rejected as the cause of a move."""
         ps = price_state
         if ps.price is None or ps.observed_at is None:
             return []
@@ -262,7 +271,14 @@ class Decider:
         ]
         mine = [s for s in stories if s.ticker.upper() == ticker and s.status is StoryStatus.OPEN]
         verdicts = {s.id: judge(s, self.cfg, stories) for s in mine}
-        story = self.attached_story(ticker, now, mine, heavy_since=ps.ref_time, verdicts=verdicts)
+        story = self.attached_story(
+            ticker,
+            now,
+            mine,
+            heavy_since=ps.ref_time,
+            verdicts=verdicts,
+            not_cause=not_cause,
+        )
         low = dead or ps.extended or ps.confidence is Confidence.LOW
         base = dict(
             ticker=ticker,
@@ -305,6 +321,7 @@ class Decider:
                         corroboration=story.corroboration,
                         needs_summary=True,
                         event_type=story.event_type.value,
+                        cause=Cause.NONE if story.id in not_cause else grade(story),
                         trace=(*trace, f"decide:story {story.id}"),
                         **{**base, **news, "score": v.n if v else None},  # type: ignore[arg-type]
                     )
@@ -337,6 +354,7 @@ class Decider:
                     ladder_level=DIGEST_ROW_LEVEL,
                     corroboration=None,
                     needs_summary=False,
+                    cause_story_id=None if story is None else story.id,
                     trace=(f"decide:digest row {self.digest_pct:g}% move {move:+.2f}%",),
                     **base,  # type: ignore[arg-type]
                 )

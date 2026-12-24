@@ -79,10 +79,11 @@ def _shown(a: Alert) -> float | None:
 
 def _told(pushes: Iterable[Alert]) -> Callable[[Alert], bool]:
     """Whether a push already told him what a digest row says: it named the same story. Not for
-    a price step made after the last such push, whose fall he was never shown [O-82]."""
+    a price step made after the last such push, whose fall he was never shown [O-82]. A
+    market-wide push never shows the story it holds [O-85]."""
     last: dict[str, datetime] = {}
     for a in pushes:
-        if a.story_id is not None:
+        if a.story_id is not None and a.kind is not AlertKind.MARKET_WIDE:
             last[a.story_id] = max(a.created_at, last.get(a.story_id, a.created_at))
 
     def told(row: Alert) -> bool:
@@ -207,6 +208,7 @@ class DigestBuilder:
                 a.delivered = {**a.delivered, DIGEST_DELIVERED: now}
                 if self.gates is not None:
                     self.gates.note_delivered(a.id, DIGEST_DELIVERED, now)
+                    self.gates.mark_told(a, now)
                 a.updated_at = now
                 try:
                     await self.store.update_alert(a)
@@ -337,7 +339,10 @@ class DigestBuilder:
             deferred=a.deferred,
             story_id=a.story_id,
             alert_id=a.id,
-            event_type=story.event_type if story is not None else None,
+            # a group is about the market, whatever story hangs on it
+            event_type=None
+            if story is None or a.kind is AlertKind.MARKET_WIDE
+            else story.event_type,
             tier=a.tier,
             move_pct=_shown(a),
             priority=a.priority,

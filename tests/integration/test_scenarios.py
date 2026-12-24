@@ -480,7 +480,6 @@ async def test_17_real_cause_beats_a_newer_listicle() -> None:
     assert not any("Millionaire" in a.reason for _, a in out.deferred)
 
 
-@KNOWN_BAD("gates: the first attached story blocks the real cause for good")
 async def test_18_listicle_does_not_block_the_late_real_cause() -> None:
     def setup(w: World) -> None:
         w.set_move("AMZN", uk(*THU, 15, 10), -4.5)
@@ -778,7 +777,6 @@ async def test_42_dividend_is_quiet() -> None:
     assert not out.pushes
 
 
-@KNOWN_BAD("split guard passes as soon as any story is attached")
 async def test_43_split_day_is_not_a_crash() -> None:
     def setup(w: World) -> None:
         w.set_move("NVDA", et(*THU, 4), -75.0)  # 4-for-1, the provider's close is unadjusted
@@ -871,7 +869,6 @@ async def test_49_buffett_buying_shares_is_not_a_takeover() -> None:
     assert not out.pushes
 
 
-@KNOWN_BAD("gates: an existing market-wide group swallows critical company news")
 async def test_50_critical_news_during_a_selloff_is_shown() -> None:
     def setup(w: World) -> None:
         for tk in ("NVDA", "MSFT", "GOOGL", "AAPL"):

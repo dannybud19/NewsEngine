@@ -6,8 +6,8 @@ Order (each gate can stop the candidate or lower its tier)::
     ladder state   a ladder level already fired in this arm -> drop (or update when a story
                    now attaches to a price-only alert); the 2.5% DIGEST row fires once per day
                    and direction, and never after a ladder step in that direction
-    split guard    >= 40% or a split-like ratio with no story -> hold until a 2nd source
-                   confirms [O-32]
+    split guard    >= 40% with no story, or a price step at a split-like ratio -> hold until
+                   a 2nd source confirms [O-32]
     provisional    price-only candidates wait while the reference close is provisional [O-50]
     price hold     a confirmed price_only candidate waits ``price_only_hold_polls`` more poll
                    [O-40]; then the peer check: 2+ other watched tickers past 0.75 x trigger,
@@ -58,6 +58,7 @@ from newsengine.market.quiet import QuietHours
 from newsengine.models import (
     Alert,
     AlertKind,
+    Corroboration,
     Direction,
     IngestState,
     ReasonStatus,
@@ -73,9 +74,11 @@ from newsengine.scoring.candidates import (
     direction_of,
     level_int,
 )
+from newsengine.scoring.cause import better
 from newsengine.scoring.decide import effective_ladder, rearm_below
-from newsengine.scoring.split_guard import SplitGuard
+from newsengine.scoring.split_guard import SplitGuard, near_split_ratio
 from newsengine.store.base import AlertKeyConflict, Store
+from newsengine.taxonomy import CRITICAL_TYPES
 
 log = get_logger(__name__)
 
@@ -109,6 +112,21 @@ class GateResult:
     deferred_update: bool = False
     group_join: bool = False
     story_attachment: bool = False
+    cause_changed: bool = False  # another story is named now: write the reason again
+
+
+SAME_CLOSE = 0.001  # two readings of one close, as a fraction
+TOLD_LOOKBACK = timedelta(days=4)  # a Friday move in the Monday digest
+STORY_KEEP = timedelta(days=7)  # then a closed, delivered story alert is forgotten
+CAUSE_WINDOW = timedelta(hours=2)  # after the alert, a better cause may still replace [O-81]
+_CAUSE_REPLACED = "cause replaced "  # trace: the id of the story that was named before
+
+
+def _stories_told(alert: Alert) -> list[str]:
+    """The stories a price step has named: today's and the one it replaced. Neither may push
+    again for the same move, also after a restart."""
+    old = [x.split()[2] for x in alert.gate_trace if x.startswith(_CAUSE_REPLACED)]
+    return [s for s in (*old, alert.story_id) if s]
 
 
 _JOIN_ARM = "group:join_arm="
@@ -272,6 +290,7 @@ class AlertGates:
         self.first_rung = self.rungs[0]
         self.rearm = rearm_below(cfg)
         self.trigger = cfg.price.trigger_pct
+        self.digest_pct = min(cfg.price.digest_pct, self.trigger)
         self.peer_pct = cfg.price.market_wide_peer_frac * self.trigger
         self.mw_min = max(2, cfg.price.market_wide_min_tickers)
         self.mw_window = timedelta(minutes=cfg.price.market_wide_window_min)
@@ -291,6 +310,8 @@ class AlertGates:
         self.resets: dict[str, datetime] = {}
         self.stories: dict[str, _StoryState] = {}
         self.story_alerts: dict[str, Alert] = {}  # story alerts survive the day reset
+        # what a digest showed: ticker -> direction -> (step, reference close, when)
+        self.told: dict[str, dict[str, tuple[int, float, datetime]]] = {}
 
     # ------------------------------------------------------------ day state
     def _reset_day(self, day: date | None) -> None:
@@ -699,6 +720,34 @@ class AlertGates:
         st.digested_level = ladder_level
         st.baseline = None
 
+    def mark_told(self, row: Alert, at: datetime) -> None:
+        """The digest showed ``row``'s move: the same move, measured from the same close, is no
+        news after the 04:00 ET reset either, whatever story comes along [O-41]."""
+        move = _seen_move(row)
+        if row.direction is None or move is None or abs(move) < self.digest_pct:
+            return
+        group = row.kind is AlertKind.MARKET_WIDE
+        for ticker in row.members or row.tickers:
+            level = self.first_rung if group else self.rung_of(move)
+            way = direction_of(move) or row.direction
+            self.told.setdefault(ticker.upper(), {})[way.value] = max(
+                (level, row.ref_price, at),
+                self.told.get(ticker.upper(), {}).get(way.value, (-1, row.ref_price, at)),
+                key=lambda t: (t[1] == row.ref_price, t[0], t[2]),
+            )
+
+    def _told(self, c: AlertCandidate, direction: Direction) -> int:
+        """The step of this move that a digest already showed, -1 for none. A reset (under the
+        re-arm level) since then makes it a new move [O-51]."""
+        found = self.told.get(c.ticker.upper(), {}).get(direction.value)
+        if found is None:
+            return -1
+        level, ref, at = found
+        reset = self.resets.get(c.ticker.upper())
+        if abs(ref - c.ref_price) > SAME_CLOSE * ref or (reset is not None and reset > at):
+            return -1
+        return level
+
     def note_delivered(self, alert_id: str, key: str, at: datetime) -> None:
         """Stamp the gates' own copy of an alert (``delivered[key]``, first time wins), so a
         later update written back from that copy carries the stamp too."""
@@ -772,17 +821,25 @@ class AlertGates:
                         [*trace, "ladder:level fired, story attached"],
                         story_attachment=True,
                     )
+                if existing is not None and self._better_cause(existing, c, now):
+                    return self._replace_cause(existing, c, now, trace)
                 return GateResult(
                     "drop", None, [*trace, f"ladder:{c.ladder_level} arm {lad.arm} fired"]
                 )
 
+            if self._told(c, direction) >= c.ladder_level:
+                return GateResult("drop", None, [*trace, "ladder:move already in the digest"])
+
         # ---- split guard [O-32]
         released = False
         if c.price is not None and c.origin != "market_wide":
+            # Right at a split ratio a story does not vouch for a price step: on a split day
+            # there is always one, about the split. News rows still pass [O-32, council A12].
+            split_like = c.origin == "ladder" and near_split_ratio(c.price, c.ref_price)
             verdict = self.split.check(
                 ticker,
                 c,
-                has_story=c.story_id is not None,
+                has_story=c.story_id is not None and not split_like,
                 second_source_confirms=c.second_source_confirms,
             )
             if verdict == "hold":
@@ -796,9 +853,10 @@ class AlertGates:
 
         is_price_interrupt = c.kind is AlertKind.PRICE_ONLY and c.tier is Tier.INTERRUPT
 
-        # ---- provisional reference [O-50]
-        if c.kind is AlertKind.PRICE_ONLY and c.ref_provisional:
-            return GateResult("hold", None, [*trace, "ref:provisional, price-only held"])
+        # ---- provisional reference [O-50]. A story does not make an undated close right, so
+        # every price step waits; news rows do not [O-84]
+        if c.origin == "ladder" and c.ref_provisional:
+            return GateResult("hold", None, [*trace, "ref:provisional, price step held"])
 
         # ---- price-only hold + peer check [O-24, O-40, O-50]
         if is_price_interrupt and direction is not None:
@@ -828,7 +886,10 @@ class AlertGates:
                     trace.append("peers:calm")
 
         # ---- one alert per story [O-41]
-        if c.story_id is not None:
+        beside = self._news_beside_group(c)
+        if beside is not None:
+            trace.append(f"story:held by a market-wide alert, {beside.value} of its own")
+        elif c.story_id is not None:
             res = self._story_gate(c, now, trace)
             if res is not None:
                 return res
@@ -850,6 +911,9 @@ class AlertGates:
             res = self._deferred_story_update(c, now, trace)
             if res is not None:
                 return res
+
+        if tier is Tier.INTERRUPT and beside is Tier.DIGEST_PRIORITY:
+            tier = Tier.DIGEST_PRIORITY  # one selloff is not several pushes [O-85]
 
         # a DIGEST row made outside the work window (or from backfill) waits for the next
         # digest like a deferred interrupt, so it counts as pending [O-16, O-47]
@@ -897,6 +961,51 @@ class AlertGates:
             return GateResult("drop", None, [*trace, "dedupe:key exists"])
 
         return GateResult("new", alert, alert.gate_trace)
+
+    @staticmethod
+    def _better_cause(row: Alert, c: AlertCandidate, now: datetime) -> bool:
+        """A price step that named a weak cause, and now has a better one [O-81]: another
+        story, once per alert, never on a market-wide row. The same story getting confirmed is
+        no replacement but a new label (``Engine._confirm_causes``)."""
+        if (
+            row.kind is AlertKind.MARKET_WIDE
+            or row.ladder_level is None
+            or c.story_id in (None, row.story_id)
+            or now - row.created_at > CAUSE_WINDOW
+            or not better(c.cause, row.cause)
+        ):
+            return False
+        return not any(x.startswith(_CAUSE_REPLACED) for x in row.gate_trace)
+
+    @staticmethod
+    def _replace_cause(
+        row: Alert, c: AlertCandidate, now: datetime, trace: list[str]
+    ) -> GateResult:
+        """The same alert with another story: an update, never a push. Nothing in the dedupe
+        key of a price step changes."""
+        old = row.story_id
+        # one copy: the model refuses the two news references changing one at a time
+        row = row.model_copy(
+            update={
+                "story_id": c.story_id,
+                "corroboration": c.corroboration,
+                "score": c.score,
+                "updated_at": now,
+                # measured from the news that was replaced
+                "move_since_news_pct": None,
+                "news_ref_price": None,
+                "news_ref_time": None,
+            },
+            deep=True,
+        )
+        row.gate_trace.append(f"{_CAUSE_REPLACED}{old} by {c.story_id}")
+        return GateResult(
+            "update",
+            row,
+            [*trace, "ladder:level fired, better cause"],
+            story_attachment=True,
+            cause_changed=True,
+        )
 
     def _hold(
         self, ticker: str, c: AlertCandidate, direction: Direction, trace: list[str]
@@ -1015,6 +1124,34 @@ class AlertGates:
             and (move := _seen_move(c)) is not None
             and abs(move) >= self.breakthrough_pct
         )
+
+    def _news_beside_group(self, c: AlertCandidate) -> Tier | None:
+        """Company news whose story hangs on a pushed market-wide alert that never showed it:
+        confirmed critical news interrupts [O-85], all other news gets a digest row [O-98],
+        once each. None: the ordinary one-alert-per-story rule decides."""
+        if c.story_id is None or c.origin != "news":
+            return None
+        st = self.stories.get(c.story_id)
+        held = self.story_alerts.get(st.alert_id) if st is not None and st.alert_id else None
+        if (
+            st is None
+            or st.digested_at is not None
+            or held is None
+            or held.kind is not AlertKind.MARKET_WIDE
+            or held.tier is not Tier.INTERRUPT
+        ):
+            return None
+        critical = c.corroboration is Corroboration.CONFIRMED and c.event_type in CRITICAL_TYPES
+        tier = c.tier
+        if tier is Tier.INTERRUPT and not critical:
+            tier = Tier.DIGEST_PRIORITY
+        shown = any(
+            a.story_id == c.story_id
+            and a.kind is not AlertKind.MARKET_WIDE
+            and TIER_RANK[a.tier] >= TIER_RANK[tier]
+            for a in self.story_alerts.values()
+        )
+        return None if shown else tier
 
     def _story_gate(self, c: AlertCandidate, now: datetime, trace: list[str]) -> GateResult | None:
         assert c.story_id is not None
@@ -1305,15 +1442,16 @@ class AlertGates:
         alert that was already counted."""
         if alert.story_id is None:
             return
-        st = self.stories.setdefault(alert.story_id, _StoryState())
-        rank = TIER_RANK[alert.tier]
-        if rank >= st.rank:
-            st.rank = rank
-            st.alert_id = alert.id
-        if alert.tier is Tier.INTERRUPT:
-            st.max_ladder = max(
-                st.max_ladder, alert.ladder_level or 0, self.rung_of(_seen_move(alert))
-            )
+        for story_id in _stories_told(alert):
+            st = self.stories.setdefault(story_id, _StoryState())
+            rank = TIER_RANK[alert.tier]
+            if rank >= st.rank:
+                st.rank = rank
+                st.alert_id = alert.id
+            if alert.tier is Tier.INTERRUPT:
+                st.max_ladder = max(
+                    st.max_ladder, alert.ladder_level or 0, self.rung_of(_seen_move(alert))
+                )
         self.story_alerts[alert.id] = alert
 
     def _record_rest(self, alert: Alert, *, today: bool = True) -> None:
@@ -1344,7 +1482,7 @@ class AlertGates:
                 until = self.quiet.next_work_start(alert.created_at)
                 if st.deferred_until is None or until > st.deferred_until:
                     st.deferred_id, st.deferred_until = alert.id, until
-            self.story_alerts[alert.id] = alert
+            self._record_rest_story(alert)  # and the story it named first, after a restart
         if alert.tier is Tier.INTERRUPT and today:
             self.interrupts.append(alert.created_at)
             for tk in alert.tickers:
@@ -1387,7 +1525,11 @@ class AlertGates:
         reset even without a snapshot (PR #19 review)."""
         day = self.calendar.session_day(now)
         today = await store.alerts_on(day)
-        recent = await store.alerts(since=now - STORY_REBUILD_LOOKBACK, limit=100_000)
+        recent = await store.alerts(since=now - TOLD_LOOKBACK, limit=100_000)
+        for a in recent:
+            if (at := a.delivered.get(DIGEST_DELIVERED)) is not None:
+                self.mark_told(a, at)
+        recent = [a for a in recent if a.created_at >= now - STORY_REBUILD_LOOKBACK]
         seen = {a.id for a in today}
         alerts = today + [a for a in recent if a.id not in seen and a.story_id is not None]
         rec = await store.get_ingest_state(ARMS_KEY)
@@ -1493,6 +1635,29 @@ class AlertGates:
             self.carry_live_steps(tk)
         log.info("gates.rebuilt", session_day=session_day.isoformat(), alerts=len(self.keys))
 
+    def prune(self, now: datetime, open_stories: Collection[str]) -> list[str]:
+        """Forget story alerts that can no longer matter, or the snapshot and every rebuild
+        grow for ever: older than ``STORY_KEEP``, the story closed, the row delivered. An open
+        story keeps its state (one alert per story) and an undelivered row stays, whatever
+        their age. The store still refuses a used dedupe key. Returns the alert ids."""
+        gone = [
+            a
+            for a in self.story_alerts.values()
+            if now - max(a.created_at, a.updated_at) > STORY_KEEP
+            and (a.tier is Tier.INTERRUPT or a.delivered)
+            and not set(_stories_told(a)) & set(open_stories)
+        ]
+        for a in gone:
+            del self.story_alerts[a.id]
+            self.alerts.pop(a.id, None)
+            self.keys.discard(a.dedupe_key)
+        if gone:
+            keep = {s for a in self.story_alerts.values() for s in _stories_told(a)}
+            for sid in {s for a in gone for s in _stories_told(a)} - keep:
+                self.stories.pop(sid, None)
+            log.info("gates.pruned", alerts=len(gone), kept=len(self.story_alerts))
+        return [a.id for a in gone]
+
     # ------------------------------------------------------------ snapshot
     def state_snapshot(self) -> dict[str, Any]:
         return {
@@ -1544,6 +1709,10 @@ class AlertGates:
                 for sid, st in self.stories.items()
             },
             "story_alerts": [a.model_dump(mode="json") for a in self.story_alerts.values()],
+            "told": {
+                tk: {d: [lvl, ref, at.isoformat()] for d, (lvl, ref, at) in dirs.items()}
+                for tk, dirs in self.told.items()
+            },
         }
 
     def restore(self, data: dict[str, Any]) -> None:
@@ -1593,6 +1762,10 @@ class AlertGates:
         for raw in data.get("story_alerts") or []:
             a = self.alerts.get(raw["id"]) or Alert.model_validate(raw)
             self.story_alerts[a.id] = a
+        self.told = {
+            tk: {d: (int(v[0]), float(v[1]), datetime.fromisoformat(v[2])) for d, v in dirs.items()}
+            for tk, dirs in (data.get("told") or {}).items()
+        }
         self.stories = {}
         for sid, raw in (data.get("stories") or {}).items():
             rank, aid, mx, up, dig, dlvl, base = raw[:7]

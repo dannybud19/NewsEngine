@@ -291,10 +291,11 @@ async def test_single_fault_preserves_later_slots(tmp_path, case, sign):
         assert matches[2]["seq"] and matches[2]["gate_trace"][-1] == "member joined MSFT"
         assert [(e.ts, e.payload["kind"]) for e in events] == [
             (et(*DAY, 10, 4), "market_wide"),
-            (et(*DAY, 10, 11), "news_and_move"),
+            # O-85: the takeover the group held is pushed when it is confirmed, not only with
+            # the 4% step of the same stock at 10:11
+            (et(*DAY, 10, 5), "critical_news"),
         ]
         assert events[-1].payload["tickers"] == ["MSFT"]
-        assert events[-1].payload["ladder_level"] == 4
 
 
 @pytest.mark.parametrize("sign", [-1, 1])

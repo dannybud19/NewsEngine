@@ -106,10 +106,15 @@ async def test_missing_insert_keeps_update_and_sequence(tmp_path, backend, fault
                 await engine.on_news(await engine.news_poller.ingest([item]))
                 clock.advance(1)
         events = await bus_events(engine, "alert", "alert_deferred", "alert_updated")
-        assert [(e.type, e.payload["tickers"]) for e in events] == [
-            ("alert_updated", ["NVDA" if critical else "AAPL"])
-        ]
-        [event] = events
+        # O-97: the second newsroom confirms the story, one more update of the same alert
+        event, *confirmed = events
+        assert (event.type, event.payload["tickers"]) == (
+            "alert_updated",
+            ["NVDA" if critical else "AAPL"],
+        )
+        assert [(e.type, e.payload["id"]) for e in confirmed] == (
+            [] if critical else [("alert_updated", event.payload["id"])]
+        )
         if not critical:
             assert event.ts == et(*DAY, 10, 4)
         row = engine.gates.alerts[event.payload["id"]]
