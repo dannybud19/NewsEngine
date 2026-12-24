@@ -6,8 +6,9 @@ start. A write marks its row and returns. A background task writes the marked ro
 worker thread, all of them in one transaction, so:
 
 - the event loop never waits for the disk;
-- a full disk or a locked file never reaches price polling, news polling or an alert. The
-  rows stay marked and the next write tries again. ``/health`` and one log line say so;
+- a problem with this file alone never reaches price polling, news polling or an alert. The
+  rows stay marked and the next write tries again. ``/health`` and one log line say so. (A
+  full disk also stops ``local.sqlite3``, and with it polling and alerts can stop);
 - after a ``kill -9`` the file holds everything up to some moment, never half a batch.
 
 An interrupt is written only once it has its event-log number (``Alert.seq``). Delivery is
@@ -292,7 +293,8 @@ class LocalStore(InMemoryStore):
                 "store.file_write_failed",
                 file=self.file.path.name,
                 error=str(exc)[:200],
-                effect="prices, news and alerts go on; new rows are kept in memory only",
+                effect="new rows are kept in memory only. This file alone stops nothing, but if "
+                "the disk is full, local.sqlite3 fails too and polling and alerts can stop",
             )
         self.last_error = f"{type(exc).__name__}: {exc}"[:200]
 

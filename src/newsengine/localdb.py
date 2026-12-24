@@ -168,8 +168,9 @@ class LocalDB:
                 file=Path(self.path).name,
                 kept_as=kept.name,
                 error=str(exc)[:200],
-                effect="starting with a new file: today's call and Claude cost counts start "
-                "at 0, and writes still waiting for Mongo stay in the kept file",
+                effect="starting with a new file: call counts and the Claude cost of today and "
+                "of this month start at 0, so the monthly cap starts again (the daily cap still "
+                "applies). Writes still waiting for Mongo stay in the kept file",
             )
             self._open(recovery=recovery)
 

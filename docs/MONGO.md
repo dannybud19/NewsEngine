@@ -11,11 +11,16 @@ The retention tiers of D-12 apply either way. This page is the how-to for Danny'
 - **Rows are not copied to Mongo later.** If you set `MONGODB_URI` one day, Mongo starts empty
   and the local file is left where it is, unused. Empty the setting again and the engine goes
   back to the file as it was.
-- If the disk is full or the file cannot be written, prices, news and alerts go on. `/health`
-  shows `store.ok: false` with the error and how many rows wait. They are written once it works.
+- If only `rows.sqlite3` cannot be written, prices, news and alerts go on. `/health` shows
+  `store.ok: false` with the error and how many rows wait. They are written once it works.
+- **A full disk is different: polling and alerts can stop** until there is space again. The
+  engine also needs `state/local.sqlite3` on that disk, for its call counts and event log.
 - A damaged file is renamed to `rows.sqlite3.damaged-1` and a new one is started with every row
   that could still be read. The log says `store.file_set_aside`. One bad row is just skipped.
-  A damaged `state/local.sqlite3` is renamed in the same way, with or without Mongo.
+- A damaged `state/local.sqlite3` is renamed in the same way, with or without Mongo. The new one
+  starts every count at 0: today's provider calls, and what Claude has cost today **and this
+  month**. So the $8 monthly cap starts again from $0. The $0.50 daily cap still applies, also
+  from $0. The log says `localdb.file_set_aside`.
 - Size: about 100 MB after 90 days at 300 articles a day (simulated), then about 20 MB a month,
   because links, headlines and one-line summaries are kept for good (D-12). It is safe to
   delete the file while the engine is stopped; you lose the history in it.
