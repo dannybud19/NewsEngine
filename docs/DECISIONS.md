@@ -156,3 +156,6 @@ Danny asked for an unattended audit, build, review and merge run ("you can judge
 | O-93 | Golden file | The AMZN and MSFT rows of the golden replay take the O-80 wording. `cause` is filled on price steps with a story; news rows keep it empty. Price steps lead with the day's move |
 | O-94 | Late listing | News published just before a wake but listed after it counts as live news and may push |
 | O-95 | Old wording in tests | Two headline-parity tests pinned the bare headline; their expected text takes the O-80 label. Nothing else in them changes |
+| O-96 | Claude second opinion | Reserved for PR #37: built, off by default. Whether to switch it on is Danny's decision (D-13); `make score-news` shows him the numbers with his own key |
+| O-97 | Cause confirmed later | When the same story behind a price step becomes confirmed, its label changes once from "Possible cause" to "Likely cause", as an update without a push |
+| O-98 | News inside a market-wide move | Digest-tier company news held by a market-wide alert gets its own digest row (O-82) |
