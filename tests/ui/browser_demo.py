@@ -161,8 +161,10 @@ def test_one_day(demo: Demo, open_page: Open) -> None:
     for sig in (signal.SIGINT, signal.SIGKILL):
         began = time.monotonic()
         demo.proc.send_signal(sig)
-        demo.proc.wait(timeout=5)
-        assert time.monotonic() - began < 5
+        demo.proc.wait(timeout=60)
+        took = time.monotonic() - began
+        print(f"{sig.name}: stopped after {took:.1f} s, load {os.getloadavg()[0]:.1f}")
+        assert took < 5, "a very busy machine can cause this too: see the load above"
         expect_state(page, "offline", 10_000)
         assert page.is_visible("#plot svg") and page.is_visible("#notice")
         shot(f"demo-offline-{sig.name.lower()}")
