@@ -610,3 +610,21 @@ async def test_a_step_with_a_story_waits_for_a_confirmed_close(tmp_path: Path) -
     [a] = await pushes(eng)
     assert a.tickers == ["AAPL"] and a.kind is AlertKind.CRITICAL_NEWS
     await eng.stop()
+
+
+@pytest.mark.parametrize("other", [POWER, None])
+@pytest.mark.parametrize("restart", [None, (13, 10)])
+async def test_a_told_fall_without_news_does_not_pop_up_with_a_new_story(
+    tmp_path: Path, other: str | None, restart: tuple[int, int] | None
+) -> None:
+    """The digest told the move itself, so the story that comes later changes nothing."""
+    m = FakeMarket(FakeClock(uk(*THU, 20, 50)))
+    m.path("MSFT", [(uk(*THU, 21, 8), -4.7), (uk(*FRI, 13), -5.0), (uk(*FRI, 14, 32), -7.3)])
+    if other:
+        say(m, "MSFT", uk(*FRI, 13, 26), ("Reuters", other))
+    lid = (uk(*THU, 21, 40), uk(*FRI, 12, 50))
+    again = uk(*FRI, *restart) if restart else None
+    eng = await run(m, tmp_path, uk(*FRI, 14, 50), lid_closed=lid, restart_at=again)
+    [a] = await pushes(eng)
+    assert a.created_at >= uk(*FRI, 14, 32) and a.move_pct == pytest.approx(-7.3)
+    await eng.stop()
