@@ -88,13 +88,16 @@ class Heartbeat:
         return None
 
     async def check(self) -> WakeEvent | None:
-        """``beat()`` plus publishing: a ``status`` bus event and the ``on_wake`` callback."""
+        """``beat()`` plus the ``on_wake`` callback and a ``status`` bus event.
+
+        The callback comes first: publishing waits for the event log, and a price poll that
+        ran in between would mark the gap as covered before the catch-up was asked for."""
         ev = self.beat()
         if ev is not None:
-            if self.bus is not None:
-                await self.bus.publish("status", ev.payload())
             if self.on_wake is not None:
                 await self.on_wake(ev)
+            if self.bus is not None:
+                await self.bus.publish("status", ev.payload())
         return ev
 
     def healthy(self, now: datetime | None = None) -> bool:

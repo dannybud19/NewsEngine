@@ -763,7 +763,6 @@ async def test_40_old_article_resurfacing_is_not_the_cause() -> None:
     assert len(out.pushes) == 1 and "bans" not in out.text()
 
 
-@KNOWN_BAD("news poller drops items indexed more than 30 min late")
 async def test_41_feed_40_minutes_late_is_still_read() -> None:
     def setup(w: World) -> None:
         for src, title in (
@@ -814,7 +813,6 @@ async def test_44_retraction_reaches_danny() -> None:
     assert "not stepping down" in out.text() + out.digest_text()
 
 
-@KNOWN_BAD("8-K reason is an item code")
 async def test_45_8k_reason_is_readable() -> None:
     def setup(w: World) -> None:
         w.filings.append(

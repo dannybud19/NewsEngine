@@ -16,11 +16,14 @@ classes (``classify_http``), and the failover chain decides what each one means:
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
+
+from newsengine.logging import mask_text
 
 
 class ProviderError(Exception):
@@ -92,6 +95,15 @@ class AllProvidersFailed(ProviderError):
     def stale_data(self) -> list[tuple[str, Any]]:
         """Answers that were rejected only for being stale, best first."""
         return [(k, e.data) for k, e in self.errors.items() if isinstance(e, StaleData)]
+
+
+_URL = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+", re.IGNORECASE)
+
+
+def error_text(exc: BaseException, limit: int = 200) -> str:
+    """One line for ``ProviderStatus.last_error``: what went wrong, never a key and
+    never a URL."""
+    return _URL.sub("<url>", mask_text(" ".join(f"{type(exc).__name__}: {exc}".split())))[:limit]
 
 
 # ---------------------------------------------------------------- classification

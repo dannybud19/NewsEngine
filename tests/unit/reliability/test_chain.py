@@ -7,6 +7,7 @@ import asyncio
 from datetime import timedelta
 
 import pytest
+from structlog.testing import capture_logs
 
 from newsengine.clock import FakeClock
 from newsengine.localdb import LocalDB
@@ -303,3 +304,35 @@ async def test_fan_in_exclude_skips_named_providers(fake_clock: FakeClock) -> No
     ch = chain(fake_clock, a, b, c)
     assert await ch.fan_in(fetch, "quote", n=1, exclude={"A"}) == [("b", "B")]
     assert a.calls == 0
+
+
+async def test_last_error_says_why_and_never_shows_a_url(fake_clock: FakeClock) -> None:
+    """B8: a rejected key is visible in the status, and gone once the provider answers."""
+    boom = TransientError("connect failed: https://x.test/quote?token=abc123 refused")
+    a = ScriptedProvider.of("A", fail(AuthError("HTTP 401")), fail(boom), ok("a"))
+    c = chain(fake_clock, a)
+    assert c.status()[0].last_error is None
+    with pytest.raises(AllProvidersFailed):
+        await c.call(fetch, "quote")
+    assert c.status()[0].last_error == "AuthError: HTTP 401"
+    with pytest.raises(AllProvidersFailed):  # skipped (breaker open): the reason stays
+        await c.call(fetch, "quote")
+    assert c.status()[0].last_error == "AuthError: HTTP 401"
+    fake_clock.advance(900)
+    with pytest.raises(AllProvidersFailed):
+        await c.call(fetch, "quote")
+    assert c.status()[0].last_error == "TransientError: connect failed: <url> refused"
+    fake_clock.advance(1800)
+    await c.call(fetch, "quote")
+    assert c.status()[0].last_error is None
+
+
+async def test_repeated_failure_is_logged_once(fake_clock: FakeClock) -> None:
+    a = ScriptedProvider.of("A", *[fail(TransientError("HTTP 503"))] * 4, ok("a"))
+    b = ScriptedProvider.of("B", ok("b"))
+    c = chain(fake_clock, a, b, sticky_s=0)
+    with capture_logs() as logs:
+        for _ in range(5):
+            await c.call(fetch, "quote")
+    about_a = [e["event"] for e in logs if e.get("provider") == "A"]
+    assert about_a == ["provider.failed", "provider.recovered"]

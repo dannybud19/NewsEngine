@@ -89,7 +89,7 @@ from newsengine.models import (
     StoryStatus,
     Tier,
 )
-from newsengine.news.poller import NewsPoller
+from newsengine.news.poller import GAP_KEY, NewsPoller
 from newsengine.news.relevance import RelevanceGate
 from newsengine.prices.book import PriceBook, PriceState
 from newsengine.prices.poller import PricePoller
@@ -729,7 +729,7 @@ class Engine:
     async def snapshot_state(self) -> dict[str, Any]:
         now = self.clock.now()
         keys = [f"news:{p.name}" for p in [*self.providers.primaries, *self.providers.media]]
-        keys += [PRICE_WATERMARK_KEY, "gates:arms"]
+        keys += [PRICE_WATERMARK_KEY, "gates:arms", GAP_KEY]
         ingest = []
         if not isinstance(self.store, DurableStore):
             rejects = self.news_poller.reject_snapshot()
@@ -1136,6 +1136,8 @@ class Engine:
                             now = self.clock.now()
                             async with self.netgate.cycle():
                                 articles, rejects = await self.news_poller.poll(now)
+                            gap, articles = self.news_poller.split_gap(articles)
+                            await self.backfiller.late_news(gap, now)
                             await self.on_news(articles, now)
                     if self.enrichment is not None:
                         self.enrichment.schedule_rechecks(now)

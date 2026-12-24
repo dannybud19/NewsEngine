@@ -5,17 +5,22 @@
   other than :class:`SystemClock` it is a pass-through (replay answers from disk; no provider
   limit applies). Quota counting still runs in replay.
 - :class:`QuotaCounter` counts calls per provider per UTC day in :class:`LocalDB`, so a restart
-  does not reset it, and keeps a 10% reserve for backfill and on-demand calls.
+  does not reset it, and keeps a 10% reserve for backfill and on-demand calls. Counting never
+  fails a call: on a full disk the counts stay in memory until a write works again.
 """
 
 from __future__ import annotations
 
+import sqlite3
 from types import TracebackType
 
 from aiolimiter import AsyncLimiter
 
 from newsengine.clock import Clock, SystemClock
 from newsengine.localdb import LocalDB
+from newsengine.logging import get_logger
+
+log = get_logger(__name__)
 
 
 class ProviderLimiter:
@@ -76,6 +81,20 @@ class QuotaCounter:
         self.daily_limit = daily_limit
         self.reserve_pct = reserve_pct
         self._clock = clock
+        self._stored: tuple[str, int] = ("", 0)  # last count read from the DB, and its day
+        self._unsaved: tuple[str, int] = ("", 0)  # calls the DB could not take
+        self._db_ok = True
+
+    def _db_state(self, exc: sqlite3.Error | None) -> None:
+        if (exc is None) != self._db_ok:  # state changes only
+            self._db_ok = exc is None
+            if exc is None:
+                log.info("quota.counter_recovered", provider=self.provider)
+            else:
+                log.warning("quota.counter_failed", provider=self.provider, detail=str(exc))
+
+    def _unsaved_on(self, day: str) -> int:
+        return self._unsaved[1] if self._unsaved[0] == day else 0
 
     def _today(self) -> str:
         return self._clock.now().date().isoformat()  # Clock.now() is UTC, so this is a UTC day
@@ -83,10 +102,16 @@ class QuotaCounter:
     @property
     def used(self) -> int:
         """Read from the DB each time (microseconds), so two counters never disagree."""
-        rows = self._db.fetch_sync(
-            "SELECT used FROM quota WHERE provider = ? AND day = ?", (self.provider, self._today())
-        )
-        return int(rows[0][0]) if rows else 0
+        day = self._today()
+        try:
+            rows = self._db.fetch_sync(
+                "SELECT used FROM quota WHERE provider = ? AND day = ?", (self.provider, day)
+            )
+            self._stored = (day, int(rows[0][0]) if rows else 0)
+        except sqlite3.Error as exc:
+            self._db_state(exc)
+        stored = self._stored[1] if self._stored[0] == day else 0
+        return stored + self._unsaved_on(day)
 
     @property
     def normal_limit(self) -> int | None:
@@ -107,17 +132,34 @@ class QuotaCounter:
 
     def refund(self, n: int = 1) -> None:
         """Give back ``n`` calls (attempts the network gate later judged "offline", O-43)."""
-        self._db.execute_sync(
-            "UPDATE quota SET used = MAX(0, used - ?) WHERE provider = ? AND day = ?",
-            (n, self.provider, self._today()),
-        )
+        day = self._today()
+        unsaved = min(n, self._unsaved_on(day))
+        if unsaved:
+            self._unsaved = (day, self._unsaved_on(day) - unsaved)
+        if n == unsaved:
+            return
+        try:
+            self._db.execute_sync(
+                "UPDATE quota SET used = MAX(0, used - ?) WHERE provider = ? AND day = ?",
+                (n - unsaved, self.provider, day),
+            )
+        except sqlite3.Error as exc:  # the count stays a little high, which is the safe side
+            self._db_state(exc)
 
     def try_consume(self, n: int = 1, *, reserve_ok: bool = False) -> bool:
         if not self.has_room(n, reserve_ok=reserve_ok):
             return False
-        self._db.execute_sync(
-            "INSERT INTO quota (provider, day, used) VALUES (?, ?, ?) "
-            "ON CONFLICT(provider, day) DO UPDATE SET used = used + excluded.used",
-            (self.provider, self._today(), n),
-        )
+        day = self._today()
+        total = n + self._unsaved_on(day)
+        try:
+            self._db.execute_sync(
+                "INSERT INTO quota (provider, day, used) VALUES (?, ?, ?) "
+                "ON CONFLICT(provider, day) DO UPDATE SET used = used + excluded.used",
+                (self.provider, day, total),
+            )
+            self._unsaved = (day, 0)
+            self._db_state(None)
+        except sqlite3.Error as exc:
+            self._unsaved = (day, total)
+            self._db_state(exc)
         return True
