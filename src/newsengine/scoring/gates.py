@@ -6,8 +6,8 @@ Order (each gate can stop the candidate or lower its tier)::
     ladder state   a ladder level already fired in this arm -> drop (or update when a story
                    now attaches to a price-only alert); the 2.5% DIGEST row fires once per day
                    and direction, and never after a ladder step in that direction
-    split guard    >= 40% or a split-like ratio with no story -> hold until a 2nd source
-                   confirms [O-32]
+    split guard    >= 40% with no story, or a price step at a split-like ratio -> hold until
+                   a 2nd source confirms [O-32]
     provisional    price-only candidates wait while the reference close is provisional [O-50]
     price hold     a confirmed price_only candidate waits ``price_only_hold_polls`` more poll
                    [O-40]; then the peer check: 2+ other watched tickers past 0.75 x trigger,
@@ -74,7 +74,7 @@ from newsengine.scoring.candidates import (
     level_int,
 )
 from newsengine.scoring.decide import effective_ladder, rearm_below
-from newsengine.scoring.split_guard import SplitGuard
+from newsengine.scoring.split_guard import SplitGuard, near_split_ratio
 from newsengine.store.base import AlertKeyConflict, Store
 
 log = get_logger(__name__)
@@ -779,10 +779,13 @@ class AlertGates:
         # ---- split guard [O-32]
         released = False
         if c.price is not None and c.origin != "market_wide":
+            # Right at a split ratio a story does not vouch for a price step: on a split day
+            # there is always one, about the split. News rows still pass [O-32, council A12].
+            split_like = c.origin == "ladder" and near_split_ratio(c.price, c.ref_price)
             verdict = self.split.check(
                 ticker,
                 c,
-                has_story=c.story_id is not None,
+                has_story=c.story_id is not None and not split_like,
                 second_source_confirms=c.second_source_confirms,
             )
             if verdict == "hold":
