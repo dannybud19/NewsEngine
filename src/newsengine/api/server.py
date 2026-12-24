@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator
 
 import uvicorn
 
-from newsengine.lock import StartError
+from newsengine.lock import BusyError, StartError
 from newsengine.logging import get_logger
 
 log = get_logger(__name__)
@@ -54,13 +54,11 @@ def bind_sockets(host: str, port: int) -> list[socket.socket]:
             for s in socks:
                 s.close()
             if exc.errno == errno.EADDRINUSE:
-                why = (
-                    "is already in use, by another NewsEngine or another program. "
-                    "Stop it, or use another port with --port."
-                )
-            else:
-                why = f"cannot be used: {exc.strerror}"
-            raise StartError(f"port {port} on {host} {why}") from exc
+                raise BusyError(
+                    f"port {port} on {host} is already in use, by another NewsEngine or "
+                    "another program. Stop it, or use another port with --port."
+                ) from exc
+            raise StartError(f"port {port} on {host} cannot be used: {exc.strerror}") from exc
         socks.append(sock)
     if not socks:
         raise StartError(f"cannot listen on {host!r}: {skipped.strerror if skipped else 'unknown'}")
@@ -89,6 +87,12 @@ class EngineServer(uvicorn.Server):
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
         self._end_streams()  # uvicorn closes the port before it next yields: nobody rejoins
         await super().shutdown(self._bound)
+
+    @property
+    def failed(self) -> bool:
+        """The engine did not start (or did not stop) cleanly. uvicorn only logs that."""
+        lifespan = getattr(self, "lifespan", None)
+        return lifespan is not None and bool(lifespan.should_exit)
 
     @contextlib.contextmanager
     def capture_signals(self) -> Iterator[None]:

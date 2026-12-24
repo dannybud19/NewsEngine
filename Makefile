@@ -59,6 +59,27 @@ check-all: lint
 secrets:
 	$(PY) scripts/check_secrets.py
 
+# Going live (O-90). setup asks for the keys, tests each one and saves them in .env
+.PHONY: setup doctor service service-off status logs
+setup:
+	@$(PY) -m newsengine setup
+
+doctor:
+	@$(PY) -m newsengine doctor
+
+# Mac only, and not yet tried on one: start now and at every login. Also restarts it.
+service:
+	@$(PY) -m newsengine service install
+
+service-off:
+	@$(PY) -m newsengine service uninstall
+
+status:
+	@$(PY) -m newsengine service status
+
+logs:
+	@$(PY) -m newsengine service logs
+
 run:
 	$(PY) -m newsengine serve
 
