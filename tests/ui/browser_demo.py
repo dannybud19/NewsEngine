@@ -172,4 +172,6 @@ def test_one_day(demo: Demo, open_page: Open) -> None:
         shot(f"demo-offline-{sig.name.lower()}")
         demo.start()
         page.wait_for_selector("body[data-conn=live]", timeout=10_000)
-        assert page.is_hidden("#notice")
+        print(f"after the restart: {page.inner_text('#notice')!r}")
+        # A fresh start may say for a moment that price alerts are on hold. That is true then.
+        page.wait_for_function("() => document.querySelector('#notice').hidden", timeout=20_000)
