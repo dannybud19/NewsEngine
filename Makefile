@@ -5,7 +5,7 @@ BIN    := $(VENV)/bin
 PY     := $(BIN)/python
 UV     := $(shell command -v uv 2>/dev/null || echo $(HOME)/.local/bin/uv)
 
-.PHONY: install lint format typecheck test test-fast test-integration check check-all secrets run demo replay-demo compare-demo feed docker-lint clean
+.PHONY: install lint format typecheck test test-fast test-integration check check-all secrets run demo replay-demo compare-demo feed ui-install ui-test ui-demo docker-lint clean
 
 install:
 	@if [ -x "$(UV)" ]; then \
@@ -78,6 +78,21 @@ compare-demo:
 
 feed:
 	$(PY) -m newsengine feed
+
+# The page in a real browser. Not part of `make check`: it needs Playwright (ui-install) and
+# Chromium, and skips with a message when there is none.
+UI_TEST := $(BIN)/pytest -q -p no:cacheprovider
+ui-install:
+	@if [ -x "$(UV)" ]; then "$(UV)" pip install --python "$(PY)" -e ".[ui]"; \
+	else "$(PY)" -m pip install -e ".[ui]"; fi
+	$(BIN)/playwright install chromium
+
+ui-test:
+	$(UI_TEST) tests/ui/browser_pill.py tests/ui/browser_terminal.py tests/ui/browser_states.py
+
+# One whole demo day with the page open (about 12 minutes)
+ui-demo:
+	$(UI_TEST) -s tests/ui/browser_demo.py
 
 # Static Dockerfile check (P8b). Docker itself is not needed; build the image with
 # `docker compose up -d --build` on the laptop.
