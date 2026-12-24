@@ -55,6 +55,9 @@ class TickerConfig(_Section):
     company: str
     cik: str | None = None
     aliases: list[str] = Field(default_factory=list)
+    # People whose exit is company news even when the headline gives no job title. Apart from
+    # ``aliases``, which also hold products ("YouTube exits India" is not a CEO exit).
+    executives: list[str] = Field(default_factory=list)
     ir_feeds: list[str] = Field(default_factory=list)
 
     @field_validator("symbol")
@@ -69,6 +72,7 @@ DEFAULT_TICKERS: tuple[TickerConfig, ...] = (
         company="NVIDIA Corporation",
         cik="0001045810",
         aliases=["Nvidia", "NVIDIA", "Jensen Huang"],
+        executives=["Jensen Huang", "Colette Kress"],
         ir_feeds=["https://nvidianews.nvidia.com/cats/press_release.xml"],
     ),
     TickerConfig(
@@ -76,6 +80,7 @@ DEFAULT_TICKERS: tuple[TickerConfig, ...] = (
         company="Apple Inc.",
         cik="0000320193",
         aliases=["Apple", "Tim Cook", "iPhone"],
+        executives=["John Ternus", "Kevan Parekh", "Tim Cook"],
         ir_feeds=["https://www.apple.com/newsroom/rss-feed.rss"],
     ),
     TickerConfig(
@@ -83,18 +88,21 @@ DEFAULT_TICKERS: tuple[TickerConfig, ...] = (
         company="Microsoft Corporation",
         cik="0000789019",
         aliases=["Microsoft", "Satya Nadella", "Azure"],
+        executives=["Satya Nadella", "Amy Hood"],
     ),
     TickerConfig(
         symbol="GOOGL",
         company="Alphabet Inc.",
         cik="0001652044",
         aliases=["GOOG", "Alphabet", "Google", "YouTube"],
+        executives=["Sundar Pichai", "Anat Ashkenazi"],
     ),
     TickerConfig(
         symbol="AMZN",
         company="Amazon.com, Inc.",
         cik="0001018724",
         aliases=["Amazon", "AWS", "Andy Jassy"],
+        executives=["Andy Jassy", "Brian Olsavsky"],
         ir_feeds=["https://press.aboutamazon.com/.rss"],
     ),
 )

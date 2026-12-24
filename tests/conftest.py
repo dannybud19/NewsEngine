@@ -9,6 +9,7 @@ import pytest
 import structlog
 
 from newsengine.clock import FakeClock
+from tests.fakes.threads import WorkerJobs
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SECRET_ENV_NAMES = (
@@ -59,6 +60,20 @@ def _no_snapshot_fsync(request: pytest.FixtureRequest, monkeypatch: pytest.Monke
     if request.node.get_closest_marker("real_fsync") is not None:
         return
     monkeypatch.setattr("newsengine.store.snapshot.os.fsync", lambda fd: None)
+
+
+@pytest.fixture(autouse=True)
+def worker_jobs(monkeypatch: pytest.MonkeyPatch) -> WorkerJobs:
+    """Fake time never runs ahead of a worker thread. See ``tests/fakes/threads.py``."""
+    jobs = WorkerJobs()
+    jobs.install(monkeypatch)
+    return jobs
+
+
+@pytest.fixture
+def stuck_thread(worker_jobs: WorkerJobs) -> None:
+    """For a test that blocks a worker on purpose while fake time runs: give up on it soon."""
+    worker_jobs.patience_s = 0.5
 
 
 def inside_repo_data(root: Path, cwd: Path | None = None) -> bool:

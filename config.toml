@@ -9,11 +9,14 @@ record = true          # D-14: record every provider response for replay
 seed = 17              # O-06: deterministic jitter
 
 # D-01: the five watched stocks. O-32: GOOGL aliases include GOOG, Alphabet, Google.
+# executives: CEO, then CFO (and Apple's executive chairman), checked 24 Dec 2026. Update by
+# hand when someone leaves.
 [[tickers]]
 symbol = "NVDA"
 company = "NVIDIA Corporation"
 cik = "0001045810"
 aliases = ["Nvidia", "NVIDIA", "Jensen Huang"]
+executives = ["Jensen Huang", "Colette Kress"]
 ir_feeds = ["https://nvidianews.nvidia.com/cats/press_release.xml"]
 
 [[tickers]]
@@ -21,6 +24,7 @@ symbol = "AAPL"
 company = "Apple Inc."
 cik = "0000320193"
 aliases = ["Apple", "Tim Cook", "iPhone"]
+executives = ["John Ternus", "Kevan Parekh", "Tim Cook"]
 ir_feeds = ["https://www.apple.com/newsroom/rss-feed.rss"]
 
 [[tickers]]
@@ -28,18 +32,21 @@ symbol = "MSFT"
 company = "Microsoft Corporation"
 cik = "0000789019"
 aliases = ["Microsoft", "Satya Nadella", "Azure"]
+executives = ["Satya Nadella", "Amy Hood"]
 
 [[tickers]]
 symbol = "GOOGL"
 company = "Alphabet Inc."
 cik = "0001652044"
 aliases = ["GOOG", "Alphabet", "Google", "YouTube"]
+executives = ["Sundar Pichai", "Anat Ashkenazi"]
 
 [[tickers]]
 symbol = "AMZN"
 company = "Amazon.com, Inc."
 cik = "0001018724"
 aliases = ["Amazon", "AWS", "Andy Jassy"]
+executives = ["Andy Jassy", "Brian Olsavsky"]
 ir_feeds = ["https://press.aboutamazon.com/.rss"]
 
 [market]               # D-16, O-10

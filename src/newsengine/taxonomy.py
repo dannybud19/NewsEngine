@@ -112,6 +112,40 @@ EIGHT_K_ITEM_MAP: Final[MappingProxyType[str, EventType]] = MappingProxyType(
     }
 )
 EIGHT_K_DEFAULT: Final[EventType] = _E.OTHER
+# The same codes in plain words, for the headline Danny reads. The classifier reads that
+# headline too: 5.02 covers appointments and pay as well as exits, so its words must not say
+# that anybody left, or every new director would become a critical CEO exit.
+EIGHT_K_LABELS: Final[MappingProxyType[str, str]] = MappingProxyType(
+    {
+        "1.01": "major agreement entered",
+        "1.02": "major agreement ended",
+        "1.03": "bankruptcy or receivership",
+        "1.04": "mine safety report",
+        "1.05": "cybersecurity incident",
+        "2.01": "purchase or disposal of assets completed",
+        "2.02": "financial results",
+        "2.03": "new debt or similar obligation",
+        "2.04": "debt repayment brought forward",
+        "2.05": "restructuring costs",
+        "2.06": "asset write-down",
+        "3.01": "stock exchange listing notice",
+        "3.02": "new shares placed privately",
+        "3.03": "change to shareholder rights",
+        "4.01": "change of auditor",
+        "4.02": "past financial statements no longer reliable",
+        "5.01": "change of control of the company",
+        "5.02": "change to directors, senior officers or their pay",
+        "5.03": "change to bylaws or fiscal year",
+        "5.04": "pause in trading under an employee plan",
+        "5.05": "change to the code of ethics",
+        "5.06": "change in shell company status",
+        "5.07": "shareholder vote",
+        "5.08": "shareholder nominations for the board",
+        "7.01": "information for investors",
+        "8.01": "other company news",
+        "9.01": "financial statements and exhibits",
+    }
+)
 FORM_TYPE_MAP: Final[MappingProxyType[str, EventType]] = MappingProxyType({"4": _E.INSIDER})
 
 
