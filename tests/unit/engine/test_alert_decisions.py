@@ -446,19 +446,22 @@ async def test_a_story_claude_rejects_stays_replaceable(tmp_path: Path, delay: i
 async def test_a_late_summary_never_brings_the_replaced_story_back(tmp_path: Path) -> None:
     clock = FakeClock(uk(*THU, 14, 45))
     m = FakeMarket(clock)
-    m.set_move("AMZN", uk(*THU, 15, 5), -4.5)
-    say(m, "AMZN", uk(*THU, 15, 1), ("Reuters", "Amazon downgraded to underweight at Barclays"))
-    claude = FakeSummariser("ok", 25, clock)
+    m.set_move("AAPL", uk(*THU, 15, 5), -4.5)
+    say(m, "AAPL", uk(*THU, 15, 1), ("Reuters", "Apple downgraded to underweight at Barclays"))
+    claude = FakeSummariser("ok", 18, clock)
     eng = make_engine(clock, m, cfg=engine_settings(), summariser=claude)
     await eng.start()
     while not await pushes(eng):
         await clock.run_until(clock.now() + timedelta(seconds=5))
-    fine = [make_article(FINE, "AMZN", clock.now(), outlet=o) for o in ("reuters", "bloomberg")]
-    task = asyncio.ensure_future(eng.on_news(fine))  # the summary of the first is still running
+    exits = zip(("reuters", "bloomberg"), EXIT, strict=True)
+    news = [make_article(title, "AAPL", clock.now(), outlet=o) for o, title in exits]
+    task = asyncio.ensure_future(eng.on_news(news))  # the summary of the first is still running
     await clock.run_until(clock.now() + timedelta(minutes=2))
     await task
     [a] = await last_words(eng)
-    assert a.cause is Cause.LIKELY and FINE in a.reason and "downgraded" not in a.reason
+    assert a.cause is Cause.LIKELY and "Cook" in a.reason
+    updates = [e.payload["reason"] for e in await bus_events(eng, "alert_updated")]
+    assert updates and not any("downgraded" in reason for reason in updates)
     await eng.stop()
 
 

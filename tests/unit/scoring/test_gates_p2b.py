@@ -21,6 +21,19 @@ M = timedelta(minutes=1)
 CONFIRMED = Corroboration.CONFIRMED
 
 
+def news(story: str, at: datetime, move: float = -4.5) -> AlertCandidate:
+    return cand(
+        at=at,
+        move=move,
+        level=None,
+        kind=AlertKind.CRITICAL_NEWS,
+        origin="news",
+        story_id=story,
+        corroboration=CONFIRMED,
+        event_type=E.EXEC_EXIT.value,
+    )
+
+
 # ------------------------------------------------------------------ split day [O-32]
 @pytest.mark.parametrize("move", [-75.0, -50.0, -90.0, 100.0])
 def test_a_step_at_a_split_ratio_is_held_even_with_a_story(move: float) -> None:
@@ -28,17 +41,7 @@ def test_a_step_at_a_split_ratio_is_held_even_with_a_story(move: float) -> None:
     step = cand(at=T0, move=move, level=10, kind=AlertKind.NEWS_AND_MOVE, story_id="split")
     res = gates.apply(step, T0)
     assert res.action == "hold" and res.trace[-1] == "split_guard:hold"
-    exit_ = cand(
-        at=T0,
-        move=move,
-        level=None,
-        kind=AlertKind.CRITICAL_NEWS,
-        origin="news",
-        story_id="exit",
-        corroboration=CONFIRMED,
-        event_type=E.EXEC_EXIT.value,
-    )
-    pushed = gates.apply(exit_, T0 + M)
+    pushed = gates.apply(news("exit", T0, move), T0 + M)
     assert pushed.action == "new" and pushed.alert and pushed.alert.tier is Tier.INTERRUPT
 
 
@@ -108,15 +111,24 @@ def test_neither_story_pushes_again_after_a_replacement(how: str) -> None:
         after.rebuild_from_alerts([Alert.model_validate_json(row.model_dump_json())], DAY)
     at = T0 + 90 * M
     for story in ("a", "b"):
-        news = cand(
-            at=at,
-            move=-4.5,
-            level=None,
-            kind=AlertKind.CRITICAL_NEWS,
-            origin="news",
-            story_id=story,
-            corroboration=CONFIRMED,
-            event_type=E.GOV_ACTION.value,
-        )
-        assert after.apply(news, at).action == "update"
+        assert after.apply(news(story, at), at).action == "update"
     assert after.apply(step("c", Cause.LIKELY, at), at).action == "drop"
+
+
+# ------------------------------------------------------------------ old story state
+def test_only_old_closed_and_delivered_story_alerts_are_forgotten() -> None:
+    gates = bare_gates()
+    night = T0 + timedelta(hours=8)  # 23:00 in London: digest rows are deferred
+    for story in ("pushed", "still open"):
+        gates.apply(news(story, T0), T0)
+    for story in ("digested", "waiting"):
+        gates.apply(news(story, night), night)
+    ids = {a.story_id: a.id for a in gates.story_alerts.values()}
+    gates.note_delivered(ids["digested"], "digest", night)
+    week = night + timedelta(days=7)
+    assert gates.prune(T0 + timedelta(days=7), ()) == []
+    gates.prune(week + M, {"still open"})
+    assert {a.story_id for a in gates.story_alerts.values()} == {"still open", "waiting"}
+    assert set(gates.stories) == {"still open", "waiting"}
+    # the open story still cannot push twice
+    assert gates.apply(news("still open", week + M), week + M).action == "update"

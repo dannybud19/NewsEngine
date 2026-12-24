@@ -1534,7 +1534,11 @@ class Engine:
         while True:
             await self._nap_until(self.clock.now() + SWEEP_EVERY)
             async with self._lock:
-                await self.clusterer.sweep(self.clock.now())
+                now = self.clock.now()
+                await self.clusterer.sweep(now)
+                live = {s.id for s in self.clusterer.stories() if s.status is StoryStatus.OPEN}
+                for alert_id in self.gates.prune(now, live):
+                    self._fingerprints.pop(alert_id, None)
 
     async def _snapshot_loop(self) -> None:
         every = timedelta(seconds=self.settings.storage.snapshot_interval_s)

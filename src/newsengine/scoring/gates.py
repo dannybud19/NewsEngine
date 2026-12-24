@@ -116,6 +116,7 @@ class GateResult:
     cause_changed: bool = False  # another story, or a better grade: write the reason again
 
 
+STORY_KEEP = timedelta(days=7)  # then a closed, delivered story alert is forgotten
 CAUSE_WINDOW = timedelta(hours=2)  # after the alert, a better cause may still replace [O-81]
 _CAUSE_REPLACED = "cause replaced "  # trace: the id of the story that was named before
 
@@ -1591,6 +1592,29 @@ class AlertGates:
         for tk in list(self.ladders):
             self.carry_live_steps(tk)
         log.info("gates.rebuilt", session_day=session_day.isoformat(), alerts=len(self.keys))
+
+    def prune(self, now: datetime, open_stories: Collection[str]) -> list[str]:
+        """Forget story alerts that can no longer matter, or the snapshot and every rebuild
+        grow for ever: older than ``STORY_KEEP``, the story closed, the row delivered. An open
+        story keeps its state (one alert per story) and an undelivered row stays, whatever
+        their age. The store still refuses a used dedupe key. Returns the alert ids."""
+        gone = [
+            a
+            for a in self.story_alerts.values()
+            if now - max(a.created_at, a.updated_at) > STORY_KEEP
+            and (a.tier is Tier.INTERRUPT or a.delivered)
+            and not set(_stories_told(a)) & set(open_stories)
+        ]
+        for a in gone:
+            del self.story_alerts[a.id]
+            self.alerts.pop(a.id, None)
+            self.keys.discard(a.dedupe_key)
+        if gone:
+            keep = {s for a in self.story_alerts.values() for s in _stories_told(a)}
+            for sid in {s for a in gone for s in _stories_told(a)} - keep:
+                self.stories.pop(sid, None)
+            log.info("gates.pruned", alerts=len(gone), kept=len(self.story_alerts))
+        return [a.id for a in gone]
 
     # ------------------------------------------------------------ snapshot
     def state_snapshot(self) -> dict[str, Any]:
