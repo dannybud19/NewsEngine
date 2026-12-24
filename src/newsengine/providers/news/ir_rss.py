@@ -8,7 +8,8 @@ poll; the poll fails only when every feed failed.
 Per-feed watermarks [review #15]: the poller's watermark is shared by all feeds, so a feed
 that fails keeps the ``since`` it still owes (``_pending``) and asks from there until it
 succeeds. ``cursor()`` / ``restore_cursor()`` let the poller persist that in
-``ingest_state.cursor`` across restarts.
+``ingest_state.cursor`` across restarts. Items of a feed that is catching up like this carry
+``extra["overdue"]``, so the poller can tell news from before a gap from live news.
 """
 
 from __future__ import annotations
@@ -56,6 +57,7 @@ class IrRss:
     async def _feed(self, ticker: str, url: str, since: datetime) -> list[NewsItem]:
         resp = await fetch(self._client, url, now=self._clock.now())
         now = self._clock.now()
+        extra = {"feed": url, "overdue": True} if url in self._pending else {"feed": url}
         out = []
         for e in parse_feed(resp.content):
             published = e.published or now
@@ -73,7 +75,7 @@ class IrRss:
                     first_seen_at=now,
                     tickers=(ticker,),
                     source_kind=SourceKind.COMPANY,
-                    extra={"feed": url},
+                    extra=extra,
                 )
             )
         return out
@@ -91,7 +93,8 @@ class IrRss:
                 try:
                     items = await self._feed(ticker, url, feed_since)
                 except ProviderError as exc:
-                    log.info("ir_rss.feed_failed", ticker=ticker, error=type(exc).__name__)
+                    if url not in self._pending:  # once per outage
+                        log.info("ir_rss.feed_failed", ticker=ticker, error=type(exc).__name__)
                     errors.append(exc)
                     self._pending[url] = feed_since
                     continue

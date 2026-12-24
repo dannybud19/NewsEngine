@@ -6,8 +6,11 @@
 2. Prices: 5-minute bars per ticker from the first provider with ``Capability.BARS``
    (Alpaca, yfinance), through the price chain with ``reserve_ok`` so a backfill may use the
    10% daily quota reserve. Each bar becomes a quote stamped at the bar's end.
-3. News: every primary plus the media fan-in, from each provider's watermark (minus its
-   overlap), up to ``until``; items are timed as seen when they were published.
+3. News: every primary plus the media fan-in, from each provider's own watermark (minus its
+   overlap), up to ``until``, so an item published just before the lid closed is still found;
+   items are timed as seen when they were published. A provider with ``get_gap`` (EDGAR) is
+   asked for the whole gap that way. A provider that fails here reads the gap on a later poll
+   (``late_news``) [O-87].
 4. Bars and articles are replayed through the engine in time order, every candidate marked
    ``is_backfill``: the gates send them to the digest, never to a live push.
 5. A price move that is still on at the end of the window is not filed in the digest: it is
@@ -105,7 +108,9 @@ class Backfiller:
         self.calendar = calendar
         self.cap = timedelta(hours=cap_h)
         self._pending: dict[str, dict[int, tuple[AlertCandidate, datetime]]] = {}
-        self._marks: list[str] = []
+        self._read: dict[str, datetime] = {}  # provider -> where its fetch started
+        self._oldest: datetime | None = None  # nothing is fetched from before this
+        self._frozen_since: dict[str, datetime] = {}  # the same, kept for a frozen gap
         self._fixed_window = False
         self._report: BackfillReport | None = None
 
@@ -131,16 +136,31 @@ class Backfiller:
         return out
 
     async def _since_for(self, name: str, start: datetime) -> datetime:
+        poller = self.engine.news_poller
         if self._fixed_window:
             # a frozen gap is fetched for its own window: live polling may have moved the
             # watermarks past it, and the retry never depends on them
-            return start
-        st = await self.store.get_ingest_state(state_key(name))
-        if st is None or st.watermark is None:
-            return start
-        return max(start, st.watermark - self.engine.news_poller.overlap(name))
+            since = self._frozen_since.get(name, start)
+        else:
+            st = await self.store.get_ingest_state(state_key(name))
+            if st is None or st.watermark is None:
+                return start
+            since = poller.reach(name, st.watermark)
+            if all(p.name != name for p in poller.primaries):
+                # one media provider can be long behind while the others covered for it
+                since = max(since, start - poller.overlap(name))
+        return since if self._oldest is None else max(since, self._oldest)
 
     async def mark(self, name: str, until: datetime) -> None:
+        """The catch-up gave up: live polling goes on from ``until``, and the frozen gap keeps
+        the start its news would have been read from."""
+        st = await self.store.get_ingest_state(state_key(name))
+        if st is not None and st.watermark is not None:
+            self._frozen_since[name] = self.engine.news_poller.reach(name, st.watermark)
+        self.engine.news_poller.hold(name, until)
+        await self._mark(name, until)
+
+    async def _mark(self, name: str, until: datetime) -> None:
         old = await self.store.get_ingest_state(state_key(name))
         await self.store.set_ingest_state(
             IngestState(
@@ -158,19 +178,23 @@ class Backfiller:
         for p in poller.primaries:
             if not p.capabilities:
                 continue
+            since = await self._since_for(p.name, start)
+            fetch = getattr(p, "get_gap", p.get_news)
             try:
-                got = await p.get_news(tickers, await self._since_for(p.name, start), until)
+                got = await fetch(tickers, since, until)
             except Exception as exc:
                 rep.errors.append(f"news:{p.name}:{type(exc).__name__}")
                 continue
             items.extend(got)
-            self._marks.append(p.name)
+            self._read[p.name] = since
         chain = self.chains.get("news")
         if chain is not None and chain.providers:
 
             async def op(p: NewsProvider) -> list[NewsItem]:
-                return await p.get_news(tickers, await self._since_for(p.name, start), until)
+                asked[p.name] = await self._since_for(p.name, start)
+                return await p.get_news(tickers, asked[p.name], until)
 
+            asked: dict[str, datetime] = {}
             try:
                 answers = await chain.fan_in(op, Capability.NEWS, n=poller.fan_in, reserve_ok=True)
             except (AllProvidersFailed, Offline) as exc:
@@ -178,7 +202,7 @@ class Backfiller:
                 answers = []
             for got, name in answers:
                 items.extend(got)
-                self._marks.append(name)
+                self._read[name] = asked[name]
         # a backfilled item would have been seen when it was published (outlet pickup
         # windows measure from there), never before the gap started
         return [
@@ -245,7 +269,8 @@ class Backfiller:
         rep = BackfillReport(since=start, until=until, capped=until - since > self.cap)
         self._report = rep
         self._pending = {}
-        self._marks = []
+        self._read = {}
+        self._oldest = until - self.cap
         self._fixed_window = detached
         netgate = self.engine.netgate
         if netgate.offline:
@@ -320,10 +345,24 @@ class Backfiller:
         detached, self._fixed_window = self._fixed_window, False
         # watermarks move only once the gap is replayed; a late (frozen) gap never moves
         # them, live polling already did
-        for name in [] if detached else self._marks:
-            await self.mark(name, until)
+        if detached:
+            self._frozen_since = {}
+        else:
+            for name in self._read:
+                await self._mark(name, until)
+            self.engine.news_poller.gap_done(until, self._read)
         log.info("backfill.done", **rep.as_dict())
         return rep
+
+    async def late_news(self, articles: Sequence[Article], now: datetime) -> None:
+        """Gap news from a source that failed in the catch-up and answers only now: the
+        digest, at once, never a push. Price steps are left to the live evaluation."""
+        if not articles:
+            return
+        await self.engine.on_news(
+            articles, now, is_backfill=True, divert=lambda c: c.origin == "ladder"
+        )
+        await self.engine.digest_if_due(now, woke=True)
 
     async def _replay_detached(
         self,

@@ -5,17 +5,18 @@ Each ``tick(now)``:
 
 1. Every primary (EDGAR, IR RSS) that is due is polled directly, whatever the media chain is
    doing. A failing primary is logged and retried next time; it never blocks the others.
-2. If any media provider is due, the media chain's ``fan_in`` asks the top ``fan_in`` (2)
+2. If a media provider is due, the media chain's ``fan_in`` asks the top ``fan_in`` (2)
    healthy providers in config order; a provider that is healthy but not yet due on its own
    cadence takes its slot without a call (its cadence protects its free quota). So when
-   Finnhub news fails, Massive and Yahoo are both polled that cycle.
+   Finnhub news fails, Massive and Yahoo are both polled that cycle. A source that fails is
+   tried again within 60 s, and its outage is logged once, not on every try.
 3. Each item is normalised (``to_article``), scored by the relevance gate and exact-deduped
    via ``store.find_exact`` (provider id, url key, title key). A duplicate only adds its
    provider id and tickers to the stored article. Roundups are stored flagged ``roundup``
    (they never seed a story or count as an outlet) and are not returned.
 4. Watermarks live in ``ingest_state`` under ``news:<provider>``; they advance only when that
    provider's poll succeeded, and hold our clock at that poll. The next poll asks from
-   ``watermark - overlap`` (30 min, Massive 75 min) so late-indexed items are still caught.
+   ``watermark - overlap`` (3 h) so late-indexed items are still caught.
    Polls are open-ended (``until=None``): future-dated items reach ``to_article``, which
    keeps them within 5 min and rejects them with a warning beyond that [O-32].
 5. A URL rejected for a future timestamp is remembered (``ingest_state`` key
@@ -24,6 +25,11 @@ Each ``tick(now)``:
    arrived, or the provider fixed it), it is dropped instead of surfacing as fresh breaking
    news [O-60(a)].
 
+6. News from a gap (a sleep, a restart) belongs in the digest and is never pushed as live
+   [D-10, O-87]. ``hold``: when the catch-up gave up, live polls do not look back past the end
+   of the gap. ``gap_done``: when it worked but one source failed in it, that source still
+   reads the gap on its next good poll, and ``split_gap`` hands those articles over apart.
+
 Returns the new relevant articles, oldest first.
 """
 
@@ -31,18 +37,29 @@ from __future__ import annotations
 
 import random
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from datetime import datetime, time, timedelta
 from typing import Any
 
 from newsengine.clock import Clock
 from newsengine.logging import get_logger
 from newsengine.models import Article, IngestState, NewsItem, Session, url_key_for
-from newsengine.news.normalise import MAX_FUTURE, canonical_url, to_article
+from newsengine.news.normalise import (
+    MAX_FIRST_SIGHT_AGE,
+    MAX_FUTURE,
+    canonical_url,
+    to_article,
+)
 from newsengine.news.outlets import ROUNDUP_FLAG
 from newsengine.news.relevance import RelevanceGate
 from newsengine.providers.base import Capability, NewsProvider
 from newsengine.reliability.chain import FailoverChain
-from newsengine.reliability.errors import AllProvidersFailed, Offline, classify_http
+from newsengine.reliability.errors import (
+    AllProvidersFailed,
+    Offline,
+    RateLimited,
+    classify_http,
+)
 from newsengine.reliability.limiter import ProviderLimiter
 from newsengine.scheduling import Cadence
 from newsengine.store.base import Store
@@ -60,10 +77,16 @@ log = get_logger(__name__)
 DEFAULT_LOOKBACK = timedelta(hours=2)  # first poll ever, per provider
 # How far behind the last successful poll the next one looks. The watermark is OUR clock at
 # that poll (when we first saw its items), not the publisher's time, and providers index
-# late: Massive updates hourly (research 02), the others lag minutes. Exact dedupe absorbs
-# the repeats [review #15].
-DEFAULT_OVERLAP = timedelta(minutes=30)
-DEFAULT_OVERLAPS: Mapping[str, timedelta] = {"massive_news": timedelta(minutes=75)}
+# late: Massive updates hourly (research 02), a feed can lag 40 minutes. Exact dedupe absorbs
+# the repeats [review #15, O-87].
+DEFAULT_OVERLAP = timedelta(hours=3)
+# The first look back after a start is shorter: without Mongo the rows from before the restart
+# are gone, and re-reading hours of old headlines could announce a story twice.
+RESTART_OVERLAP = timedelta(minutes=30)
+RESTART_OVERLAPS: Mapping[str, timedelta] = {"massive_news": timedelta(minutes=75)}
+RETRY = timedelta(seconds=60)  # a failed source is tried again after at most this long
+MAX_RETRY_AFTER = timedelta(minutes=15)  # ... unless it asked us to wait (Retry-After)
+MEDIA = "media"  # schedule key of the media chain: when any of its providers is next needed
 
 _ACTIVE = (time(4, 0), time(20, 0))  # research 02 s5: 04:00 to 20:00 ET
 _FILING = (time(6, 0), time(22, 0))  # EDGAR accepts filings 06:00 to 22:00 ET
@@ -108,10 +131,15 @@ class NewsPoller:
         self.fan_in = fan_in
         self.limiters = dict(limiters or {})
         self.lookback = lookback
-        self.overlaps = dict(DEFAULT_OVERLAPS if overlaps is None else overlaps)
+        self.overlaps = dict(overlaps or {})
         self._restored: set[str] = set()
         self._rng = random.Random(seed)
         self._due: dict[str, datetime] = {}
+        self._floors: dict[str, datetime] = {}  # provider -> live polls never look past this
+        self._spare: dict[str, datetime] = {}  # media provider -> last poll that did without it
+        self._gap_end: datetime | None = None  # end of the last gap that was caught up
+        self._gap_ids: set[str] = set()  # new articles of this poll that belong to that gap
+        self._failing: dict[str, str] = {}  # source -> error already logged
 
     # ------------------------------------------------------------ schedule
     def _is_due(self, name: str, now: datetime) -> bool:
@@ -123,16 +151,75 @@ class NewsPoller:
         # news cadences do not depend on the session (quiet hours never stop polling)
         self._due[name] = nxt if nxt is not None else now + timedelta(minutes=30)
 
+    def _retry_soon(self, name: str, now: datetime, err: Exception) -> None:
+        """After a failure: its normal cadence or 60 s, whichever is sooner."""
+        if isinstance(err, RateLimited) and err.retry_after:
+            self._due[name] = now + min(timedelta(seconds=err.retry_after), MAX_RETRY_AFTER)
+        else:
+            self._due[name] = min(self._due.get(name, now + RETRY), now + RETRY)
+
     def next_due(self, now: datetime) -> datetime:
-        names = [p.name for p in self.primaries] + [p.name for p in self.media_chain.providers]
+        names = [p.name for p in self.primaries] + [MEDIA] * bool(self.media_chain.providers)
         return min((self._due.get(n, now) for n in names), default=now)
 
+    def _log_failed(self, event: str, source: str, error: str, **extra: Any) -> None:
+        if self._failing.get(source) != error:  # state changes only
+            self._failing[source] = error
+            log.warning(event, provider=source, error=error, **extra)
+
+    def _log_ok(self, source: str) -> None:
+        if self._failing.pop(source, None) is not None:
+            log.info("news.recovered", provider=source)
+
     # ------------------------------------------------------------ watermarks
-    async def _since(self, name: str, now: datetime) -> datetime:
+    async def _since(self, name: str, now: datetime) -> tuple[datetime, bool]:
+        """Where the next live poll of ``name`` starts, and whether it still owes the last gap."""
         st = await self.store.get_ingest_state(state_key(name))
-        if st is None or st.watermark is None:
-            return now - self.lookback
-        return st.watermark - self.overlap(name)
+        watermark = st.watermark if st is not None else None
+        since = now - self.lookback if watermark is None else self.reach(name, watermark)
+        since = max(since, now - MAX_FIRST_SIGHT_AGE)
+        self._floors.setdefault(name, since)
+        owes = self._gap_end is not None and (watermark is None or watermark < self._gap_end)
+        return since, owes
+
+    def reach(self, name: str, watermark: datetime) -> datetime:
+        """How far back a fetch of ``name`` looks when its last good poll was at ``watermark``."""
+        # the chain did fine without a spare provider, so its old watermark is no gap
+        watermark = max(watermark, self._spare.get(name, watermark))
+        floor = self._floors.get(name)
+        if floor is None:  # nothing read since this start
+            return watermark - RESTART_OVERLAPS.get(name, RESTART_OVERLAP)
+        return max(watermark - self.overlap(name), floor)
+
+    def hold(self, name: str, until: datetime) -> None:
+        """The catch-up gave up on a gap that ended at ``until``: it is retried apart, and live
+        polls never look into it [O-87]."""
+        self._floors[name] = until
+        self._gap_end = until
+
+    def gap_done(self, until: datetime, read: Mapping[str, datetime]) -> None:
+        """The gap up to ``until`` was caught up; ``read``: provider -> how far back it read."""
+        self._floors.update(read)
+        self._gap_end = until
+
+    def split_gap(self, articles: Sequence[Article]) -> tuple[list[Article], list[Article]]:
+        """The new articles of the last poll as (from the last gap, live)."""
+        ids, self._gap_ids = self._gap_ids, set()
+        return [a for a in articles if a.id in ids], [a for a in articles if a.id not in ids]
+
+    def _mark_gap(self, items: Sequence[NewsItem], owes: bool) -> list[NewsItem]:
+        """Flag what was published before the last gap ended, by a source that missed it."""
+        end = self._gap_end
+        if end is None:
+            return list(items)
+        return [
+            i.model_copy(
+                update={"extra": {**i.extra, "gap": True}, "first_seen_at": i.published_at}
+            )
+            if i.published_at < end and (owes or i.extra.get("overdue"))
+            else i
+            for i in items
+        ]
 
     def overlap(self, name: str) -> timedelta:
         return self.overlaps.get(name, DEFAULT_OVERLAP)
@@ -186,21 +273,24 @@ class NewsPoller:
         if not p.capabilities:  # disabled (e.g. EDGAR without SEC_USER_AGENT)
             return []
         await self._restore_cursor(p)
-        since = await self._since(p.name, now)
+        since, owes = await self._since(p.name, now)
         limiter = self.limiters.get(p.name)
+        items: list[NewsItem] = []
         try:
-            if limiter is not None:
-                async with limiter:
-                    items = await p.get_news(tickers, since, None)
-            else:
-                items = await p.get_news(tickers, since, None)
+            async with limiter or nullcontext():
+                items += await p.get_news(tickers, since, None)
+            get_gap = getattr(p, "get_gap", None)
+            if owes and get_gap is not None:
+                items += await get_gap(tickers, since, None)
         except Exception as exc:
             err = classify_http(exc, now=now)
-            log.warning("news.primary_failed", provider=p.name, error=type(err).__name__)
+            self._log_failed("news.primary_failed", p.name, type(err).__name__)
+            self._retry_soon(p.name, now, err)
             await self._failed(p.name, err)
-            return []
+            return self._mark_gap(items, owes)
+        self._log_ok(p.name)
         await self._ok(p.name, now)
-        return items
+        return self._mark_gap(items, owes)
 
     async def _poll_media(self, tickers: Sequence[str], now: datetime) -> list[NewsItem]:
         polled: set[str] = set()
@@ -209,13 +299,16 @@ class NewsPoller:
             if not self._is_due(p.name, now):
                 return []  # healthy, but not due on its own cadence: keeps its slot
             polled.add(p.name)
-            return await p.get_news(tickers, await self._since(p.name, now), None)
+            since, owes = await self._since(p.name, now)
+            return self._mark_gap(await p.get_news(tickers, since, None), owes)
 
         try:
             results = await self.media_chain.fan_in(op, Capability.NEWS, n=self.fan_in)
         except (AllProvidersFailed, Offline) as exc:
-            log.warning("news.media_failed", error=type(exc).__name__, detail=str(exc))
+            self._log_failed("news.media_failed", MEDIA, type(exc).__name__, detail=str(exc))
             results = []
+        else:
+            self._log_ok(MEDIA)
         for name, err in self.media_chain.last_results:
             if err is not None:
                 await self._failed(name, err)
@@ -225,7 +318,25 @@ class NewsPoller:
                 await self._ok(name, now)
                 self._schedule(name, now)
                 out.extend(items)
+        self._schedule_media({name for _, name in results}, now)
         return out
+
+    def _schedule_media(self, answered: set[str], now: datetime) -> None:
+        """The chain is next needed when a provider holding a slot is due, or in 60 s when one
+        ahead of them failed or was skipped. Providers below the last slot are spare: they are
+        always due, so a failure above them is filled in the same cycle, but they never cause
+        a poll themselves."""
+        nxt: list[datetime] = []
+        slots = self.fan_in
+        for p in self.media_chain.providers:
+            if slots == 0:
+                self._spare[p.name] = now
+            elif p.name in answered:
+                slots -= 1
+                nxt.append(self._due.get(p.name, now + RETRY))
+            else:
+                nxt.append(now + RETRY)
+        self._due[MEDIA] = min(nxt, default=now + RETRY)
 
     async def tick(self, now: datetime | None = None) -> list[Article]:
         articles, rejects = await self.poll(now)
@@ -239,9 +350,9 @@ class NewsPoller:
         items: list[NewsItem] = []
         for p in self.primaries:
             if self._is_due(p.name, now):
+                self._schedule(p.name, now)  # a failure moves it closer
                 items.extend(await self._poll_primary(p, tickers, now))
-                self._schedule(p.name, now)
-        if any(self._is_due(p.name, now) for p in self.media_chain.providers):
+        if self.media_chain.providers and self._is_due(MEDIA, now):
             items.extend(await self._poll_media(tickers, now))
         return await self._ingest(items)
 
@@ -254,6 +365,7 @@ class NewsPoller:
 
     async def _ingest(self, items: Sequence[NewsItem]) -> tuple[list[Article], IngestState | None]:
         new: list[Article] = []
+        self._gap_ids = set()
         self.start_reject_load()
         now = self.clock.now()
         rejects, stored = self._load_future_rejects(now)
@@ -291,6 +403,8 @@ class NewsPoller:
                 continue
             if await self.store.upsert_article(article) and not roundup:
                 new.append(article)
+                if item.extra.get("gap"):
+                    self._gap_ids.add(article.id)
         prune_rejects(rejects, now)
         if rejects == stored:
             return new, None

@@ -1128,6 +1128,8 @@ class Engine:
                             now = self.clock.now()
                             async with self.netgate.cycle():
                                 articles, rejects = await self.news_poller.poll(now)
+                            gap, articles = self.news_poller.split_gap(articles)
+                            await self.backfiller.late_news(gap, now)
                             await self.on_news(articles, now)
                     if self.enrichment is not None:
                         self.enrichment.schedule_rechecks(now)

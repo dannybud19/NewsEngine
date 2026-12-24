@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
@@ -96,3 +97,25 @@ def test_refund_never_goes_negative(db: LocalDB, fake_clock: FakeClock) -> None:
     assert q.used == 1
     q.refund(5)
     assert q.used == 0
+
+
+def test_failed_counter_write_is_kept_in_memory(
+    db: LocalDB, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B4: a full disk must not fail a provider call, nor lift the daily limit."""
+    q = QuotaCounter(db, "finnhub", 10, clock=fake_clock)
+    assert q.try_consume(2)
+    with monkeypatch.context() as m:
+
+        def full(*args: object) -> int:
+            raise sqlite3.OperationalError("database or disk is full")
+
+        m.setattr(db, "execute_sync", full)
+        assert all(q.try_consume() for _ in range(7))
+        assert q.used == 9 and not q.try_consume()  # 10% reserve still kept
+        q.refund(1)
+        assert q.used == 8
+        m.setattr(db, "fetch_sync", full)
+        assert q.used == 8
+    assert q.try_consume()  # writes work again: nothing is lost
+    assert QuotaCounter(db, "finnhub", 10, clock=fake_clock).used == 9

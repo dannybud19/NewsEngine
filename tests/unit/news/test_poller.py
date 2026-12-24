@@ -489,3 +489,88 @@ async def test_future_rejects_reloaded_after_a_degraded_start(tmp_path: Path) ->
     kept = await remote.get_ingest_state(FUTURE_REJECTS_KEY)
     assert kept is not None and len(json.loads(kept.cursor or "{}")) == 2
     db2.close()
+
+
+# ------------------------------------------------------------ B6: retries and log lines
+async def _run_minutes(p: NewsPoller, clock: FakeClock, minutes: int) -> list[float]:
+    """Drive the poller the way the engine does; returns the seconds between polls."""
+    end, waits = clock.now() + timedelta(minutes=minutes), []
+    while clock.now() < end:
+        await p.tick()
+        wait = max(1.0, (p.next_due(clock.now()) - clock.now()).total_seconds())
+        waits.append(wait)
+        clock.advance(wait)
+    return waits
+
+
+@respx.mock
+async def test_dead_sources_are_retried_each_minute_and_logged_once(
+    poller: NewsPoller, clock: FakeClock
+) -> None:
+    routes = Routes()
+    every = (routes.edgar, routes.ir_nvda, routes.ir_amzn, routes.finnhub, routes.massive)
+    for r in (*every, routes.yahoo):
+        r.mock(side_effect=None, return_value=httpx.Response(503))
+    with capture_logs() as logs:
+        waits = await _run_minutes(poller, clock, 60)
+    assert max(waits) <= 60 and len(waits) <= 130  # on main: one poll a second
+    warnings = [(e["event"], e["provider"]) for e in logs if e["log_level"] == "warning"]
+    assert sorted(warnings) == [
+        ("news.media_failed", "media"),
+        ("news.primary_failed", "edgar"),
+        ("news.primary_failed", "ir_rss"),
+    ]
+    assert len(logs) < 40
+    routes.finnhub.mock(side_effect=Routes._finnhub)
+    routes.edgar.mock(return_value=_ok("edgar", "getcurrent_4.atom"))
+    clock.advance(16 * 60)  # past the longest breaker cooldown
+    with capture_logs() as logs:
+        await poller.tick()
+    back = {e["provider"] for e in logs if e["event"] == "news.recovered"}
+    assert back == {"media", "edgar"}
+
+
+@respx.mock
+async def test_spare_provider_never_causes_a_poll(poller: NewsPoller, clock: FakeClock) -> None:
+    """Finnhub and Massive answer; Yahoo is only the reserve. It must not keep the loop busy,
+    and once needed it does not bring back hours-old headlines as news."""
+    routes = Routes()
+    waits = await _run_minutes(poller, clock, 30)
+    assert not routes.yahoo.called
+    assert len(waits) < 80 and min(waits) > 1  # edgar alone polls every 60 to 72 s
+    clock.advance(10 * 3600)
+    routes.massive.mock(side_effect=None, return_value=httpx.Response(200, json={"results": []}))
+    await poller.tick()
+    routes.finnhub.mock(side_effect=None, return_value=httpx.Response(503))
+    clock.advance(20 * 60)
+    now = clock.now()
+    await poller.tick()
+    assert routes.yahoo.called
+    assert poller.reach("yahoo_rss", NOW) >= now - timedelta(hours=3, minutes=21)
+
+
+async def test_first_look_back_after_a_start_is_short(
+    clock: FakeClock, store: InMemoryStore
+) -> None:
+    p = _bare_poller(store, clock)
+    assert p.reach("edgar", NOW) == NOW - timedelta(minutes=30)
+    p.gap_done(NOW, {"edgar": NOW - timedelta(hours=9)})
+    assert p.reach("edgar", NOW) == NOW - timedelta(hours=3)
+    p.hold("edgar", NOW)
+    assert p.reach("edgar", NOW + timedelta(hours=1)) == NOW
+
+
+@respx.mock
+async def test_feed_that_was_down_in_the_gap_is_not_live_news(
+    poller: NewsPoller, clock: FakeClock
+) -> None:
+    """NVIDIA's own feed fails during the catch-up while Amazon's works."""
+    routes = Routes()
+    routes.ir_nvda.mock(return_value=httpx.Response(503))
+    await poller.tick()
+    poller.gap_done(NOW, {})
+    clock.advance(4 * 60)
+    routes.ir_nvda.mock(return_value=_ok("ir_rss", "nvda.xml"))
+    gap, live = poller.split_gap(await poller.tick())
+    assert any(a.title.startswith("NVIDIA Announces Financial Results") for a in gap)
+    assert not any(a.source_kind == "company" for a in live)
