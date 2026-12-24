@@ -177,6 +177,29 @@ def test_dead_price_and_group_and_hold(engine: Engine, show: Any) -> None:
     assert any(x.startswith("Price alerts on hold") for x in out)
 
 
+def test_prints_the_engines_own_words_when_it_sends_them(
+    bar: ModuleType, engine: Engine, show: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine.alerts = [alert("work", 90, "digest_priority")]
+    told: dict[str, Any] = {"on_hold": True, "why": "Price alerts on hold: no price yet."}
+
+    def get(path: str) -> Any:
+        found = engine.get(path)
+        if path == "/health":
+            found["price_alerts"] = told
+        if path.startswith("/digest"):
+            found["items"][0]["move_text"] = "-4.5% since the news"
+        return found
+
+    monkeypatch.setattr(bar, "get", get)
+    out = show()
+    assert "Price alerts on hold: no price yet." in out
+    assert any("AMZN -4.5% since the news |" in x for x in out)
+    told["why"] = None
+    engine.on_hold = True
+    assert not any("on hold" in x for x in show())  # the engine's answer wins
+
+
 def test_hostile_headline_stays_one_plain_line(engine: Engine, show: Any) -> None:
     engine.alerts = [
         alert(

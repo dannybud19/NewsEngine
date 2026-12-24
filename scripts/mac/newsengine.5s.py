@@ -119,15 +119,26 @@ def named(a):
     return not a.get("deferred") or bool((a.get("delivered") or {}).get("digest"))
 
 
-def row(a, text, url):
-    head = f"{when(a['created_at']).astimezone():%H:%M}  {name(a)}  {move(a)[1]}"
+def on_hold(health, state):
+    """The engine's sentence about price alerts on hold, if it has one."""
+    told = health.get("price_alerts")
+    if told is not None:
+        return told.get("why")
+    if any(t.get("ref_provisional") for t in state):
+        return "Price alerts on hold: previous close not confirmed yet."
+    return None
+
+
+def row(a, text, url, moved=None):
+    head = f"{when(a['created_at']).astimezone():%H:%M}  {name(a)}  {moved or move(a)[1]}"
     print(f"{clean(head)} | {TEXT} font=Menlo href={BASE}/ui/")
     print(f"{clean(text)} | {TEXT} length=90 size=12{link(url)}")
 
 
 def main():
     try:
-        now_text = get("/health")["now"]
+        health = get("/health")
+        now_text = health["now"]
         now = when(now_text)
         since = seen_until(now)
         q = "since=" + quote(since.isoformat())
@@ -147,7 +158,7 @@ def main():
     quiet = [(a, i) for a, i in items if i["tier"] != "digest_priority"]
     marks = sent + [a for a, _ in held if named(a)]
     marks.sort(key=lambda a: when(a["created_at"]), reverse=True)
-    hold = any(t.get("ref_provisional") for t in state)
+    hold = on_hold(health, state)
 
     if marks:
         newest = marks[0]
@@ -170,12 +181,12 @@ def main():
     if held:
         print("Held back")
         for a, i in held:
-            row(a, i.get("one_line") or i.get("headline"), i.get("url"))
+            row(a, i.get("one_line") or i.get("headline"), i.get("url"), i.get("move_text"))
         print("---")
     if quiet:
         print("Quieter")
         for a, i in quiet[:QUIET_ROWS]:
-            row(a, i.get("one_line") or i.get("headline"), i.get("url"))
+            row(a, i.get("one_line") or i.get("headline"), i.get("url"), i.get("move_text"))
         if len(quiet) > QUIET_ROWS:
             print(f"and {len(quiet) - QUIET_ROWS} more | href={BASE}/ui/")
         print("---")
@@ -188,7 +199,7 @@ def main():
         old = "  old" if t.get("stale") and t.get("price") is not None else ""
         print(f"{t['symbol']:<6}{price:>9}{day:>8}{old} | font=Menlo trim=false")
     if hold:
-        print("Price alerts on hold: previous close not confirmed yet.")
+        print(clean(hold))
     print("---")
     if sent or held or quiet:
         me = str(Path(__file__).resolve())
