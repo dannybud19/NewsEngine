@@ -65,6 +65,12 @@ def quotable(story: Gradable) -> bool:
     return story.event_type not in NEVER_QUOTED
 
 
-def cause_order(story: Gradable) -> tuple[int, int, datetime]:
-    """Sort key, best last: the grade, then how severe the type is, then the newest."""
-    return _GRADE_RANK[grade(story)], SPEC[story.event_type].severity, story.last_seen
+def better(new: Cause | None, old: Cause | None) -> bool:
+    return _GRADE_RANK[new or Cause.NONE] > _GRADE_RANK[old or Cause.NONE]
+
+
+def cause_order(story: Gradable, *, rejected: bool = False) -> tuple[int, int, datetime]:
+    """Sort key, best last: the grade, then how severe the type is, then the newest.
+    ``rejected``: Claude read the story and found no catalyst in it."""
+    rank = 0 if rejected else _GRADE_RANK[grade(story)]
+    return rank, SPEC[story.event_type].severity, story.last_seen

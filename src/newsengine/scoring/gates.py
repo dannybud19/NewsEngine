@@ -58,6 +58,7 @@ from newsengine.market.quiet import QuietHours
 from newsengine.models import (
     Alert,
     AlertKind,
+    Cause,
     Corroboration,
     Direction,
     IngestState,
@@ -74,6 +75,7 @@ from newsengine.scoring.candidates import (
     direction_of,
     level_int,
 )
+from newsengine.scoring.cause import better
 from newsengine.scoring.decide import effective_ladder, rearm_below
 from newsengine.scoring.split_guard import SplitGuard, near_split_ratio
 from newsengine.store.base import AlertKeyConflict, Store
@@ -111,6 +113,18 @@ class GateResult:
     deferred_update: bool = False
     group_join: bool = False
     story_attachment: bool = False
+    cause_changed: bool = False  # another story, or a better grade: write the reason again
+
+
+CAUSE_WINDOW = timedelta(hours=2)  # after the alert, a better cause may still replace [O-81]
+_CAUSE_REPLACED = "cause replaced "  # trace: the id of the story that was named before
+
+
+def _stories_told(alert: Alert) -> list[str]:
+    """The stories a price step has named: today's and the one it replaced. Neither may push
+    again for the same move, also after a restart."""
+    old = [x.split()[2] for x in alert.gate_trace if x.startswith(_CAUSE_REPLACED)]
+    return [s for s in (*old, alert.story_id) if s]
 
 
 _JOIN_ARM = "group:join_arm="
@@ -774,6 +788,8 @@ class AlertGates:
                         [*trace, "ladder:level fired, story attached"],
                         story_attachment=True,
                     )
+                if existing is not None and self._better_cause(existing, c, now):
+                    return self._replace_cause(existing, c, now, trace)
                 return GateResult(
                     "drop", None, [*trace, f"ladder:{c.ladder_level} arm {lad.arm} fired"]
                 )
@@ -908,6 +924,46 @@ class AlertGates:
             return GateResult("drop", None, [*trace, "dedupe:key exists"])
 
         return GateResult("new", alert, alert.gate_trace)
+
+    @staticmethod
+    def _better_cause(row: Alert, c: AlertCandidate, now: datetime) -> bool:
+        """A price step that named a weak cause, and now has a better one [O-81]: another
+        story once per alert, or the same story now confirmed. Never on a market-wide row."""
+        if (
+            row.kind is AlertKind.MARKET_WIDE
+            or row.ladder_level is None
+            or c.story_id is None
+            or now - row.created_at > CAUSE_WINDOW
+            or not better(c.cause, row.cause)
+        ):
+            return False
+        if c.story_id == row.story_id:
+            return row.cause is Cause.POSSIBLE  # not one that Claude rejected
+        return not any(x.startswith(_CAUSE_REPLACED) for x in row.gate_trace)
+
+    @staticmethod
+    def _replace_cause(
+        row: Alert, c: AlertCandidate, now: datetime, trace: list[str]
+    ) -> GateResult:
+        """The same alert with another story: an update, never a push. Nothing in the dedupe
+        key of a price step changes."""
+        old = row.story_id
+        row = row.model_copy(deep=True)
+        row.corroboration = c.corroboration
+        row.updated_at = now
+        if c.story_id != old:
+            row.story_id = c.story_id
+            row.score = c.score
+            # measured from the news that was replaced
+            row.move_since_news_pct = row.news_ref_price = row.news_ref_time = None
+            row.gate_trace.append(f"{_CAUSE_REPLACED}{old} by {c.story_id}")
+        return GateResult(
+            "update",
+            row,
+            [*trace, "ladder:level fired, better cause"],
+            story_attachment=True,
+            cause_changed=True,
+        )
 
     def _hold(
         self, ticker: str, c: AlertCandidate, direction: Direction, trace: list[str]
@@ -1342,15 +1398,16 @@ class AlertGates:
         alert that was already counted."""
         if alert.story_id is None:
             return
-        st = self.stories.setdefault(alert.story_id, _StoryState())
-        rank = TIER_RANK[alert.tier]
-        if rank >= st.rank:
-            st.rank = rank
-            st.alert_id = alert.id
-        if alert.tier is Tier.INTERRUPT:
-            st.max_ladder = max(
-                st.max_ladder, alert.ladder_level or 0, self.rung_of(_seen_move(alert))
-            )
+        for story_id in _stories_told(alert):
+            st = self.stories.setdefault(story_id, _StoryState())
+            rank = TIER_RANK[alert.tier]
+            if rank >= st.rank:
+                st.rank = rank
+                st.alert_id = alert.id
+            if alert.tier is Tier.INTERRUPT:
+                st.max_ladder = max(
+                    st.max_ladder, alert.ladder_level or 0, self.rung_of(_seen_move(alert))
+                )
         self.story_alerts[alert.id] = alert
 
     def _record_rest(self, alert: Alert, *, today: bool = True) -> None:
@@ -1381,7 +1438,7 @@ class AlertGates:
                 until = self.quiet.next_work_start(alert.created_at)
                 if st.deferred_until is None or until > st.deferred_until:
                     st.deferred_id, st.deferred_until = alert.id, until
-            self.story_alerts[alert.id] = alert
+            self._record_rest_story(alert)  # and the story it named first, after a restart
         if alert.tier is Tier.INTERRUPT and today:
             self.interrupts.append(alert.created_at)
             for tk in alert.tickers:

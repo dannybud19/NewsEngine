@@ -378,3 +378,83 @@ async def test_other_company_news_during_a_selloff_waits_for_the_digest(
     held = await bus_events(eng, "alert_deferred")
     assert [e.payload["story_id"] is not None for e in held] == [True]
     await eng.stop()
+
+
+# ------------------------------------------------------------------ a better cause later [O-81]
+FINE = "Amazon hit by $5 billion FTC antitrust fine"
+
+
+@pytest.mark.parametrize("restart", [None, (15, 20), (15, 40)])
+@pytest.mark.parametrize("rooms", [1, 2])
+async def test_the_real_cause_replaces_a_listicle_without_a_second_push(
+    tmp_path: Path, rooms: int, restart: tuple[int, int] | None
+) -> None:
+    m = FakeMarket(FakeClock(uk(*THU, 14, 45)))
+    m.set_move("AMZN", uk(*THU, 15, 5), -4.5)
+    say(m, "AMZN", uk(*THU, 15, 12), ("Fool", LISTICLE))
+    say(m, "AMZN", uk(*THU, 15, 30), *newsrooms(FINE, FINE)[:rooms])
+    again = uk(*THU, *restart) if restart else None
+    eng = await run(m, tmp_path, uk(*THU, 16, 15), restart_at=again)
+    [a] = await last_words(eng)
+    assert FINE in a.reason and a.cause is not Cause.NONE and a.ladder_level == 4
+    texts = [e.payload["reason"] for e in await bus_events(eng, "alert_updated")]
+    assert len(texts) == len(set(texts)) <= 3  # it never flaps
+    [row] = [r for r in await eng.store.alerts(limit=10) if r.ladder_level == 4]
+    assert row.story_id == a.story_id and row.reason == a.reason
+    await eng.stop()
+
+
+@pytest.mark.parametrize("restart", [None, (15, 25)])
+async def test_a_ceo_exit_after_the_step_changes_the_words_only(
+    tmp_path: Path, restart: tuple[int, int] | None
+) -> None:
+    """One push per move [O-15], also when the news is critical and gets confirmed."""
+    m = FakeMarket(FakeClock(uk(*THU, 14, 45)))
+    m.set_move("AAPL", uk(*THU, 15, 5), -4.5)
+    say(m, "AAPL", uk(*THU, 15, 1), ("Fool", "Should You Buy Apple Stock Before 2027?"))
+    say(m, "AAPL", uk(*THU, 15, 20), *newsrooms(*EXIT))
+    again = uk(*THU, *restart) if restart else None
+    eng = await run(m, tmp_path, uk(*THU, 16, 30), restart_at=again)
+    [a] = await last_words(eng)
+    assert a.cause is Cause.LIKELY and a.reason.startswith("Likely cause: ") and "Cook" in a.reason
+    await eng.stop()
+
+
+@pytest.mark.parametrize("delay", [0, 20])
+async def test_a_story_claude_rejects_stays_replaceable(tmp_path: Path, delay: int) -> None:
+    clock = FakeClock(uk(*THU, 14, 45))
+    m = FakeMarket(clock)
+    m.set_move("AMZN", uk(*THU, 15, 5), -4.5)
+    say(m, "AMZN", uk(*THU, 15, 1), ("Reuters", OUTAGE))
+    say(m, "AMZN", uk(*THU, 15, 30), ("CNBC", "Amazon downgraded to underweight at Barclays"))
+    claude = FakeSummariser("no_catalyst", delay, clock)
+    eng = make_engine(clock, m, cfg=engine_settings(), summariser=claude)
+    await eng.start()
+    await clock.run_until(uk(*THU, 15, 25))
+    [a] = await last_words(eng)
+    assert a.reason == "No clear cause yet." and a.cause is Cause.NONE
+    claude.mode = "ok"
+    await clock.run_until(uk(*THU, 16))
+    [a] = await last_words(eng)
+    assert a.cause is Cause.POSSIBLE and a.reason.startswith("Possible cause (1 outlet): Amazon down")
+    await eng.stop()
+
+
+async def test_a_late_summary_never_brings_the_replaced_story_back(tmp_path: Path) -> None:
+    clock = FakeClock(uk(*THU, 14, 45))
+    m = FakeMarket(clock)
+    m.set_move("AMZN", uk(*THU, 15, 5), -4.5)
+    say(m, "AMZN", uk(*THU, 15, 1), ("Reuters", "Amazon downgraded to underweight at Barclays"))
+    claude = FakeSummariser("ok", 25, clock)
+    eng = make_engine(clock, m, cfg=engine_settings(), summariser=claude)
+    await eng.start()
+    while not await pushes(eng):
+        await clock.run_until(clock.now() + timedelta(seconds=5))
+    fine = make_article(FINE, "AMZN", clock.now(), outlet="reuters")
+    second = make_article(FINE, "AMZN", clock.now(), outlet="sec", kind=SourceKind.FILING)
+    async with eng._lock:
+        await eng.on_news([fine, second])
+    await clock.run_until(clock.now() + timedelta(minutes=2))
+    [a] = await last_words(eng)
+    assert a.cause is Cause.LIKELY and FINE in a.reason and "downgraded" not in a.reason
+    await eng.stop()

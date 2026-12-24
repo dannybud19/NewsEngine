@@ -54,7 +54,7 @@ per story, the early bar).
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
@@ -62,6 +62,7 @@ from newsengine.config import Settings
 from newsengine.market.calendar import MarketCalendar
 from newsengine.models import (
     AlertKind,
+    Cause,
     Confidence,
     Freshness,
     ReferenceType,
@@ -79,7 +80,7 @@ from newsengine.scoring.candidates import (
     direction_of,
     level_int,
 )
-from newsengine.scoring.cause import cause_order
+from newsengine.scoring.cause import cause_order, grade
 from newsengine.scoring.score import NewsVerdict, judge, move_since_news
 from newsengine.scoring.split_guard import SplitGuard
 from newsengine.taxonomy import EventType
@@ -187,6 +188,7 @@ class Decider:
         *,
         heavy_since: datetime | None = None,
         verdicts: dict[str, NewsVerdict] | None = None,
+        not_cause: Collection[str] = (),
     ) -> Story | None:
         """The story a ladder move is attached to [O-15]: of the open stories for ``ticker``
         seen within the last 60 min the best possible cause, by grade, then type severity,
@@ -201,7 +203,7 @@ class Decider:
             and now - STORY_ATTACH_WINDOW <= s.last_seen <= now + timedelta(minutes=5)
         ]
         if live:
-            return max(live, key=cause_order)
+            return max(live, key=lambda s: cause_order(s, rejected=s.id in not_cause))
         if heavy_since is None or not verdicts:
             return None
         heavy = [
@@ -221,7 +223,10 @@ class Decider:
         now: datetime,
         price_state: PriceState,
         stories: Sequence[Story] = (),
+        *,
+        not_cause: Collection[str] = (),
     ) -> list[AlertCandidate]:
+        """``not_cause``: ids of stories Claude already rejected as the cause of a move."""
         ps = price_state
         if ps.price is None or ps.ref_price is None or ps.observed_at is None:
             return []
@@ -255,7 +260,14 @@ class Decider:
         ]
         mine = [s for s in stories if s.ticker.upper() == ticker and s.status is StoryStatus.OPEN]
         verdicts = {s.id: judge(s, self.cfg, stories) for s in mine}
-        story = self.attached_story(ticker, now, mine, heavy_since=ps.ref_time, verdicts=verdicts)
+        story = self.attached_story(
+            ticker,
+            now,
+            mine,
+            heavy_since=ps.ref_time,
+            verdicts=verdicts,
+            not_cause=not_cause,
+        )
         low = dead or ps.extended or ps.confidence is Confidence.LOW
         base = dict(
             ticker=ticker,
@@ -298,6 +310,7 @@ class Decider:
                         corroboration=story.corroboration,
                         needs_summary=True,
                         event_type=story.event_type.value,
+                        cause=Cause.NONE if story.id in not_cause else grade(story),
                         trace=(*trace, f"decide:story {story.id}"),
                         **{**base, **news, "score": v.n if v else None},  # type: ignore[arg-type]
                     )

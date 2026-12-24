@@ -1241,7 +1241,8 @@ class Engine:
         await self._fill_first_seen(open_)
         by_id = {s.id: s for s in stories}
         out: list[GateResult] = []
-        for c in self.decider.evaluate(ticker, now, ps, stories):
+        not_cause = self._rejected_causes(ticker)
+        for c in self.decider.evaluate(ticker, now, ps, stories, not_cause=not_cause):
             held = self.gates.standing_level(ticker, "up" if (c.move_day or 0) > 0 else "down")
             if (
                 held
@@ -1264,6 +1265,18 @@ class Engine:
                 self.enrichment.submit(s, judge(s, self.settings, stories).n, ps)
         return out
 
+    def _rejected_causes(self, ticker: str) -> set[str]:
+        """Stories Claude read for a price step and found no catalyst in: another story may
+        take their place [O-81]."""
+        return {
+            a.story_id
+            for a in self.gates.story_alerts.values()
+            if a.story_id is not None
+            and ticker in a.tickers
+            and a.ladder_level is not None
+            and a.reason_status is ReasonStatus.NO_CATALYST
+        }
+
     async def submit(
         self, c: AlertCandidate, now: datetime, story: Story | None = None
     ) -> GateResult:
@@ -1276,7 +1289,7 @@ class Engine:
         if res.action == "new":
             await self._on_new(res.alert, c, story, now)
         elif res.action == "update":
-            await self._on_update(res.alert, c, story, now)
+            await self._on_update(res.alert, c, story, now, res.cause_changed)
         return res
 
     async def _articles_for(self, story: Story) -> list[Article]:
@@ -1372,20 +1385,28 @@ class Engine:
             return
         # A deferred upgrade may have replaced the row while the summary was in flight.
         alert = self.gates.alerts.get(alert.id, alert)
+        if alert.story_id != story.id:
+            return  # a better cause replaced this one while Claude was reading [O-81]
+        # as the story is now: it may have been confirmed since
+        live = self.clusterer.stories(story.ticker)
+        story = next((s for s in live if s.id == story.id), story)
         alert.reason, alert.reason_status = patched.reason, patched.reason_status
         alert.updated_at = self.clock.now()
         name_cause(alert, story, alert.updated_at)
         await self._updated(alert)
 
     async def _on_update(
-        self, alert: Alert, c: AlertCandidate, story: Story | None, now: datetime
+        self,
+        alert: Alert,
+        c: AlertCandidate,
+        story: Story | None,
+        now: datetime,
+        cause_changed: bool = False,
     ) -> None:
-        if (
-            story is not None
-            and alert.story_id == story.id
-            and alert.reason_status is ReasonStatus.NO_CATALYST
-            and alert.kind is AlertKind.PRICE_ONLY
-        ):
+        first_cause = (
+            alert.reason_status is ReasonStatus.NO_CATALYST and alert.kind is AlertKind.PRICE_ONLY
+        )
+        if story is not None and alert.story_id == story.id and (cause_changed or first_cause):
             # the cause arrived for a price-only alert: same alert, new reason [O-15]
             await self._compose(alert, c, story, now)
             alert.updated_at = now
