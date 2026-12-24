@@ -25,7 +25,7 @@ function digestRow(row, part) {
   const paired = Array.isArray(item?.urls);
   const text = !a ? t.tidy(item.one_line) : t.why(paired ? { ...a, reason: item.one_line } : a).text;
   const unconfirmed = item ? item.unconfirmed : a?.corroboration === "single_source";
-  const event = named ? t.EVENT[item?.event_type ?? story?.event_type ?? ""] : "";
+  const event = named && a?.kind !== "market_wide" ? t.EVENT[item?.event_type ?? story?.event_type ?? ""] : "";
   const outlets = story?.outlets ?? [];
   const sources = story?.sources?.length ? story.sources : (a?.sources ?? []);
   const count = outlets.length || new Set(sources.map((/** @type {any} */ s) => s.outlet)).size;

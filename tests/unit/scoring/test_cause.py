@@ -156,5 +156,8 @@ def test_a_listicle_does_not_hide_the_overnight_cause() -> None:
         )
 
     assert choose(miss, listicle) is miss
-    assert choose(miss, analyst) is analyst  # a named event of the last hour still wins
+    assert choose(miss, analyst) is miss  # a "possible" of this hour does not beat it
+    sure = at(E.SECURITY_INCIDENT, 20, BOTH)
+    verdicts[sure.id] = judge(sure, settings())
+    assert choose(miss, sure) is sure  # a confirmed one does
     assert choose(listicle) is listicle

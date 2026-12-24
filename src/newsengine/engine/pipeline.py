@@ -1383,6 +1383,16 @@ class Engine:
         self, alert: Alert, c: AlertCandidate, story: Story | None, now: datetime
     ) -> None:
         composed = await self._compose(alert, c, story, now)
+        named = next(
+            (s for s in self.clusterer.stories(c.ticker) if s.id == c.cause_story_id), None
+        )
+        if story is None and named is not None and alert.kind is AlertKind.PRICE_ONLY:
+            # a 2.5% digest row names the open story in the same words, and does not own it:
+            # the story keeps its own alert
+            alert.reason, alert.reason_status = named.headline, ReasonStatus.UNSUMMARISED
+            alert.sources = list(named.sources)
+            alert.url = named.sources[0].url if named.sources else None
+            name_cause(alert, named, now)
         alert.updated_at = now
         await self._write(alert)
         self._fingerprints[alert.id] = _fingerprint(alert)

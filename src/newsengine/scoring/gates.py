@@ -115,6 +115,8 @@ class GateResult:
     cause_changed: bool = False  # another story is named now: write the reason again
 
 
+SAME_CLOSE = 0.001  # two readings of one close, as a fraction
+TOLD_LOOKBACK = timedelta(days=4)  # a Friday move in the Monday digest
 STORY_KEEP = timedelta(days=7)  # then a closed, delivered story alert is forgotten
 CAUSE_WINDOW = timedelta(hours=2)  # after the alert, a better cause may still replace [O-81]
 _CAUSE_REPLACED = "cause replaced "  # trace: the id of the story that was named before
@@ -288,6 +290,7 @@ class AlertGates:
         self.first_rung = self.rungs[0]
         self.rearm = rearm_below(cfg)
         self.trigger = cfg.price.trigger_pct
+        self.digest_pct = min(cfg.price.digest_pct, self.trigger)
         self.peer_pct = cfg.price.market_wide_peer_frac * self.trigger
         self.mw_min = max(2, cfg.price.market_wide_min_tickers)
         self.mw_window = timedelta(minutes=cfg.price.market_wide_window_min)
@@ -307,6 +310,8 @@ class AlertGates:
         self.resets: dict[str, datetime] = {}
         self.stories: dict[str, _StoryState] = {}
         self.story_alerts: dict[str, Alert] = {}  # story alerts survive the day reset
+        # what a digest showed: ticker -> direction -> (step, reference close, when)
+        self.told: dict[str, dict[str, tuple[int, float, datetime]]] = {}
 
     # ------------------------------------------------------------ day state
     def _reset_day(self, day: date | None) -> None:
@@ -715,6 +720,34 @@ class AlertGates:
         st.digested_level = ladder_level
         st.baseline = None
 
+    def mark_told(self, row: Alert, at: datetime) -> None:
+        """The digest showed ``row``'s move: the same move, measured from the same close, is no
+        news after the 04:00 ET reset either, whatever story comes along [O-41]."""
+        move = _seen_move(row)
+        if row.direction is None or move is None or abs(move) < self.digest_pct:
+            return
+        group = row.kind is AlertKind.MARKET_WIDE
+        for ticker in row.members or row.tickers:
+            level = self.first_rung if group else self.rung_of(move)
+            way = direction_of(move) or row.direction
+            self.told.setdefault(ticker.upper(), {})[way.value] = max(
+                (level, row.ref_price, at),
+                self.told.get(ticker.upper(), {}).get(way.value, (-1, row.ref_price, at)),
+                key=lambda t: (t[1] == row.ref_price, t[0], t[2]),
+            )
+
+    def _told(self, c: AlertCandidate, direction: Direction) -> int:
+        """The step of this move that a digest already showed, -1 for none. A reset (under the
+        re-arm level) since then makes it a new move [O-51]."""
+        found = self.told.get(c.ticker.upper(), {}).get(direction.value)
+        if found is None:
+            return -1
+        level, ref, at = found
+        reset = self.resets.get(c.ticker.upper())
+        if abs(ref - c.ref_price) > SAME_CLOSE * ref or (reset is not None and reset > at):
+            return -1
+        return level
+
     def note_delivered(self, alert_id: str, key: str, at: datetime) -> None:
         """Stamp the gates' own copy of an alert (``delivered[key]``, first time wins), so a
         later update written back from that copy carries the stamp too."""
@@ -794,6 +827,9 @@ class AlertGates:
                     "drop", None, [*trace, f"ladder:{c.ladder_level} arm {lad.arm} fired"]
                 )
 
+            if self._told(c, direction) >= c.ladder_level:
+                return GateResult("drop", None, [*trace, "ladder:move already in the digest"])
+
         # ---- split guard [O-32]
         released = False
         if c.price is not None and c.origin != "market_wide":
@@ -817,9 +853,10 @@ class AlertGates:
 
         is_price_interrupt = c.kind is AlertKind.PRICE_ONLY and c.tier is Tier.INTERRUPT
 
-        # ---- provisional reference [O-50]
-        if c.kind is AlertKind.PRICE_ONLY and c.ref_provisional:
-            return GateResult("hold", None, [*trace, "ref:provisional, price-only held"])
+        # ---- provisional reference [O-50]. A story does not make an undated close right, so
+        # every price step waits; news rows do not [O-84]
+        if c.origin == "ladder" and c.ref_provisional:
+            return GateResult("hold", None, [*trace, "ref:provisional, price step held"])
 
         # ---- price-only hold + peer check [O-24, O-40, O-50]
         if is_price_interrupt and direction is not None:
@@ -1488,7 +1525,11 @@ class AlertGates:
         reset even without a snapshot (PR #19 review)."""
         day = self.calendar.session_day(now)
         today = await store.alerts_on(day)
-        recent = await store.alerts(since=now - STORY_REBUILD_LOOKBACK, limit=100_000)
+        recent = await store.alerts(since=now - TOLD_LOOKBACK, limit=100_000)
+        for a in recent:
+            if (at := a.delivered.get(DIGEST_DELIVERED)) is not None:
+                self.mark_told(a, at)
+        recent = [a for a in recent if a.created_at >= now - STORY_REBUILD_LOOKBACK]
         seen = {a.id for a in today}
         alerts = today + [a for a in recent if a.id not in seen and a.story_id is not None]
         rec = await store.get_ingest_state(ARMS_KEY)
@@ -1668,6 +1709,10 @@ class AlertGates:
                 for sid, st in self.stories.items()
             },
             "story_alerts": [a.model_dump(mode="json") for a in self.story_alerts.values()],
+            "told": {
+                tk: {d: [lvl, ref, at.isoformat()] for d, (lvl, ref, at) in dirs.items()}
+                for tk, dirs in self.told.items()
+            },
         }
 
     def restore(self, data: dict[str, Any]) -> None:
@@ -1717,6 +1762,10 @@ class AlertGates:
         for raw in data.get("story_alerts") or []:
             a = self.alerts.get(raw["id"]) or Alert.model_validate(raw)
             self.story_alerts[a.id] = a
+        self.told = {
+            tk: {d: (int(v[0]), float(v[1]), datetime.fromisoformat(v[2])) for d, v in dirs.items()}
+            for tk, dirs in (data.get("told") or {}).items()
+        }
         self.stories = {}
         for sid, raw in (data.get("stories") or {}).items():
             rank, aid, mx, up, dig, dlvl, base = raw[:7]

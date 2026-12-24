@@ -550,3 +550,63 @@ async def test_quiet_company_news_during_a_selloff_is_in_the_digest_once(
     [group] = await pushes(eng)
     assert group.kind is AlertKind.MARKET_WIDE
     await eng.stop()
+
+
+# ------------------------------------------------------------------ final review, 24 Dec
+CLOUD = ("Microsoft cuts Azure revenue forecast", "Microsoft lowers its outlook for Azure revenue")
+POWER = "Microsoft signs 15-year power purchase deal"
+
+
+@pytest.mark.parametrize("other", [POWER, "Microsoft downgraded to underweight at Barclays", None])
+@pytest.mark.parametrize("restart", [None, (13, 10)])
+async def test_friday_a_told_fall_never_pops_up_again(
+    tmp_path: Path, other: str | None, restart: tuple[int, int] | None
+) -> None:
+    """Thu 21:05 the forecast falls and MSFT with it; Fri 08:50 the digest says so. At 13:26 a
+    small story comes out: no pop-up. The 7% step pushes, with the forecast as its cause."""
+    m = FakeMarket(FakeClock(uk(*THU, 20, 50)))
+    say(m, "MSFT", uk(*THU, 21, 5), *newsrooms(*CLOUD))
+    m.path("MSFT", [(uk(*THU, 21, 8), -4.7), (uk(*THU, 21, 20), -6.2), (uk(*FRI, 13), -6.5)])
+    if other:
+        say(m, "MSFT", uk(*FRI, 13, 26), ("Reuters", other))
+    m.set_move("MSFT", uk(*FRI, 14, 32), -7.3)
+    lid = (uk(*THU, 21, 40), uk(*FRI, 12, 50))
+    again = uk(*FRI, *restart) if restart else None
+    eng = await run(m, tmp_path, uk(*FRI, 14, 50), lid_closed=lid, restart_at=again)
+    [a] = await pushes(eng)
+    assert a.created_at >= uk(*FRI, 14, 32) and a.move_pct == pytest.approx(-7.3)
+    assert a.cause is Cause.LIKELY and "Azure" in a.reason
+    items = [i for e in await bus_events(eng, "digest") for i in e.payload["items"]]
+    assert {i["ticker"] for i in items} == {"MSFT"}
+    assert not any("No clear news" in i["one_line"] for i in items)
+    await eng.stop()
+
+
+async def test_a_quiet_price_row_names_the_open_story(tmp_path: Path) -> None:
+    m = FakeMarket(FakeClock(uk(*THU, 14, 45)))
+    say(m, "NVDA", uk(*THU, 15), ("Reuters", "US bans Nvidia H30 chip sales to China"))
+    m.set_move("NVDA", uk(*THU, 14, 50), -1.6)
+    m.set_move("NVDA", uk(*THU, 15, 5), -2.8)
+    eng = await run(m, tmp_path, uk(*THU, 15, 30))
+    [row] = [a for a in await eng.store.alerts(limit=10) if a.ladder_level == 0]
+    assert row.kind is AlertKind.PRICE_ONLY and row.story_id is None
+    assert row.cause is Cause.POSSIBLE and row.reason.startswith(
+        "Possible cause (1 outlet): US bans"
+    )
+    await eng.stop()
+
+
+async def test_a_step_with_a_story_waits_for_a_confirmed_close(tmp_path: Path) -> None:
+    """Finnhub alone never dates its close. News of a CEO exit still passes."""
+    clock = FakeClock(uk(*THU, 14, 50))
+    m = FakeMarket(clock)
+    say(m, "GOOGL", uk(*THU, 15), ("Reuters", "Google downgraded to underweight at Barclays"))
+    m.set_move("GOOGL", uk(*THU, 15, 2), -4.9)
+    say(m, "AAPL", uk(*THU, 15, 5), *newsrooms(*EXIT))
+    cfg = engine_settings(providers={"price": {"chain": ["finnhub"]}})
+    eng = make_engine(clock, m, cfg=cfg)
+    await eng.start()
+    await clock.run_until(uk(*THU, 15, 30))
+    [a] = await pushes(eng)
+    assert a.tickers == ["AAPL"] and a.kind is AlertKind.CRITICAL_NEWS
+    await eng.stop()

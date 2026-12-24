@@ -208,6 +208,7 @@ class DigestBuilder:
                 a.delivered = {**a.delivered, DIGEST_DELIVERED: now}
                 if self.gates is not None:
                     self.gates.note_delivered(a.id, DIGEST_DELIVERED, now)
+                    self.gates.mark_told(a, now)
                 a.updated_at = now
                 try:
                     await self.store.update_alert(a)
@@ -338,7 +339,10 @@ class DigestBuilder:
             deferred=a.deferred,
             story_id=a.story_id,
             alert_id=a.id,
-            event_type=story.event_type if story is not None else None,
+            # a group is about the market, whatever story hangs on it
+            event_type=None
+            if story is None or a.kind is AlertKind.MARKET_WIDE
+            else story.event_type,
             tier=a.tier,
             move_pct=_shown(a),
             priority=a.priority,
