@@ -3,10 +3,13 @@
 | ``storage.backend`` | ``MONGODB_URI`` | store                                              |
 |---------------------|-----------------|----------------------------------------------------|
 | ``auto`` (default)  | set             | ``DurableStore`` (hot + outbox) over ``MongoStore`` |
-| ``auto``            | empty           | ``InMemoryStore`` (+ snapshot + SQLite event log)  |
+| ``auto``            | empty           | ``LocalStore`` (memory + ``state/rows.sqlite3``)   |
 | ``memory``          | any             | ``InMemoryStore``                                  |
 | ``mongo``           | set             | ``DurableStore`` over ``MongoStore``               |
 | ``mongo``           | empty           | refuses to start (a clear message, no crash loop)  |
+
+``store_backend`` answers one question, Mongo or not: "memory" there covers both stores that
+run without it. Without a state folder (tests, replay) there is no file either [O-88].
 
 The engine never talks to ``MongoStore`` directly: it always sits behind the outbox, so a
 Mongo outage never blocks an alert (O-25).
@@ -15,6 +18,7 @@ Mongo outage never blocks an alert (O-25).
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Literal
 
 from newsengine.clock import Clock
@@ -22,6 +26,7 @@ from newsengine.config import Settings
 from newsengine.localdb import LocalDB
 from newsengine.store.base import Store
 from newsengine.store.durable import DurableStore
+from newsengine.store.local import ROWS_FILE, LocalStore
 from newsengine.store.memory import InMemoryStore
 from newsengine.store.mongo import MongoStore
 
@@ -65,7 +70,9 @@ def build_store(
     client_factory: Callable[..., Any] | None = None,
 ) -> Store:
     if store_backend(settings) == "memory":
-        return InMemoryStore()
+        if settings.storage.backend == "memory" or localdb.path == ":memory:":
+            return InMemoryStore()
+        return LocalStore(Path(localdb.path).with_name(ROWS_FILE))
     return DurableStore(
         make_mongo(settings, client_factory, clock),
         InMemoryStore(),

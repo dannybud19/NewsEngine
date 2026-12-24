@@ -999,6 +999,7 @@ Rules: stores never read the clock (every time-dependent call takes `now`/`since
 |---|---|---|---|
 | `state/last_known.json` | `LatestPrice` per ticker (with the pinned reference), provider status, ladder and budget state, watermarks, last digest time | atomically (temp + `os.replace`) every 30 s and on shutdown | at start, before the first poll; gate state is then reconciled with today's stored Alert rows (O-38) |
 | `state/local.sqlite3` (`journal_mode=WAL`, `synchronous=NORMAL`) | table `bus_events` (EventLog), `outbox` (pending Mongo writes: op, collection, doc, attempts), `quota` (daily counters), `kv` | via `asyncio.to_thread`, short transactions | EventLog, drainer, QuotaCounter |
+| `state/rows.sqlite3` (WAL) | `docs(kind, id, doc)`: every row of the store as JSON, only when `MONGODB_URI` is empty (O-88) | by a background task, in a worker thread, one transaction per batch | `LocalStore.init`, once at start |
 
 Mongo outage sequence (tested with a simulated 1 h outage):
 

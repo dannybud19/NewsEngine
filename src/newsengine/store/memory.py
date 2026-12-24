@@ -77,6 +77,11 @@ class InMemoryStore:
         seen: dict[str, set[tuple[datetime, str]]] = {}
         for t in ticks:
             rows = self._ticks.setdefault(t.symbol, [])
+            if t.symbol not in seen and (
+                not rows or (t.ts, t.source) > (rows[-1].ts, rows[-1].source)
+            ):
+                rows.append(t)  # a live tick is the newest: no need to look at the others
+                continue
             keys = seen.get(t.symbol)
             if keys is None:
                 keys = seen[t.symbol] = {(r.ts, r.source) for r in rows}
@@ -128,15 +133,17 @@ class InMemoryStore:
 
     async def upsert_article(self, a: Article) -> bool:
         is_new = a.id not in self._articles
-        old = self._articles.get(a.id)
+        self._put_article(_copy(a))
+        return is_new
+
+    def _put_article(self, stored: Article) -> None:
+        old = self._articles.get(stored.id)
         if old is not None:
             self._unindex_article(old)
-        stored = _copy(a)
-        self._articles[a.id] = stored
+        self._articles[stored.id] = stored
         for pid in stored.provider_ids:
             self._by_provider_id[pid] = stored.id
         self._by_title_key[stored.title_key] = stored.id
-        return is_new
 
     def _unindex_article(self, a: Article) -> None:
         for pid in a.provider_ids:
