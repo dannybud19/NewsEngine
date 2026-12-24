@@ -367,3 +367,9 @@ async def test_feed_survives_bad_event_and_digest_json() -> None:
     assert "invalid JSON" in buf.getvalue()
     assert "could not fetch the digest" in buf.getvalue()
     assert "recovered" in buf.getvalue()
+
+
+def test_a_dead_price_shows_no_percentage() -> None:
+    """The stored move is the last known one [O-84]."""
+    line = render("alert", _alert(price_stale=True, move_pct=-1.2), tz=UTC)
+    assert line is not None and "no live price" in line and "%" not in line

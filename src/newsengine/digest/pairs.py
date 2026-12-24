@@ -102,6 +102,8 @@ def pair_items(
                 "headline": headline,
                 "one_line": f"{first.one_line} / {second.one_line}",
                 "unconfirmed": first.unconfirmed or second.unconfirmed,
+                "critical": first.critical or second.critical,
+                "move_text": None,  # both moves are in ``moves_pct``
             }
         )
         paired.add(j)

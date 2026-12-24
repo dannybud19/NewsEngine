@@ -20,16 +20,17 @@ only interrupt one ladder step higher [O-41, O-63].
 
 Delivery timing (``due``) [O-32, O-47, D-10]: at the first tick inside the UK work window when
 items were deferred since the last digest (any digest-tier row made outside the work window
-is deferred, flat-price overnight earnings included); on wake and on restart when anything was
-deferred or backfilled.
+is deferred, flat-price overnight earnings included), or when any row at all is undelivered:
+one held back by a cap, or made at a quiet moment of the working day [O-82]; on wake and on
+restart when anything was deferred or backfilled.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timedelta
 
-from newsengine.alerts.presentation import group_label, present_group
+from newsengine.alerts.presentation import group_label, lead_text, present_group
 from newsengine.config import Settings
 from newsengine.digest.pairs import pair_items
 from newsengine.logging import get_logger
@@ -38,6 +39,7 @@ from newsengine.models import (
     Alert,
     AlertKind,
     Article,
+    Cause,
     Digest,
     DigestItem,
     DigestReason,
@@ -48,9 +50,11 @@ from newsengine.models import (
     Tier,
     sha1_hex,
 )
+from newsengine.scoring.cause import grade, quotable
 from newsengine.scoring.gates import DIGEST_DELIVERED, TIER_RANK, AlertGates
 from newsengine.store.base import Store
-from newsengine.taxonomy import EventType
+from newsengine.taxonomy import CRITICAL_TYPES, EventType
+from newsengine.wording import NO_CAUSE_YET, no_cause_text
 
 log = get_logger(__name__)
 
@@ -66,6 +70,27 @@ SESSION_WORD = {
     Session.REGULAR: "regular",
     Session.CLOSED: "closed",
 }
+
+
+def _shown(a: Alert) -> float | None:
+    """The move the digest shows: none for a row made on a dead price [O-84]."""
+    return None if a.price_stale else a.move_pct
+
+
+def _told(pushes: Iterable[Alert]) -> Callable[[Alert], bool]:
+    """Whether a push already told him what a digest row says: it named the same story. Not for
+    a price step made after the last such push, whose fall he was never shown [O-82]."""
+    last: dict[str, datetime] = {}
+    for a in pushes:
+        if a.story_id is not None:
+            last[a.story_id] = max(a.created_at, last.get(a.story_id, a.created_at))
+
+    def told(row: Alert) -> bool:
+        if row.story_id is None or row.story_id not in last:
+            return False
+        return row.ladder_level is None or row.created_at <= last[row.story_id]
+
+    return told
 
 
 def _pct(move: float | None) -> str:
@@ -134,20 +159,18 @@ class DigestBuilder:
         if not rows:
             return [], []
         start = min([r.created_at for r in rows] + ([since] if since else []))
-        pushed = {
-            a.story_id
-            for a in await self.store.alerts(since=start, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT)
-            if a.story_id is not None and a.created_at <= until
-        }
-        keep = [r for r in rows if r.story_id is None or r.story_id not in pushed]
-        gone = [r for r in rows if r.story_id is not None and r.story_id in pushed]
-        return keep, gone
+        pushes = await self.store.alerts(since=start, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT)
+        told = _told(a for a in pushes if a.created_at <= until)
+        return [r for r in rows if not told(r)], [r for r in rows if told(r)]
 
-    async def pending_count(self, since: datetime | None, until: datetime) -> int:
+    async def pending_count(
+        self, since: datetime | None, until: datetime, *, every: bool = False
+    ) -> int:
         """Undelivered digest rows that were deferred (made outside the work window) or
-        backfilled, leaving out stories already pushed (the ``due`` input)."""
+        backfilled, leaving out stories already pushed (the ``due`` input). ``every`` counts
+        all undelivered rows: the question at the start of a work window [O-82]."""
         rows, _ = await self._collect(since, until)
-        return sum(1 for r in rows if r.deferred or r.is_backfill)
+        return sum(1 for r in rows if every or r.deferred or r.is_backfill)
 
     # ------------------------------------------------------------ build
     async def build(
@@ -165,7 +188,7 @@ class DigestBuilder:
             except KeyError:
                 log.warning("digest.row_missing", alert_id=a.id)
         picked = await self._pick(rows)
-        items = self._items(picked)
+        items = self._items(picked, now)
         tickers = sorted({t for a, _, _ in picked for t in a.tickers})
         digest = Digest(
             id="dg_" + sha1_hex(f"{why.value}|{now.isoformat()}")[:16],
@@ -191,7 +214,7 @@ class DigestBuilder:
                     log.warning("digest.row_missing", alert_id=a.id)
             if best.story_id is not None and self.gates is not None:
                 level = max(
-                    (max(a.ladder_level or 0, self.gates.rung_of(a.move_pct)) for a in members),
+                    (max(a.ladder_level or 0, self.gates.rung_of(_shown(a))) for a in members),
                     default=0,
                 )
                 self.gates.mark_digested(best.story_id, level, now)
@@ -218,7 +241,7 @@ class DigestBuilder:
         for members in groups.values():
             best = max(
                 members,
-                key=lambda a: (TIER_RANK[a.tier], abs(a.move_pct or 0.0), a.updated_at),
+                key=lambda a: (TIER_RANK[a.tier], abs(_shown(a) or 0.0), a.updated_at),
             )
             story = await self.store.get_story(best.story_id) if best.story_id else None
             picked.append((best, members, story))
@@ -237,14 +260,9 @@ class DigestBuilder:
         ]
         if rows:
             start = min(r.created_at for r in rows)
-            pushed = {
-                a.story_id
-                for a in await self.store.alerts(
-                    since=start, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT
-                )
-                if a.story_id is not None and a.created_at <= until
-            }
-            rows = [r for r in rows if r.story_id is None or r.story_id not in pushed]
+            pushes = await self.store.alerts(since=start, tiers=[Tier.INTERRUPT], limit=ROW_LIMIT)
+            told = _told(a for a in pushes if a.created_at <= until)
+            rows = [r for r in rows if not told(r)]
         picked = await self._pick(rows)
         return self.render(
             Digest(
@@ -254,7 +272,7 @@ class DigestBuilder:
                 window_to=until,
                 reason=DigestReason.ON_DEMAND,
                 alert_ids=[a.id for a, _, _ in picked],
-                items=self._items(picked),
+                items=self._items(picked, until),
                 tickers=sorted({t for a, _, _ in picked for t in a.tickers}),
             )
         )
@@ -268,20 +286,27 @@ class DigestBuilder:
         scored = 0 if a.score is not None else 1
         return (top, priority, scored, -(a.score or 0.0), -abs(a.move_pct or 0.0))
 
-    def _items(self, picked: list[tuple[Alert, list[Alert], Story | None]]) -> list[DigestItem]:
+    def _items(
+        self, picked: list[tuple[Alert, list[Alert], Story | None]], now: datetime
+    ) -> list[DigestItem]:
         selected = [row for row, _, _ in picked]
         return [
-            self._item(present_group(row, selected, self.cfg), story, len(row.members))
+            self._item(present_group(row, selected, self.cfg), story, now, len(row.members))
             for row, _, story in picked
         ]
 
     @staticmethod
-    def _item(a: Alert, story: Story | None, total: int = 0) -> DigestItem:
+    def _item(a: Alert, story: Story | None, now: datetime, total: int = 0) -> DigestItem:
         ticker = a.tickers[0]
         url = a.url
-        if story is not None:
+        move_line = f"{ticker} {_pct(a.move_pct)} ({SESSION_WORD[a.session]})"
+        if a.cause is not None and story is not None and not quotable(story):
+            # a price step with a listicle attached: only the move is news [O-80]
+            headline, one_line = move_line, a.reason
+        elif story is not None:
             headline = story.headline
-            if a.reason_status is ReasonStatus.SUMMARISED and a.reason:
+            graded = a.cause is not None
+            if a.reason and (graded or a.reason_status is ReasonStatus.SUMMARISED):
                 one_line = a.reason
             else:
                 one_line = story.one_line or story.headline
@@ -296,8 +321,10 @@ class DigestBuilder:
                 label = group_label(total or len(members), len(members))
                 headline = f"{label}: {', '.join(members)} {move}".strip()
             else:
-                headline = f"{ticker} {move} ({SESSION_WORD[a.session]})"
+                headline = move_line
             one_line = a.reason
+        if a.cause is Cause.NONE:
+            one_line = one_line.replace(NO_CAUSE_YET, no_cause_text(now - a.created_at), 1)
         if url is None and a.sources:
             url = a.sources[0].url
         return DigestItem(
@@ -312,8 +339,13 @@ class DigestBuilder:
             alert_id=a.id,
             event_type=story.event_type if story is not None else None,
             tier=a.tier,
-            move_pct=a.move_pct,
+            move_pct=_shown(a),
             priority=a.priority,
+            move_text=lead_text(a),
+            critical=a.tier is Tier.DIGEST_PRIORITY
+            and story is not None
+            and story.event_type in CRITICAL_TYPES
+            and grade(story) is Cause.LIKELY,
         )
 
     @staticmethod
