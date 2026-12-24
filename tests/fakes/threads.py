@@ -21,6 +21,7 @@ import pytest
 
 from newsengine.clock import FakeClock
 from newsengine.localdb import _RecoveryWorker
+from newsengine.providers.price import yfinance
 
 PATIENCE_S = 5.0
 
@@ -69,3 +70,4 @@ class WorkerJobs:
         monkeypatch.setattr(FakeClock, "settle", settle_with_threads)
         monkeypatch.setattr(asyncio, "to_thread", self.track(asyncio.to_thread))
         monkeypatch.setattr(_RecoveryWorker, "call", self.track(_RecoveryWorker.call))
+        monkeypatch.setattr(yfinance, "in_daemon_thread", self.track(yfinance.in_daemon_thread))

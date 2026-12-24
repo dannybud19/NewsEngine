@@ -23,6 +23,8 @@ from typing import Any
 
 import httpx
 
+from newsengine.logging import mask_text
+
 
 class ProviderError(Exception):
     """Base class. ``provider`` is filled in by the chain when it knows it."""
@@ -99,9 +101,9 @@ _URL = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+", re.IGNORECASE)
 
 
 def error_text(exc: BaseException, limit: int = 200) -> str:
-    """One line for ``ProviderStatus.last_error``: what went wrong, never a URL, because a
-    URL can carry a key."""
-    return _URL.sub("<url>", " ".join(f"{type(exc).__name__}: {exc}".split()))[:limit]
+    """One line for ``ProviderStatus.last_error``: what went wrong, never a key and
+    never a URL."""
+    return _URL.sub("<url>", mask_text(" ".join(f"{type(exc).__name__}: {exc}".split())))[:limit]
 
 
 # ---------------------------------------------------------------- classification

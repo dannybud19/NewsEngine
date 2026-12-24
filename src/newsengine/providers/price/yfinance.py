@@ -2,7 +2,8 @@
 
 yfinance does not use httpx, so respx cannot mock it: the adapter takes an injectable
 ``fetch_fn(tickers) -> {symbol: info_dict}`` (and ``history_fn`` for bars). The default
-functions import ``yfinance`` lazily (optional extra ``yahoo``) and run in a worker thread.
+functions import ``yfinance`` lazily (optional extra ``yahoo``) and run in a daemon thread:
+yfinance cannot be cancelled, and stopping the engine must not wait up to 30 s for it.
 If the extra is missing the provider reports no capabilities, logs one line, and the chain
 simply skips it (no crash, D-02).
 
@@ -23,7 +24,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
 from datetime import UTC, datetime
 from typing import Any
 
@@ -81,6 +84,24 @@ def _default_fns() -> tuple[FetchFn, HistoryFn] | None:
         return rows
 
     return fetch, history
+
+
+async def in_daemon_thread[T](fn: Callable[..., T], *args: Any) -> T:
+    """``asyncio.to_thread``, except that Python does not join the thread on exit."""
+    result: Future[T] = Future()
+
+    def run() -> None:
+        if not result.set_running_or_notify_cancel():
+            return
+        try:
+            value = fn(*args)
+        except BaseException as exc:
+            result.set_exception(exc)
+        else:
+            result.set_result(value)
+
+    threading.Thread(target=run, name="yfinance", daemon=True).start()
+    return await asyncio.wrap_future(result)
 
 
 def _epoch(value: Any) -> datetime | None:
@@ -197,7 +218,7 @@ class YFinancePrice:
         self._last_quote_call = now
         wanted = list(tickers)
         try:
-            raw = await asyncio.to_thread(self._fetch, wanted)
+            raw = await in_daemon_thread(self._fetch, wanted)
         except Exception as exc:
             self._record({"symbols": ",".join(wanted)}, None, error=type(exc).__name__)
             raise _map_error(exc, self.clock.now()) from exc
@@ -234,7 +255,7 @@ class YFinancePrice:
         if res not in INTERVALS:
             raise ValueError(f"unsupported resolution {res!r}")
         try:
-            rows = await asyncio.to_thread(self._history, ticker, start, end, res)
+            rows = await in_daemon_thread(self._history, ticker, start, end, res)
         except Exception as exc:
             raise _map_error(exc, self.clock.now()) from exc
         bars = []
