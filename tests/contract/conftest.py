@@ -6,6 +6,7 @@
 | ``mongo_fake``  | ``MongoStore`` on the fake client, numpy similar()  | always         |
 | ``mongo_fake_vs`` | the same with the fake ``$vectorSearch`` index    | always         |
 | ``durable``     | ``DurableStore`` (hot + SQLite outbox) over the fake | always        |
+| ``local``       | ``LocalStore``; the file is read back after each test | always         |
 | ``mongo``       | ``MongoStore`` on a real server, fresh db per test  | if MONGODB_URI |
 
 Danny runs the real one with ``MONGODB_URI=... pytest tests/contract -m mongo`` against
@@ -15,9 +16,12 @@ Danny runs the real one with ``MONGODB_URI=... pytest tests/contract -m mongo`` 
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -25,6 +29,7 @@ from newsengine.clock import FakeClock
 from newsengine.localdb import LocalDB
 from newsengine.store import InMemoryStore, Store
 from newsengine.store.durable import DurableStore
+from newsengine.store.local import LocalStore
 from newsengine.store.mongo import MongoStore
 from tests.fakes.fake_mongo import FakeMongo
 
@@ -51,6 +56,10 @@ async def _durable() -> Store:
     return DurableStore(remote, InMemoryStore(), LocalDB(":memory:"), FakeClock(CONTRACT_NOW))
 
 
+async def _local() -> Store:
+    return LocalStore(Path(tempfile.mkdtemp(prefix="ne_rows_")) / "rows.sqlite3")
+
+
 async def _mongo_real() -> Store:
     uri = os.environ.get("MONGODB_URI")
     if not uri:
@@ -63,8 +72,38 @@ BACKENDS: dict[str, StoreFactory] = {
     "mongo_fake": _mongo_fake,
     "mongo_fake_vs": _mongo_fake_vs,
     "durable": _durable,
+    "local": _local,
     "mongo": _mongo_real,
 }
+
+
+def held_rows(s: InMemoryStore) -> dict[str, object]:
+    """What a restart must bring back. An interrupt with no event number was never sent and
+    stays out of the file on purpose (store/local.py)."""
+    unsent = {
+        i
+        for i, a in s._alerts.items()
+        if a.tier.value != "digest" and not a.is_backfill and not a.seq
+    }
+    return {
+        "articles": s._articles,
+        "stories": s._stories,
+        "alerts": {i: a for i, a in s._alerts.items() if i not in unsent},
+        "digests": s._digests,
+        "ingest": s._ingest,
+        "latest": s._latest,
+        "bars": s._bars,
+        "ticks": {sym: rows for sym, rows in s._ticks.items() if rows},
+        "provider_ids": s._by_provider_id,
+    }
+
+
+async def _assert_file_matches(s: LocalStore) -> None:
+    again = LocalStore(s.file.path)
+    await again.init()
+    assert held_rows(again) == held_rows(s)
+    await again.close()
+    shutil.rmtree(s.file.path.parent)
 
 
 def _param(name: str) -> object:
@@ -85,6 +124,8 @@ async def store(request: pytest.FixtureRequest) -> AsyncIterator[Store]:
             assert isinstance(s, MongoStore)
             await s.client.drop_database(s.db_name)
         await s.close()
+        if isinstance(s, LocalStore):
+            await _assert_file_matches(s)
         if isinstance(s, DurableStore):
             # every row the suite queued was accepted by MongoStore on the fake server
             dead = s.localdb.fetch_sync("SELECT op, error FROM outbox_dead")
