@@ -54,7 +54,7 @@ Six audits, two council reports, then one package per area (O-80 to O-98).
 | Is this MacBook open in front of him from 09:00 to 18:00? If the lid stays shut, almost everything becomes an evening digest | Hours stay as they are (D-17, D-25) |
 | Rows in a local file while there is no Mongo address? (D-11, O-88) | Yes, and Mongo wins whenever the address is set |
 | Should the hours follow the Mac's time zone, or cross midnight? | No. `make doctor` shows them in both zones |
-| A Claude check before an interrupt? (D-13, O-96) | Off. Decide after two weeks of real alerts |
+| Switch on the second opinion from Claude? (D-13, O-96) | Off. `make score-news` with his key says whether it is worth it |
 | Which MacBook and macOS version? | Needed for the pill at the notch |
 
 ## Next

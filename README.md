@@ -98,6 +98,24 @@ shows a quiet dot, and the name of a stock you missed until you choose **Mark se
 `AMZN ▼4.5%` an alert you have not seen; `NVDA +2 up to ▼4.6%` three stocks at once. `NE off` the engine is not running. The menu bar and the
 web page do not know what you read in the other one.
 
+**A second opinion from Claude** (optional, off). The news rules are careful: on 72 headlines
+written for this test (not real news), 9 in 10 of their alerts were right, but they missed about 6 in 10 big events. Those
+stay quiet until the price moves. Claude can read the headlines the rules are unsure about. See
+first whether that helps:
+
+```
+make score-news
+```
+
+It shows the cost (a few cents), asks before it spends, and ends with "Worth switching on" or
+"Leave it off". To switch it on, put
+`NE_SECOND_OPINION__ENABLED=true` in `.env`, then run `make service`. Expect about $0.40 a month, never more than $0.05 a day.
+
+- It can find an event the rules missed. Two major newsrooms or the company's
+  own newsroom must still report it. A press release elsewhere only reaches the digest.
+- It can move an alert to the digest when it is only talk or about another company. It never hides anything.
+- An alert waits 4 seconds at most for it. No answer means the rules decide.
+
 **Change what matters.** Put it in `.env`, then run `make service`. Do not edit `config.toml`: it
 comes with each update, and `git pull` stops when both of you changed it. For example:
 

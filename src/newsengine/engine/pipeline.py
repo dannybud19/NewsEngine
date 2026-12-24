@@ -103,7 +103,7 @@ from newsengine.scoring.cause import NAMED_TYPES, grade
 from newsengine.scoring.decide import Decider
 from newsengine.scoring.enrich import EnrichmentTrigger
 from newsengine.scoring.gates import CAUSE_WINDOW, UNRECONCILED_ARM_BASE, AlertGates, GateResult
-from newsengine.scoring.score import judge
+from newsengine.scoring.score import judge, move_since_news
 from newsengine.scoring.split_guard import SplitGuard
 from newsengine.store.base import Store
 from newsengine.store.durable import DurableStore
@@ -112,6 +112,7 @@ from newsengine.store.local import LocalStore
 from newsengine.store.memory import InMemoryStore
 from newsengine.store.snapshot import SNAPSHOT_FILE, Snapshot
 from newsengine.summarise.base import Summariser
+from newsengine.summarise.second_opinion import Ask, SecondOpinion
 from newsengine.summarise.service import SummaryService, build_summary_service
 from newsengine.wording import (
     CLOSE_NOT_CONFIRMED,
@@ -193,6 +194,7 @@ class Engine:
         summary_service: SummaryService,
         embedder: Embedder,
         snapshot: Snapshot | None,
+        second_opinion: SecondOpinion | None = None,
         prune_recordings: bool = False,
         heartbeat_tick: float = 5.0,
         heartbeat_gap: float = 30.0,
@@ -279,7 +281,13 @@ class Engine:
             clock,
             aliases=aliases,
             executives={t.symbol: t.executives for t in settings.tickers},
+            refine=second_opinion.refine if second_opinion is not None else None,
         )
+        self.second_opinion = second_opinion
+        if second_opinion is not None:
+            second_opinion.on_answer = lambda story_id, ticker: self._spawn(
+                self._on_second_opinion(story_id, ticker)
+            )
 
         # ---- decisions [O-38, O-40, O-41]
         split = SplitGuard(settings)
@@ -379,6 +387,7 @@ class Engine:
         state_dir: str | Path | None = None,
         record: bool | None = None,
         heartbeat_tick: float = 5.0,
+        second_opinion_client: object | None = None,
     ) -> Engine:
         """Wire the engine. ``state_dir`` enables the snapshot and the durable SQLite event
         log (serve mode); without it everything stays in memory (tests, replay).
@@ -409,6 +418,9 @@ class Engine:
             event_log=log_,
             providers=provs,
             summary_service=service,
+            second_opinion=SecondOpinion(settings, clock, db, client=second_opinion_client)
+            if settings.second_opinion.enabled
+            else None,
             embedder=embedder or make_embedder(settings.clustering),
             # Serve mode owns prior recordings even when recording is now off.
             # Demo and replay must never prune the live directory.
@@ -757,6 +769,8 @@ class Engine:
         except Exception as exc:  # shutdown must finish
             log.warning("store.close_failed", error=type(exc).__name__)
         await self.summary_service.aclose()
+        if self.second_opinion is not None:
+            await self.second_opinion.aclose()
         await self.providers.aclose()
         self.localdb.close()
         log.info("engine.stopped")
@@ -1112,6 +1126,8 @@ class Engine:
             await self.gates.observe_persist(sym, self._states[sym], now, self.store)
         self._observe_initial_moves()
         for sym in self.symbols:
+            self._ask_second_opinion(sym, now)
+        for sym in self.symbols:
             await self.evaluate(sym, now)
         if not self._unreconciled and self.gates.release_answered_holds():
             self._save_history()
@@ -1230,6 +1246,9 @@ class Engine:
         now = now or self.clock.now()
         updates = await self.clusterer.ingest(articles)
         out: list[GateResult] = []
+        if not is_backfill:  # all questions leave together, so their waits do not add up
+            for sym in sorted({u.story.ticker for u in updates} & set(self.symbols)):
+                self._ask_second_opinion(sym, now)
         for sym in sorted({u.story.ticker for u in updates}):
             if sym in self.symbols:
                 out += await self.evaluate(sym, now, is_backfill=is_backfill, divert=divert)
@@ -1240,6 +1259,38 @@ class Engine:
             updates = await self.clusterer.attach(story.id, articles)
             if updates:
                 await self.evaluate(story.ticker, self.clock.now())
+
+    # ================================================================ second opinion [O-96]
+    def _ask_second_opinion(self, ticker: str, now: datetime) -> list[Ask]:
+        """Ask Claude about this ticker's unclear stories. Returns the questions an interrupt
+        at a flat price has to wait for; the others land in ``_on_second_opinion``."""
+        if self.second_opinion is None:
+            return []
+        ps = self.book.state(ticker, now)
+        stories = self.clusterer.stories(ticker)
+        waits = []
+        for s in stories:
+            if s.status is not StoryStatus.OPEN:
+                continue
+            moved = None if ps.freshness is Freshness.DEAD else move_since_news(s, ps.price)
+            urgent = (
+                self.settings.alerts.critical_news_interrupts
+                and judge(s, self.settings, stories).critical
+                and abs(moved or 0.0) < self.settings.price.early_bar_pct
+                and not any(
+                    a.story_id == s.id and a.tier is Tier.INTERRUPT
+                    for a in self.gates.story_alerts.values()
+                )
+            )
+            ask = self.second_opinion.ask(s, self.clusterer.members(s.id), urgent=urgent)
+            if ask is not None and urgent:
+                waits.append(ask)
+        return waits
+
+    async def _on_second_opinion(self, story_id: str, ticker: str) -> None:
+        async with self._lock:
+            if await self.clusterer.reconsider(story_id):
+                await self.evaluate(ticker, self.clock.now())
 
     # ================================================================ evaluate
     async def _fill_first_seen(self, stories: Sequence[Story]) -> None:
@@ -1269,6 +1320,12 @@ class Engine:
         now = now or self.clock.now()
         self._recover_groups()
         ticker = ticker.upper()
+        if self.second_opinion is not None and not is_backfill:
+            waits = self._ask_second_opinion(ticker, now)
+            await self.second_opinion.wait(waits)
+            for ask in waits:
+                if ask.answered:
+                    await self.clusterer.reconsider(ask.story_id)
         ps = self.book.state(ticker, now)
         self._states[ticker] = ps
         stories = self.clusterer.stories(ticker)
@@ -1739,6 +1796,9 @@ class Engine:
                 "spend_today_usd": None if budget is None else round(budget.usd_today(), 4),
                 "spend_month_usd": None if budget is None else round(budget.usd_month(), 4),
             },
+            "second_opinion": {"enabled": False, "disabled_reason": "config"}
+            if self.second_opinion is None
+            else self.second_opinion.status(),
             "supervisor": {"alive": self.supervisor.alive(), "children": self.supervisor.status()},
             "bus": {
                 "last_seq": self.bus.last_seq,

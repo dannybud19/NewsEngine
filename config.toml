@@ -148,6 +148,14 @@ estimate_input_tokens = 2000
 retry_attempts = 3
 retry_backoff_s = 0.5
 
+[second_opinion]       # O-96: a cheap Claude check of unclear news. Off: try `make score-news` first
+enabled = false
+model = "claude-haiku-5-5"
+deadline_s = 4.0       # an alert waits at most this long for the answer
+daily_budget_usd = 0.05   # and it counts inside monthly_budget_usd above
+max_calls_per_day = 400
+prices_per_mtok = { input = 0.10, output = 0.50 }
+
 [storage]              # D-11, O-12, O-25
 backend = "auto"       # auto: Mongo when MONGODB_URI is set, else memory; or "memory" / "mongo"
 db = "newsengine"

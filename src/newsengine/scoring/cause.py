@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Final, Protocol
 
-from newsengine.classify.rules import DOUBT_FLAGS
+from newsengine.classify.rules import DOUBT_FLAGS, QUESTIONED_FLAG
 from newsengine.models import Cause, Corroboration
 from newsengine.taxonomy import SPEC, EventType
 
@@ -35,6 +35,8 @@ NAMED_TYPES: Final = frozenset(
     }
 )
 NEVER_QUOTED: Final = frozenset({_E.OPINION, _E.PRICE_EXPLAINER, _E.INSIDER})
+# Claude's doubt counts like the rules' own [O-96]
+_DOUBT: Final = DOUBT_FLAGS | {QUESTIONED_FLAG}
 _GRADE_RANK: Final = {Cause.NONE: 0, Cause.POSSIBLE: 1, Cause.LIKELY: 2}
 
 
@@ -55,7 +57,7 @@ def grade(story: Gradable) -> Cause:
     # a denial, news that may be another company's, or wording the rules are not sure of
     # [O-83]: at most possible, however many newsrooms carry it. getattr: the API's view of a
     # story has no flags
-    doubt = bool(DOUBT_FLAGS.intersection(getattr(story, "flags", ())))
+    doubt = bool(_DOUBT.intersection(getattr(story, "flags", ())))
     if story.corroboration is Corroboration.CONFIRMED and not doubt:
         return Cause.LIKELY
     return Cause.POSSIBLE

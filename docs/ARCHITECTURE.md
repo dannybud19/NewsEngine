@@ -127,6 +127,7 @@ newsengine/                                  repo root
       fallback.py            HeadlineFallbackSummariser                           (P7)
       fake.py                FakeSummariser (scripted failure modes)              (P7)
       cache.py               per-story cache + CachedSummariser for replay        (P7)
+      second_opinion.py      off by default: Claude on unclear news, bounded effects [O-96]
     alerts/
       composer.py            AlertComposer: template numbers + reason slot, "unconfirmed" label, patch on late summary (P7)
     bus/
