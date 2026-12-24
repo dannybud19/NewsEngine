@@ -634,7 +634,7 @@ _OUT: Final = (
     r"to exit|(?:to )?hands? (?:over )?(?:the )?reins)"
 )
 # "Huang's resignation", "CEO departure"; but not "Jassy announces departure of an AI manager"
-_OUT_NOUN: Final = r"(?:resignation|departure|exit|ouster|retirement|death)\b(?! of\b)"
+_OUT_NOUN: Final = r"(?:transition|resignation|departure|exit|ouster|retirement|death)\b(?! of\b)"
 _NOUN_GAP = re.compile(
     r"(?:'s?)?\s+(?:(?:announces?|surprise|sudden|abrupt|shock|planned|his|her|their)\s+)*", re.I
 )
@@ -642,8 +642,9 @@ _NOT_EXIT = re.compile(
     r"(?:\s+\w+){0,2}?\s+(?:guidance|outlook|forecasts?|rates?|targets?)\b", re.IGNORECASE
 )
 _BACK = _rx(
+    r"\bsteps? down as interim\b",  # the caretaker hands back
     r"\b(?:returns?|returned|reinstat\w+|rehire\w*|reappoint\w*|back)\b.{0,30}\b(?:as|to)\b"
-    rf".{{0,20}}\b{_TOP_ROLE}"
+    rf".{{0,20}}\b{_TOP_ROLE}",
 )
 _PERSON_FIRST = _rx(rf"\b{_OUT}\b", rf"\b{_GO}\b{_NO_OBJECT}")
 _ROLE_LAST = _rx(

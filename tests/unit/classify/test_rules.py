@@ -229,6 +229,9 @@ def _for(ticker: str, headline: str) -> Classification:
         ("MSFT", "Microsoft CEO Nadella says AI chief is leaving"),
         ("MSFT", "Amy Hood steps up cost cuts at Microsoft"),
         ("NVDA", "Huang returns as Nvidia CEO after stepping down in November"),
+        ("NVDA", "Nvidia board reinstates Jensen Huang as CEO"),
+        ("NVDA", "Kress steps down as interim CEO as Huang returns to Nvidia"),
+        ("AAPL", "John Ternus takes over as Apple CEO"),
         ("AAPL", "Former Apple CEO John Sculley dies"),
         ("AAPL", "Apple retires the Lightning port"),
     ],
@@ -247,6 +250,9 @@ def test_not_an_executive_exit(ticker: str, headline: str) -> None:
         ("GOOGL", "Google boss steps down"),
         ("AAPL", "Apple board ousts Ternus"),
         ("AAPL", "Apple stunned by CEO departure"),
+        # how the November 2026 news was worded
+        ("NVDA", "NVIDIA Announces CEO Transition"),
+        ("NVDA", "Nvidia names Kress interim CEO after Huang resignation"),
     ],
 )
 def test_executive_exits(ticker: str, headline: str) -> None:
