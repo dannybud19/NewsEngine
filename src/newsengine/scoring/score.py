@@ -169,7 +169,9 @@ def judge(story: Story, cfg: Settings, history: Sequence[Story] = ()) -> NewsVer
     n = news_score(story, novelty_value=nov, velocity_k=cfg.scoring.velocity_k, min_tier1=tier1)
     if RAISED_FLAG in story.flags and nov > 0:  # a better type may be a repeat, never silent
         n = max(n, min(n / nov, cfg.scoring.digest_news))
-    sure = not in_doubt(story)
+    confirmed = story.has_primary_source or story.tier1_outlets_30m >= tier1
+    # one newsroom plus Claude's word never interrupts, not even with a small price move
+    sure = not in_doubt(story) and (confirmed or RAISED_FLAG not in story.flags)
     return NewsVerdict(
         n=n,
         novelty=nov,

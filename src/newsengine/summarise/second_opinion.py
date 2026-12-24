@@ -10,7 +10,7 @@ major newsroom or a primary source carries the story and the rules
 What an answer can do is fixed in :func:`apply_opinion`, not in the prompt:
 
 - raise a quiet story to a better type, or clear its doubt. Every rule about confirmation, caps
-  and hours still applies, so one newsroom alone never interrupts;
+  and hours still applies, and one newsroom alone never interrupts on Claude's word;
 - question a story that would interrupt at a flat price: it goes to the digest instead, and a
   price move still pushes it;
 - never lower a type, so no story is silenced. An SEC filing is never questioned.
