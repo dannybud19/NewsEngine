@@ -12,6 +12,7 @@ from newsengine.models import NewsItem, url_key_for
 from newsengine.news.normalise import (
     SNIPPET_MAX,
     canonical_url,
+    clean_title,
     normalise_title,
     parse_ts,
     title_key,
@@ -215,3 +216,33 @@ def test_fractional_unix_strings() -> None:
     assert parse_ts("1797541530.5") == want
     assert parse_ts("1797541530.5", "unix") == want
     assert parse_ts(1797541530.5) == want
+
+
+def test_control_and_direction_characters_are_dropped(fake_clock: FakeClock) -> None:
+    """A headline is printed in a terminal and on a page: nothing in it may move the cursor,
+    colour the line or reverse what is read [council B11]."""
+    art = to_article(
+        _item(
+            fake_clock,
+            headline="\x1b[31mNvidia\x1b[0m \u202ecuts\u202c\tfore\u200bcast\x07",
+            snippet="\x1b]0;title\x07The \u2066chipmaker\u2069 said",
+        ),
+        fake_clock,
+    )
+    assert art is not None
+    assert art.title == art.one_line == "Nvidia cuts forecast"
+    assert art.snippet == "The chipmaker said"
+    assert to_article(_item(fake_clock, headline="\u202e\x07"), fake_clock) is None
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Nvidia cuts forecast",
+        "Apple\u2019s \u201cbest\u201d quarter \u2014 up 12%",
+        "L\u2019Or\u00e9al and Amazon sign \u20ac2bn deal",
+        "\U0001f469\u200d\U0001f4bb Microsoft hires",
+    ],
+)
+def test_ordinary_titles_and_ids_stay_as_they_were(title: str) -> None:
+    assert clean_title(title) == title

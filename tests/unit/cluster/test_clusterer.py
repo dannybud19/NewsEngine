@@ -1279,3 +1279,71 @@ async def test_eps_figure_before_a_comma_is_not_read_as_revenue() -> None:
         ),
     )
     assert up.is_new, "a different EPS figure is still a money conflict"
+
+
+# ------------------------------------------------------------------ doubt [O-83, O-86]
+def make_watched() -> tuple[Clusterer, FakeClock]:
+    clock = FakeClock(T0)
+    cl = Clusterer(
+        InMemoryStore(),
+        HashingEmbedder(),
+        ClusteringSettings(),
+        clock,
+        aliases={t.symbol: [t.company, *t.aliases] for t in DEFAULT_TICKERS},
+        executives={t.symbol: t.executives for t in DEFAULT_TICKERS},
+    )
+    return cl, clock
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_a_suppliers_forecast_never_confirms_the_companys_own(reverse: bool) -> None:
+    cl, clock = make_watched()
+    titles = ["Nvidia cuts revenue forecast", "Nvidia-backed CoreWeave cuts full-year forecast"]
+    if reverse:
+        titles.reverse()
+    for i, title in enumerate(titles):
+        await feed(cl, clock, make_article(title, at=T0 + i * M, outlet=("reuters", "wsj")[i]))
+    got = {s.headline: (s.flags, s.tier1_outlets_30m) for s in cl.stories("NVDA")}
+    assert got == {
+        "Nvidia cuts revenue forecast": ([], 1),
+        "Nvidia-backed CoreWeave cuts full-year forecast": (["about_other"], 1),
+    }
+
+
+async def test_a_denial_joins_what_it_denies_and_later_news_starts_again() -> None:
+    cl, clock = make_watched()
+    report = make_article("Apple CEO John Ternus to step down", "AAPL", T0)
+    await feed(cl, clock, report)
+    denial = make_article(
+        "Apple denies report that Ternus is leaving", "AAPL", T0 + 5 * M, outlet="wsj"
+    )
+    [update] = await feed(cl, clock, denial)
+    assert not update.is_new and update.story.flags == ["denial"]
+    assert update.story.event_type is EventType.EXEC_EXIT
+    # a late copy of the denied report changes nothing
+    late = make_article("Apple chief Ternus is stepping down", "AAPL", T0 + 2 * M, outlet="cnbc")
+    [update] = await feed(cl, clock, late)
+    assert not update.is_new and update.story.flags == ["denial"]
+    # but a report after the denial is new information
+    [update] = await feed(
+        cl, clock, make_article("Ternus resigns as Apple CEO", "AAPL", T0 + 60 * M, outlet="ap")
+    )
+    assert update.is_new and update.story.flags == []
+
+
+async def test_lookup_results_join_only_with_the_same_event_type() -> None:
+    cl, clock = make_watched()
+    [seed] = await feed(cl, clock, make_article("US bans Nvidia H30 chip sales to China"))
+    found = [
+        make_article("Nvidia opens research centre in Vietnam", at=T0 + M, outlet="cnbc"),
+        make_article("Washington bars Nvidia from selling H30 in China", at=T0 + M, outlet="wsj"),
+    ]
+    [update] = await cl.attach(seed.story.id, found)
+    assert update.added_article_ids == (found[1].id,)
+    assert [s.headline for s in update.story.sources] == [
+        "US bans Nvidia H30 chip sales to China",
+        "Washington bars Nvidia from selling H30 in China",
+    ]
+    # the one left out is forgotten, so the normal feed can still bring it as its own story
+    [again] = await feed(cl, clock, found[0])
+    assert again.is_new and again.story.id != seed.story.id

@@ -11,6 +11,11 @@
                | 0.5 EARNINGS follow-up (a later earnings story, after the first hour)
     enrichment candidate = S >= 7 and N >= 40                               [O-42]
 
+A story in doubt (a denial, or news that may be another company's) keeps its N, so the digest
+still shows it, but is never heavy or critical: neither may interrupt [O-83]. It does not
+count as the earlier story in ``novelty`` either, so a supplier's forecast cut on Monday
+cannot mute the company's own on Thursday.
+
 Inputs come only from the Story (filled by the clusterer through ``count_outlets()``, O-23):
 ``weighted_outlets_30m`` gives V, ``has_primary_source`` and ``tier1_outlets_30m`` confirm,
 ``confidence`` is the classifier's confidence for the story type (headline 0.85, snippet 0.6,
@@ -23,6 +28,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from newsengine.classify.rules import DOUBT_FLAGS
 from newsengine.config import Settings
 from newsengine.models import Story
 from newsengine.news.outlets import velocity
@@ -35,6 +41,11 @@ NOVELTY_FOLLOW_UP = 0.3
 NOVELTY_EARNINGS_FOLLOW_UP = 0.5
 FOLLOW_UP_LOOKBACK = timedelta(days=7)
 EARNINGS_FIRST_HOUR = timedelta(hours=1)
+
+
+def in_doubt(story: Story) -> bool:
+    """A denial, or news that may be about another company [O-83]."""
+    return not DOUBT_FLAGS.isdisjoint(story.flags)
 
 
 def story_confidence(story: Story, min_tier1: int = 2) -> float:
@@ -68,6 +79,8 @@ def novelty(story: Story, history: Sequence[Story] = ()) -> float:
             continue
         if other.event_type is not story.event_type:
             continue
+        if in_doubt(other) and not in_doubt(story):
+            continue  # nothing was reported yet that this one could repeat
         gap = story.first_seen - other.first_seen
         if not timedelta(0) < gap <= FOLLOW_UP_LOOKBACK:
             continue
@@ -143,12 +156,13 @@ def judge(story: Story, cfg: Settings, history: Sequence[Story] = ()) -> NewsVer
     nov = novelty(story, history)
     tier1 = cfg.scoring.critical_min_tier1_outlets
     n = news_score(story, novelty_value=nov, velocity_k=cfg.scoring.velocity_k, min_tier1=tier1)
+    sure = not in_doubt(story)
     return NewsVerdict(
         n=n,
         novelty=nov,
         confidence=story_confidence(story, tier1),
-        heavy=is_heavy(n, cfg),
-        critical=is_critical(story, n, cfg, novelty_value=nov),
+        heavy=sure and is_heavy(n, cfg),
+        critical=sure and is_critical(story, n, cfg, novelty_value=nov),
         enrich=is_enrichment_candidate(story, n, cfg),
     )
 

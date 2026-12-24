@@ -9,6 +9,7 @@ import pytest
 from newsengine.models import Story
 from newsengine.scoring.score import (
     ensure_first_seen_price,
+    in_doubt,
     is_critical,
     is_enrichment_candidate,
     is_heavy,
@@ -165,3 +166,25 @@ def test_first_seen_price_and_move_since_news() -> None:
     assert move_since_news(s, 101.6) == pytest.approx(1.6)
     empty = story(E.GOV_ACTION)
     assert ensure_first_seen_price(empty, lambda *_: None) is None
+
+
+@pytest.mark.parametrize("flag", ["denial", "about_other"])
+def test_doubt_is_digested_never_pushed(flag: str) -> None:
+    """[O-83] N stays, so the digest shows it; heavy and critical go, so nothing interrupts."""
+    sure = story(E.GUIDANCE, outlets=("reuters", "bloomberg"), primary=True)
+    v = judge(sure, CFG)
+    assert v.heavy and v.critical
+    doubt = sure.model_copy(update={"flags": [flag]})
+    d = judge(doubt, CFG)
+    assert in_doubt(doubt) and not d.heavy and not d.critical
+    assert d.n == v.n >= CFG.scoring.digest_news
+
+
+def test_a_story_in_doubt_does_not_mute_the_real_one() -> None:
+    """CoreWeave's forecast cut on Monday, Nvidia's own on Thursday: the second is news."""
+    late = story(E.GUIDANCE, outlets=("reuters", "bloomberg"))
+    early = late.model_copy(
+        update={"id": "st_other", "first_seen": late.first_seen - timedelta(days=3)}
+    )
+    assert novelty(late, [early]) == 0.3
+    assert novelty(late, [early.model_copy(update={"flags": ["about_other"]})]) == 1.0

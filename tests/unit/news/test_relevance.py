@@ -122,3 +122,8 @@ def test_roundup_never_returns_primary_tickers(gate: RelevanceGate) -> None:
     it = item("Nvidia, Apple and Amazon lead Nasdaq lower", ("NVDA",))
     assert gate.is_roundup(it)
     assert gate.primary_tickers(it) == []
+
+
+def test_plural_products_count_but_plural_nouns_do_not(gate: RelevanceGate) -> None:
+    assert gate.primary_tickers(item("Trump puts 25% tariff on iPhones", ("AAPL",))) == ["AAPL"]
+    assert gate.primary_tickers(item("Prices of Apples rise after frost", ("AAPL",))) == []
