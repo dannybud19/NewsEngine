@@ -10,10 +10,10 @@ UV     := $(shell command -v uv 2>/dev/null || echo $(HOME)/.local/bin/uv)
 install:
 	@if [ -x "$(UV)" ]; then \
 		[ -x "$(PY)" ] || "$(UV)" venv "$(VENV)" || exit 1; \
-		"$(UV)" pip install --python "$(PY)" -e ".[dev]"; \
+		"$(UV)" pip install --python "$(PY)" -e ".[dev,yahoo]"; \
 	else \
 		[ -x "$(PY)" ] || python3 -m venv "$(VENV)" || exit 1; \
-		"$(PY)" -m pip install -U pip && "$(PY)" -m pip install -e ".[dev]"; \
+		"$(PY)" -m pip install -U pip && "$(PY)" -m pip install -e ".[dev,yahoo]"; \
 	fi
 
 lint:

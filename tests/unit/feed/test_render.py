@@ -233,11 +233,11 @@ async def test_run_down_prints_one_loud_line_then_recovers(eng: Engine) -> None:
 
     console, buf = _console()
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="http://ne"
+        transport=httpx.MockTransport(handler), base_url="http://localhost"
     ) as client:
         task = asyncio.create_task(
             run(
-                "http://ne/stream?limit=2",
+                "http://localhost/stream?limit=2",
                 console,
                 client=client,
                 max_events=2,
@@ -273,12 +273,12 @@ async def test_run_resumes_with_last_event_id_and_fetches_digest_on_resync(eng: 
 
     console, buf = _console()
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="http://ne"
+        transport=httpx.MockTransport(handler), base_url="http://localhost"
     ) as client:
         # 1st connect: snapshot (id 3) + 1 limit -> ends; 2nd connect resumes from id 3
         task = asyncio.create_task(
             run(
-                "http://ne/stream?limit=2",
+                "http://localhost/stream?limit=2",
                 console,
                 client=client,
                 max_events=4,
@@ -317,10 +317,10 @@ async def test_run_fetches_digest_on_resync(eng: Engine) -> None:
 
     console, buf = _console()
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="http://ne"
+        transport=httpx.MockTransport(handler), base_url="http://localhost"
     ) as client:
         shown = await run(
-            "http://ne/stream?limit=1", console, client=client, max_events=1, sleep=_no_sleep
+            "http://localhost/stream?limit=1", console, client=client, max_events=1, sleep=_no_sleep
         )
     out = buf.getvalue()
     assert shown == 1

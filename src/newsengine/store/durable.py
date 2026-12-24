@@ -48,7 +48,7 @@ from pymongo.errors import ConnectionFailure, DuplicateKeyError, PyMongoError
 
 from newsengine.clock import Clock
 from newsengine.localdb import LocalDB
-from newsengine.logging import get_logger
+from newsengine.logging import get_logger, mask_text
 from newsengine.models import (
     Alert,
     AlertKind,
@@ -303,7 +303,7 @@ class DurableStore(RejectWriter):
                 log.warning("store.status_hook_failed", error=type(exc).__name__)
 
     def _degrade(self, exc: BaseException) -> None:
-        self.last_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+        self.last_error = f"{type(exc).__name__}: {mask_text(str(exc))[:200]}"
         if self.mode is StoreMode.DEGRADED:
             return
         self.mode = StoreMode.DEGRADED

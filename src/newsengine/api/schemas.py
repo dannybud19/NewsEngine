@@ -13,7 +13,15 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from newsengine.models import Alert, Corroboration, Digest, Session, StoryStatus, Tier
+from newsengine.models import (
+    Alert,
+    Corroboration,
+    Digest,
+    Session,
+    SourceRef,
+    StoryStatus,
+    Tier,
+)
 from newsengine.taxonomy import EventType
 
 
@@ -60,6 +68,7 @@ class StoryView(_Out):
     alerted_tier: Tier | None = None
     first_seen_price: float | None = None
     article_count: int = 0
+    sources: list[SourceRef] = Field(default_factory=list)  # every link kept for the story
 
 
 class TickerDetail(TickerView):
@@ -78,6 +87,20 @@ class AlertPage(_Out):
 class StoryPage(_Out):
     items: list[StoryView]
     count: int
+
+
+class SessionPrice(_Out):
+    t: datetime  # provider timestamp
+    p: float
+    s: Session
+
+
+class PriceHistory(_Out):
+    """``GET /tickers/{s}/prices``: the engine's own price line, oldest first."""
+
+    symbol: str
+    points: list[SessionPrice]
+    truncated: bool = False  # older points in the asked range were left out
 
 
 class HealthStatus(BaseModel):

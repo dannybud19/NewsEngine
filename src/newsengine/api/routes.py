@@ -8,29 +8,33 @@
 | ``GET /state``       | every watched ticker with ``as_of``/``stale`` and its reference |
 | ``GET /tickers``     | same as ``/state``                                              |
 | ``GET /tickers/{s}`` | price, session label, top stories, why-line, last alert; 404    |
+| ``GET /tickers/{s}/prices`` | the engine's own price line, up to 72 h; ``since``; 404     |
 | ``GET /stories``     | ``Store.stories()``: scored stories, alerted or not             |
 | ``GET /alerts``      | ``Store.alerts(tiers=...)``; ``tier`` may repeat; ``after_seq``  |
 |                      | is the same cursor as the stream                                |
 | ``GET /digest``      | digest rows since ``since``, built on demand, never Claude      |
 | ``GET /digests/latest`` | the last delivered digest; 404 when none yet                 |
 
+``since`` without a time zone is read as UTC; a date outside 1970 to 2100 answers 422.
 ``/events`` lists the latest bus events (seq order), the same feed P8b streams over SSE.
 Reads never call a provider (D-04).
 """
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import AfterValidator
 
 from newsengine.alerts.presentation import present_direction
 from newsengine.api.schemas import (
     AlertPage,
     DigestView,
     HealthStatus,
+    PriceHistory,
     StoryPage,
     TickerDetail,
     TickerView,
@@ -41,6 +45,19 @@ from newsengine.models import BusEvent, Digest, Tier
 router = APIRouter()
 
 MAX_LIMIT = 1000
+EARLIEST, LATEST = datetime(1970, 1, 1, tzinfo=UTC), datetime(2100, 1, 1, tzinfo=UTC)
+
+
+def _utc(t: datetime) -> datetime:
+    """Every stored time is aware, and views subtract days from ``since``: a naive value or
+    one at the edge of the calendar would fail inside the store."""
+    t = t.replace(tzinfo=UTC) if t.utcoffset() is None else t
+    if not EARLIEST <= t <= LATEST:
+        raise ValueError("date must be between 1970 and 2100")
+    return t.astimezone(UTC)
+
+
+Since = Annotated[datetime, AfterValidator(_utc)]
 
 
 def _views(request: Request) -> Views:
@@ -80,11 +97,19 @@ async def ticker_detail(request: Request, symbol: str) -> TickerDetail:
     return detail
 
 
+@router.get("/tickers/{symbol}/prices", response_model=PriceHistory)
+async def ticker_prices(request: Request, symbol: str, since: Since | None = None) -> PriceHistory:
+    history = _views(request).price_history(symbol, since)
+    if history is None:
+        raise HTTPException(status_code=404, detail=f"unknown symbol {symbol!r}")
+    return history
+
+
 @router.get("/stories", response_model=StoryPage)
 async def stories(
     request: Request,
     ticker: str | None = None,
-    since: datetime | None = None,
+    since: Since | None = None,
     limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = 100,
 ) -> StoryPage:
     items = await _views(request).stories(ticker.upper() if ticker else None, since, limit)
@@ -94,7 +119,7 @@ async def stories(
 @router.get("/alerts", response_model=AlertPage)
 async def alerts(
     request: Request,
-    since: datetime | None = None,
+    since: Since | None = None,
     symbol: str | None = None,
     tier: Annotated[list[str] | None, Query()] = None,
     after_seq: int | None = None,
@@ -120,7 +145,7 @@ async def alerts(
 
 
 @router.get("/digest", response_model=DigestView)
-async def digest(request: Request, since: datetime | None = None) -> DigestView:
+async def digest(request: Request, since: Since | None = None) -> DigestView:
     return await _views(request).digest(since)
 
 

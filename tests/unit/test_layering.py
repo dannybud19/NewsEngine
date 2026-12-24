@@ -19,9 +19,11 @@ LAYERS: dict[str, int] = {
     "config": 0,
     "clock": 0,
     "logging": 0,
+    "wording": 0,  # the user-facing sentences; the SEC adapter needs them too
     # 1 persistence
     "store": 1,
     "localdb": 1,
+    "lock": 1,  # planned: one engine per state folder (council B13)
     # 2 ingestion kit
     "providers": 2,
     "recording": 2,
@@ -44,7 +46,8 @@ LAYERS: dict[str, int] = {
     # 6 entry points
     "cli": 6,
     "__main__": 6,
-    "api": 6,
+    "api": 6,  # api/ui included
+    "golive": 6,  # planned: doctor, setup, service, log rotation, menu bar (council W6)
     "feed": 6,
     "replay": 6,
 }
