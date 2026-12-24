@@ -29,7 +29,6 @@ function trouble() {
   if (store.noInternet()) return "nonet";
   return store.allStale() ? "stale" : "";
 }
-const TROUBLE = { offline: "engine offline", nonet: "no internet", stale: "prices are old" };
 
 /** @param {string} kind @param {boolean} notch @returns {[any[], any[]]} left and right of the camera */
 function ends(kind, notch) {
@@ -45,7 +44,8 @@ function ends(kind, notch) {
       return [["prices old"], [t.when(store.lastPriceAt(), now)]];
     case "missed": {
       const wrong = trouble();
-      const bang = wrong ? [h("b", { class: "bang", title: TROUBLE[wrong] }, "!"), sr(TROUBLE[wrong])] : [];
+      const what = wrong ? ends(wrong, notch).flat().join(" ") : ""; // "prices old 16:20"
+      const bang = wrong ? [h("b", { class: "bang", title: what }, "!"), sr(what)] : [];
       if (marks.length > 1) return [mark, [t.plural(marks.length, "alert"), ...bang]];
       const a = marks[0];
       const m = t.alertMove(a, store.clock.now());

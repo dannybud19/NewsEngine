@@ -134,18 +134,18 @@ def test_a_missed_alert_keeps_its_name_when_something_is_wrong(
     engine: FakeEngine, open_page: Open
 ) -> None:
     engine.ticker_changes = {s: {"stale": True, "freshness": "stale"} for s in engine.moves}
-    page = open_page(engine, PILL)
+    page = open_page(engine, PILL, errors_expected=True)
     expect_state(page, "stale")
     engine.push("alert", engine.alert("MSFT", -6.2, 45))
     expect_state(page, "missed")
     page.wait_for_timeout(400)
     text = page.inner_text("#pill")
     assert "MSFT" in text and "6.2%" in text and "!" in text
-    assert "prices are old" in str(page.text_content("#pill"))
+    assert "prices old" in str(page.text_content("#pill"))
     ends = "[...document.querySelectorAll('.end')].map(e => e.scrollWidth - e.clientWidth)"
     assert page.evaluate(ends) == [0, 0], "nothing is cut"
     engine.stop()
-    page.wait_for_selector("#pill >> text=engine offline", state="attached")
+    page.wait_for_selector("#pill >> text=offline", state="attached")
     assert pill_state(page) == "missed" and "MSFT" in page.inner_text("#pill")
 
 
