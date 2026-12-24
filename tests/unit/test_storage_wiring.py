@@ -207,7 +207,7 @@ async def test_snapshot_served_while_mongo_hangs(tmp_path: Path, release: bool) 
     async with LifespanManager(app, startup_timeout=1, shutdown_timeout=1):
         await asyncio.wait_for(entered.wait(), 1)
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://n"
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
         ) as c:
             rows = (await c.get("/state")).json()
             assert next(r["price"] for r in rows if r["symbol"] == "NVDA") == price

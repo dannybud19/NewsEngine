@@ -130,6 +130,11 @@ class EventBus:
         if sub in self._subs:
             self._subs.remove(sub)
 
+    def close_subscribers(self) -> None:
+        """Server shutdown: end every stream now. Readers drain what they have and stop."""
+        for sub in list(self._subs):
+            self.unsubscribe(sub)
+
     async def since(self, seq: int) -> list[BusEvent] | None:
         """Events after ``seq`` from the ring buffer, else from the log; ``None`` = gap, the
         client must resync (``GET /digest?since=``)."""

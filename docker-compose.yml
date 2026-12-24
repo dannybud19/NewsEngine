@@ -22,6 +22,7 @@ services:
         required: false
     environment:
       NE_API__HOST: 0.0.0.0  # inside the container only; see ports below [O-29]
+      NE_API__PORT: ${NE_API__PORT:-8787}  # the port the app listens on = the one published
     ports:
       - "127.0.0.1:${NE_API__PORT:-8787}:${NE_API__PORT:-8787}"
     volumes:

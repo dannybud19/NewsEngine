@@ -116,7 +116,9 @@ async def test_all_providers_down_state_still_served() -> None:
     market.down = True  # every provider, every host
     await clock.run_until(et(*D1, 11, 0))
     app = create_app(engine_settings(), engine=eng)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://n") as c:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as c:
         rows = (await c.get("/state")).json()
         detail = await c.get("/tickers/NVDA")
         health = (await c.get("/health")).json()
