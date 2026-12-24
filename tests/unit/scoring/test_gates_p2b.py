@@ -76,9 +76,6 @@ def test_a_better_cause_replaces_a_weaker_one_once() -> None:
     # a second story never takes its place, however good, and nor does the first one again
     for story, cause in (("ban", Cause.LIKELY), ("listicle", Cause.NONE)):
         assert gates.apply(step(story, cause, T0 + 12 * M), T0 + 12 * M).action == "drop"
-    # but the story that is there may be confirmed
-    res = gates.apply(step("fine", Cause.LIKELY, T0 + 15 * M), T0 + 15 * M)
-    assert res.action == "update" and res.cause_changed
 
 
 @pytest.mark.parametrize(

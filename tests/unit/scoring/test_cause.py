@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from types import SimpleNamespace
 
 import pytest
 
@@ -132,14 +131,17 @@ def test_a_news_row_keeps_its_own_words() -> None:
 
 @pytest.mark.parametrize(
     ("flags", "expected"),
-    [([], Cause.LIKELY), (["denial"], Cause.POSSIBLE), (["about_other"], Cause.POSSIBLE)],
+    [
+        ([], Cause.LIKELY),
+        (["denial"], Cause.POSSIBLE),
+        (["about_other"], Cause.POSSIBLE),
+        (["unsure"], Cause.POSSIBLE),
+    ],
 )
 def test_a_story_in_doubt_is_at_most_possible(flags: list[str], expected: Cause) -> None:
     s = story(E.EXEC_EXIT, outlets=BOTH)
-    view = SimpleNamespace(
-        event_type=s.event_type, corroboration=s.corroboration, last_seen=T0, flags=flags
-    )
-    assert grade(view) is expected
+    s.flags = flags
+    assert grade(s) is expected
 
 
 def test_a_listicle_does_not_hide_the_overnight_cause() -> None:

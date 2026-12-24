@@ -58,7 +58,6 @@ from newsengine.market.quiet import QuietHours
 from newsengine.models import (
     Alert,
     AlertKind,
-    Cause,
     Corroboration,
     Direction,
     IngestState,
@@ -113,7 +112,7 @@ class GateResult:
     deferred_update: bool = False
     group_join: bool = False
     story_attachment: bool = False
-    cause_changed: bool = False  # another story, or a better grade: write the reason again
+    cause_changed: bool = False  # another story is named now: write the reason again
 
 
 STORY_KEEP = timedelta(days=7)  # then a closed, delivered story alert is forgotten
@@ -929,17 +928,16 @@ class AlertGates:
     @staticmethod
     def _better_cause(row: Alert, c: AlertCandidate, now: datetime) -> bool:
         """A price step that named a weak cause, and now has a better one [O-81]: another
-        story once per alert, or the same story now confirmed. Never on a market-wide row."""
+        story, once per alert, never on a market-wide row. The same story getting confirmed is
+        no replacement: its words stay as they were pushed."""
         if (
             row.kind is AlertKind.MARKET_WIDE
             or row.ladder_level is None
-            or c.story_id is None
+            or c.story_id in (None, row.story_id)
             or now - row.created_at > CAUSE_WINDOW
             or not better(c.cause, row.cause)
         ):
             return False
-        if c.story_id == row.story_id:
-            return row.cause is Cause.POSSIBLE  # not one that Claude rejected
         return not any(x.startswith(_CAUSE_REPLACED) for x in row.gate_trace)
 
     @staticmethod
@@ -949,20 +947,21 @@ class AlertGates:
         """The same alert with another story: an update, never a push. Nothing in the dedupe
         key of a price step changes."""
         old = row.story_id
-        change: dict[str, Any] = {"corroboration": c.corroboration, "updated_at": now}
-        if c.story_id != old:
-            change |= {
+        # one copy: the model refuses the two news references changing one at a time
+        row = row.model_copy(
+            update={
                 "story_id": c.story_id,
+                "corroboration": c.corroboration,
                 "score": c.score,
+                "updated_at": now,
                 # measured from the news that was replaced
                 "move_since_news_pct": None,
                 "news_ref_price": None,
                 "news_ref_time": None,
-            }
-        # one copy: the two news references may only change together
-        row = row.model_copy(update=change, deep=True)
-        if c.story_id != old:
-            row.gate_trace.append(f"{_CAUSE_REPLACED}{old} by {c.story_id}")
+            },
+            deep=True,
+        )
+        row.gate_trace.append(f"{_CAUSE_REPLACED}{old} by {c.story_id}")
         return GateResult(
             "update",
             row,
