@@ -1687,6 +1687,10 @@ class _RowCandidate:
         return self.alert.corroboration
 
     @property
+    def price_stale(self) -> bool:
+        return self.alert.price_stale
+
+    @property
     def needs_summary(self) -> bool:
         return True
 

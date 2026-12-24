@@ -68,6 +68,11 @@ SESSION_WORD = {
 }
 
 
+def _shown(a: Alert) -> float | None:
+    """The move the digest shows: none for a row made on a dead price [O-84]."""
+    return None if a.price_stale else a.move_pct
+
+
 def _pct(move: float | None) -> str:
     return "" if move is None else f"{move:+.1f}%"
 
@@ -191,7 +196,7 @@ class DigestBuilder:
                     log.warning("digest.row_missing", alert_id=a.id)
             if best.story_id is not None and self.gates is not None:
                 level = max(
-                    (max(a.ladder_level or 0, self.gates.rung_of(a.move_pct)) for a in members),
+                    (max(a.ladder_level or 0, self.gates.rung_of(_shown(a))) for a in members),
                     default=0,
                 )
                 self.gates.mark_digested(best.story_id, level, now)
@@ -218,7 +223,7 @@ class DigestBuilder:
         for members in groups.values():
             best = max(
                 members,
-                key=lambda a: (TIER_RANK[a.tier], abs(a.move_pct or 0.0), a.updated_at),
+                key=lambda a: (TIER_RANK[a.tier], abs(_shown(a) or 0.0), a.updated_at),
             )
             story = await self.store.get_story(best.story_id) if best.story_id else None
             picked.append((best, members, story))
@@ -312,7 +317,7 @@ class DigestBuilder:
             alert_id=a.id,
             event_type=story.event_type if story is not None else None,
             tier=a.tier,
-            move_pct=a.move_pct,
+            move_pct=_shown(a),
             priority=a.priority,
         )
 

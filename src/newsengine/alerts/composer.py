@@ -49,6 +49,7 @@ from newsengine.summarise.base import (
 )
 from newsengine.summarise.fallback import HeadlineFallbackSummariser
 from newsengine.summarise.service import SummaryService
+from newsengine.wording import NO_LIVE_PRICE
 
 NO_CLEAR_NEWS_TEXT = "No clear news yet."
 SESSION_SHORT: dict[Session, str] = {
@@ -186,13 +187,16 @@ class AlertComposer:
     ) -> SummaryRequest:
         picked = to_summary_articles(articles, self.max_articles)
         story_id = candidate.story_id or (story.id if story else f"price:{candidate.ticker}")
+        # a dead price: no move, so Claude cannot write about one [O-84]
+        stale = bool(getattr(candidate, "price_stale", False))
+        move = state.move_day if state and state.move_day is not None else candidate.move_day
         ids = list(story.article_ids) if story and story.article_ids else [a.id for a in picked]
         return SummaryRequest(
             ticker=candidate.ticker,
             company=self.companies.get(candidate.ticker, candidate.ticker),
-            move_pct=state.move_day if state and state.move_day is not None else candidate.move_day,
+            move_pct=None if stale else move,
             from_price=state.ref_price if state else candidate.ref_price,
-            to_price=state.price if state else None,
+            to_price=state.price if state and not stale else None,
             window="today",
             session=state.session if state else Session.REGULAR,
             as_of=self.clock.now(),
@@ -265,6 +269,7 @@ class AlertComposer:
             price=state.price if state else None,
             session=session,
             extended=extended,
+            price_stale=bool(getattr(candidate, "price_stale", False)),
             direction=direction,
             window_start=getattr(candidate, "window_start", None),
             confidence=confidence,
@@ -337,6 +342,8 @@ class AlertComposer:
         head = (
             f"{tickers} {move} ({label}, vs {ref_day.day} {ref_day:%b} close {alert.ref_price:.2f})"
         )
+        if alert.price_stale:
+            head = f"{tickers} {NO_LIVE_PRICE} ({label})"
         if alert.kind is AlertKind.MARKET_WIDE:
             head = f"Market-wide: {head}"
         if alert.unconfirmed:

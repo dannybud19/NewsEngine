@@ -20,6 +20,8 @@ from typing import Any
 
 from rich.markup import escape
 
+from newsengine.wording import NO_LIVE_PRICE
+
 SESSION_TAG = {"regular": "REG", "pre": "PRE", "post": "POST", "closed": "CLSD"}
 ALERT_MARKER = {
     "alert": "[bold red]\\[alert][/]",
@@ -81,7 +83,7 @@ def _alert(event: str, a: dict[str, Any], tz: tzinfo | None) -> str:
     parts = [
         f"[dim]{when}[/]",
         f"[bold]{escape(tickers):<5}[/]",
-        _move(a.get("move_pct")),
+        f"[yellow]{NO_LIVE_PRICE}[/]" if a.get("price_stale") else _move(a.get("move_pct")),
         _session(a.get("session")),
         *tags,
         reason,
