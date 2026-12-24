@@ -152,3 +152,6 @@ Danny asked for an unattended audit, build, review and merge run ("you can judge
 | O-89 | UI | Plain ES modules with no build step, served by the engine at `/ui`: digest, terminal, pill. No outside requests, strict CSP |
 | O-90 | Daily run | LaunchAgent through `newsengine service install`, plus `doctor` and `setup`. Not Docker, not a Mac app. A native notch window waits for a session on Danny's Mac because it cannot be compiled or tested here |
 | O-91 | Not now | `ml` by default (measured: no gain), websockets, splitting the big files, removing recovery code, new company feeds, a Claude check before interrupts (D-13, ask Danny), a time zone that follows the Mac (D-17, D-25, ask Danny) |
+| O-92 | Wording | A move with no story at all keeps "No clear news yet." "No clear cause yet." is for moves that have only weak stories. Market-wide text starts with "Market-wide" |
+| O-93 | Golden file | The AMZN and MSFT rows of the golden replay take the O-80 wording. `cause` is filled on price steps with a story; news rows keep it empty. Price steps lead with the day's move |
+| O-94 | Late listing | News published just before a wake but listed after it counts as live news and may push |
