@@ -30,18 +30,20 @@ What each key does, daily use and troubleshooting: [README.md](../README.md).
 
 ## This run (24 Dec 2026, issue #28)
 
-Six audits, two council reports, then one package per area (O-80 to O-94).
+Six audits, two council reports, then one package per area (O-80 to O-98).
 
 | Package | What it brings | Pull request |
 |---|---|---|
 | P0 | Shared fields, exact sentences, 54 scenarios | #29, merged |
 | P4 | Clean stop, host check, port and folder lock, price history | #30, merged |
-| P5 | Rows in a local file when there is no Mongo address (O-88) | #31 |
-| P6 | Web UI: terminal, digest, pill (O-89) | #32 |
-| P3 | Catch-up after sleep (O-87) | #33 |
-| P1 | News judgement (O-83, O-86) | #34 |
-| P2 | Cause of a move, nothing vanishes, dead price (O-80 to O-85) | #36 |
-| P7 | `setup`, `doctor`, `service`, menu bar script, these pages (O-90) | #35 |
+| P5 | Rows in a local file when there is no Mongo address (O-88) | #31, merged |
+| P6 | Web UI: terminal, digest, pill (O-89) | #32, merged |
+| P3 | Catch-up after sleep (O-87) | #33, merged |
+| P1 | News judgement (O-83, O-86) | #34, merged |
+| P2 | Cause of a move, nothing vanishes, dead price (O-80 to O-85) | #36, merged |
+| P7 | `setup`, `doctor`, `service`, menu bar script, these pages (O-90) | #35, merged |
+| Final review | Real server through 12 pretend days (issue #28). Fixes in `run2/f1` (first start, wrong cause) and `run2/f2` (menu bar, pill, README) | open |
+| Second opinion | A Claude check before an interrupt, built and off (O-96) | #37, open |
 
 `gh api repos/dannybud19/NewsEngine/pulls` shows what is still open.
 
@@ -52,14 +54,14 @@ Six audits, two council reports, then one package per area (O-80 to O-94).
 | Is this MacBook open in front of him from 09:00 to 18:00? If the lid stays shut, almost everything becomes an evening digest | Hours stay as they are (D-17, D-25) |
 | Rows in a local file while there is no Mongo address? (D-11, O-88) | Yes, and Mongo wins whenever the address is set |
 | Should the hours follow the Mac's time zone, or cross midnight? | No. `make doctor` shows them in both zones |
-| A Claude check before an interrupt? (D-13) | Not built. Decide after two weeks of real alerts |
+| A Claude check before an interrupt? (D-13, O-96) | Off. Decide after two weeks of real alerts |
 | Which MacBook and macOS version? | Needed for the pill at the notch |
 
 ## Next
 
 1. The pill at the notch: one session on his Mac, because it cannot be built or seen anywhere else.
 2. After two weeks of real days: `newsengine replay` with his own labels, then tune the bars (D-14).
-3. Not now, and why: O-91. Rare faults: issue #27. Known limits: [PROGRESS.md](PROGRESS.md).
+3. Not now, and why: O-91. Rare faults: issue #27. Known limits: [README.md](../README.md), and in detail [PROGRESS.md](PROGRESS.md).
 
 ## If you continue this build
 

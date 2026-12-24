@@ -15,15 +15,19 @@ const OPEN_MS_STILL = 10000; // with reduced motion there is less to catch the e
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 
 // ------------------------------------------------------------------ what it says
-/** The one state to show, in order of importance. */
+/** The one state to show, in order of importance. A missed alert keeps its name whatever else
+ * is wrong; the trouble is then a "!" beside it. */
 function current() {
   if (state.layer === "digest") return "digest";
   if (state.popup && state.alerts.has(state.popup.id)) return "alert";
+  if (store.unread().marks.length) return "missed";
+  return trouble() || "rest";
+}
+
+function trouble() {
   if (state.conn === "offline") return "offline";
   if (store.noInternet()) return "nonet";
-  if (store.allStale()) return "stale";
-  if (store.unread().marks.length) return "missed";
-  return "rest";
+  return store.allStale() ? "stale" : "";
 }
 
 /** @param {string} kind @param {boolean} notch @returns {[any[], any[]]} left and right of the camera */
@@ -33,17 +37,20 @@ function ends(kind, notch) {
   const mark = marks.length ? [dot("unread"), sr(`${t.plural(marks.length, "unread alert")}.`)] : [];
   switch (kind) {
     case "offline":
-      return [[...mark, "offline"], [t.when(state.health?.now, now)]];
+      return [["offline"], [t.when(state.health?.now, now)]];
     case "nonet":
-      return [[...mark, "no internet"], [t.when(state.health?.network?.offline_since ?? now, now)]];
+      return [["no internet"], [t.when(state.health?.network?.offline_since ?? now, now)]];
     case "stale":
-      return [[...mark, "prices old"], [t.when(store.lastPriceAt(), now)]];
+      return [["prices old"], [t.when(store.lastPriceAt(), now)]];
     case "missed": {
-      if (marks.length > 1) return [mark, [t.plural(marks.length, "alert")]];
+      const wrong = trouble();
+      const what = wrong ? ends(wrong, notch).flat().join(" ") : ""; // "prices old 16:20"
+      const bang = wrong ? [h("b", { class: "bang", title: what }, "!"), sr(what)] : [];
+      if (marks.length > 1) return [mark, [t.plural(marks.length, "alert"), ...bang]];
       const a = marks[0];
       const m = t.alertMove(a, store.clock.now());
       const right = store.causeFound(a) ? "cause found" : m.value === null ? m.unit : move(m.value, t.upTo(a));
-      return [[...mark, h("b", {}, t.shortSymbols(a))], [right]];
+      return [[...mark, h("b", {}, t.shortSymbols(a))], [right, ...bang]];
     }
     default: {
       const hold = store.onHold();

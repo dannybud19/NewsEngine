@@ -20,6 +20,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 
 def port(env):
@@ -39,6 +40,10 @@ SEEN = Path(
 )
 FRESH = timedelta(minutes=2)  # the reason stands in the menu bar this long
 QUIET_ROWS = 5
+NO_CAUSE, NO_STORY = "No clear cause yet.", "No clear news yet."
+ENGINE_TEXT = re.compile(
+    r"Likely cause:|Possible cause \(|No clear (cause|news|catalyst)|Market-wide"
+)
 TEXT = "symbolize=false emojize=false"
 # straight to this computer, whatever proxy the Mac uses
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -71,19 +76,33 @@ def link(url):
 
 
 # ------------------------------------------------------------------ the move
-# The same rules as newsengine/wording.py; tests/unit/golive/test_menu_bar.py compares them.
+# The same rules as the page (api/ui/text.js); tests/unit/golive/test_menu_bar.py runs both.
 def pct(v):
     text = f"{v:+.1f}%"
     return "0.0%" if text in ("+0.0%", "-0.0%") else text
 
 
-def move(a):
-    """(the number to show, the whole text)."""
+def other_day(t, now):
+    """Not today any more, here or in New York."""
+    zones = [ZoneInfo("Europe/London"), ZoneInfo("America/New_York")]
+    return any(t.astimezone(z).date() != now.astimezone(z).date() for z in zones)
+
+
+def move(a, now=None):
+    """(the number to show, the whole text). "today" is said only on that day."""
+    value, text = day_move(a)
+    if now and not a.get("price_stale") and other_day(when(a["created_at"]), now):
+        text = text.replace("today's", "that day's").replace("today", "that day")
+    return value, text
+
+
+def day_move(a):
     if a.get("price_stale"):
         return None, "no live price"
     closed = a.get("reference_type") == "session_close"
     day = a.get("move_prev_close_pct") if closed else a.get("move_pct")
-    news = a.get("move_since_news_pct")
+    # a price step is about the move of the day, whatever the price did since the story
+    news = None if a.get("ladder_level") is not None else a.get("move_since_news_pct")
     if news is not None and (a.get("kind") == "early_move" or (day is not None and day * news < 0)):
         return news, f"{pct(news)} since the news" + ("" if day is None else f" ({pct(day)} today)")
     if closed and a.get("move_pct") is not None:
@@ -97,12 +116,39 @@ def name(a):
     return who[0] if len(who) == 1 else f"{who[0]} +{len(who) - 1}"
 
 
+def up_to(a):
+    """A group alert carries the largest move among its stocks."""
+    return "up to " if a.get("kind") == "market_wide" and move(a)[0] is not None else ""
+
+
+def said(a, item):
+    """The reason line, the same as on the page. ``item``: its digest row, if any. Two stories
+    joined in one row have the row's own sentence."""
+    text = clean(item.get("one_line")) if item.get("urls") else clean(a.get("reason"))
+    if a.get("cause") or ENGINE_TEXT.match(text):
+        return text or (NO_CAUSE if a.get("story_id") else NO_STORY)
+    status, step = a.get("reason_status"), a.get("ladder_level") is not None
+    if a.get("kind") == "market_wide":
+        who = a.get("members") or a.get("tickers") or []
+        names = " and ".join([", ".join(who[:-1]), who[-1]] if len(who) > 1 else who)
+        return f"Market-wide: {names} {'rose' if a.get('direction') == 'up' else 'fell'} together."
+    if status == "pending":
+        return "Looking for the cause."
+    if (a.get("story_id") and not step and text) or status == "summarised":
+        return text
+    if not a.get("story_id"):
+        return NO_STORY
+    if status == "no_catalyst" or not text:
+        return NO_CAUSE
+    return f"{NO_CAUSE} Latest headline: {text}"
+
+
 def badge(a):
     v = move(a)[0]
     if v is None:
         return name(a)
     arrow = "" if pct(v) == "0.0%" else "▲" if v > 0 else "▼"
-    return f"{name(a)} {arrow}{pct(v).lstrip('+-')}"
+    return f"{name(a)} {up_to(a)}{arrow}{pct(v).lstrip('+-')}"
 
 
 # ------------------------------------------------------------------ what was missed
@@ -140,10 +186,12 @@ def on_hold(health, state):
     return None
 
 
-def row(a, text, url, moved=None):
-    head = f"{when(a['created_at']).astimezone():%H:%M}  {name(a)}  {moved or move(a)[1]}"
-    print(f"{clean(head)} | {TEXT} font=Menlo href={BASE}/ui/")
-    print(f"{clean(text)} | {TEXT} length=90 size=12{link(url)}")
+def row(a, now, item):
+    at = f"{when(a['created_at']).astimezone():%H:%M}"
+    head = clean(f"{at} {name(a)} {up_to(a)}{move(a, now)[1]}")
+    print(f"{head} | {TEXT} font=Menlo href={BASE}/ui/")
+    url = a.get("url") or item.get("url")
+    print(f"{clean(said(a, item))} | {TEXT} length=90 size=12{link(url)}")
 
 
 def main():
@@ -175,7 +223,7 @@ def main():
         newest = marks[0]
         title = badge(newest)
         if newest["tier"] == "interrupt" and now - when(newest["created_at"]) < FRESH:
-            title += f"  {clean(newest.get('reason'))}"
+            title += f"  {said(newest, {})}"
         elif len(marks) > 1:
             title += f"  +{len(marks) - 1}"
         print(f"{clean(title)} | {TEXT} length=60")
@@ -187,17 +235,17 @@ def main():
     if sent:
         print("Alerts")
         for a in sent:
-            row(a, a.get("reason"), a.get("url"))
+            row(a, now, {})
         print("---")
     if held:
         print("Held back")
         for a, i in held:
-            row(a, i.get("one_line") or i.get("headline"), i.get("url"), i.get("move_text"))
+            row(a, now, i)
         print("---")
     if quiet:
         print("Quieter")
         for a, i in quiet[:QUIET_ROWS]:
-            row(a, i.get("one_line") or i.get("headline"), i.get("url"), i.get("move_text"))
+            row(a, now, i)
         if len(quiet) > QUIET_ROWS:
             print(f"and {len(quiet) - QUIET_ROWS} more | href={BASE}/ui/")
         print("---")

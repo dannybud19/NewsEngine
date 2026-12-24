@@ -16,6 +16,7 @@ from pathlib import Path
 EXCLUDE = (
     r"^(\.venv|\.git|\.mypy_cache|\.ruff_cache|\.pytest_cache|htmlcov|state|data|runs)/"
     r"|^\.secrets\.baseline$"
+    r"|^\.env$|^\.env\.(?!example$)"  # his own keys: git ignores these files
 )
 
 
@@ -24,6 +25,10 @@ def found(results: dict[str, list[dict[str, str]]]) -> set[tuple[str, str]]:
 
 
 def main() -> int:
+    listed = subprocess.run(["git", "ls-files", ".env", ".env.*"], capture_output=True, text=True)
+    if tracked := sorted(set(listed.stdout.split()) - {".env.example"}):
+        print(f"git holds {', '.join(tracked)}: take it out, and replace every key in it.")
+        return 1
     exe = Path(sys.executable).with_name("detect-secrets")
     out = subprocess.run(
         [str(exe), "scan", "--all-files", "--exclude-files", EXCLUDE],
