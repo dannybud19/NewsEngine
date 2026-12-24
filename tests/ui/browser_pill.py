@@ -145,7 +145,7 @@ def test_a_missed_alert_keeps_its_name_when_something_is_wrong(
     ends = "[...document.querySelectorAll('.end')].map(e => e.scrollWidth - e.clientWidth)"
     assert page.evaluate(ends) == [0, 0], "nothing is cut"
     engine.stop()
-    page.wait_for_function("document.querySelector('#pill').textContent.includes('offline')")
+    page.wait_for_selector("#pill >> text=engine offline", state="attached")
     assert pill_state(page) == "missed" and "MSFT" in page.inner_text("#pill")
 
 
