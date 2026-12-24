@@ -31,7 +31,7 @@ to end with one line too. The log is plain text on a terminal and JSON everywher
 ``app.log_json`` in config.toml (or ``NE_APP__LOG_JSON``) forces one of them.
 
 ``score-news`` runs the labelled headlines in ``tests/fixtures/news_judgement`` through the
-rules, and with ``--with-claude`` through the second opinion too: is it worth switching on? [O-95]
+rules, and with ``--with-claude`` through the second opinion too: is it worth switching on? [O-96]
 
 ``setup``, ``doctor`` and ``service`` (``newsengine.golive``, O-90) are the way to go live: ask
 for the keys and test them, say in plain words what is wrong, and keep the engine running on a

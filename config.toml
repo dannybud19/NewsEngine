@@ -148,7 +148,7 @@ estimate_input_tokens = 2000
 retry_attempts = 3
 retry_backoff_s = 0.5
 
-[second_opinion]       # O-95: a cheap Claude check of unclear news. Off: try `make score-news` first
+[second_opinion]       # O-96: a cheap Claude check of unclear news. Off: try `make score-news` first
 enabled = false
 model = "claude-haiku-5-5"
 deadline_s = 4.0       # an alert waits at most this long for the answer

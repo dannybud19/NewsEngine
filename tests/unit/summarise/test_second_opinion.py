@@ -1,9 +1,10 @@
-"""The second opinion on its own: what an answer may change, strict parsing, budget [O-95]."""
+"""The second opinion on its own: what an answer may change, strict parsing, budget [O-96]."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+from datetime import timedelta
 from typing import Any
 
 import anthropic
@@ -15,6 +16,7 @@ from newsengine.clock import FakeClock
 from newsengine.config import Settings
 from newsengine.localdb import LocalDB
 from newsengine.models import Article, BreakerState, Story
+from newsengine.scoring.score import judge
 from newsengine.summarise.base import Usage
 from newsengine.summarise.budget import BudgetGuard
 from newsengine.summarise.second_opinion import (
@@ -86,6 +88,43 @@ def test_an_answer_never_lowers_a_type_and_never_silences() -> None:
                         assert out.confidence >= c.confidence
                         if not (about and happened):  # talk raises nothing and clears nothing
                             assert out.event_type is t and out.doubts == c.doubts
+
+
+def test_no_answer_takes_a_story_out_of_the_digest(fake_clock: FakeClock) -> None:
+    """Every rules result x every answer x every earlier story, as the rules or Claude left it."""
+    cfg = Settings(_env_file=None)  # type: ignore[call-arg]
+    a = article(fake_clock)
+    now = fake_clock.now()
+
+    def judged(c: Classification, earlier: Story) -> tuple[bool, bool]:
+        flags = [*c.doubts, *(["claude_raised"] if c.raised else [])]
+        flags += ["claude_questioned"] if c.questioned else []
+        s = weak(fake_clock, a, event_type=c.event_type, confidence=c.confidence, flags=flags)
+        s.tier1_outlets_30m, s.weighted_outlets_30m = 2, 2.0
+        v = judge(s, cfg, [earlier, s])
+        return v.n >= cfg.scoring.digest_news or c.event_type is T.EARNINGS, v.critical
+
+    marks: list[list[str]] = [[], ["denial"], ["claude_raised"], ["claude_questioned"]]
+    answers = [
+        op(u.value, about=x, happened=y) for u in T for x in (True, False) for y in (True, False)
+    ]
+    for t in T:
+        for doubt in ({}, {"denial": True}):
+            c = cls(t.value, **doubt)
+            for before in T:
+                for mark in marks:
+                    old = weak(fake_clock, a, id="old", event_type=before, flags=mark)
+                    old.first_seen = old.last_seen = now - timedelta(days=2)
+                    by_rules = old.model_copy(
+                        update={
+                            "flags": [f for f in mark if f == "denial"],
+                            "event_type": T.OTHER if mark == ["claude_raised"] else before,
+                        }
+                    )
+                    shown, _ = judged(c, by_rules)
+                    assert judged(c, old)[0] >= shown
+                    for out in {apply_opinion(c, x) for x in answers}:
+                        assert judged(out, old)[0] >= shown, (c, out, before, mark)
 
 
 @pytest.mark.parametrize(

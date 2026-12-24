@@ -158,7 +158,7 @@ class Clusterer:
         self.clock = clock
         self.aliases = {k.upper(): list(v) for k, v in (aliases or {}).items()}
         self.executives = {k.upper(): list(v) for k, v in (executives or {}).items()}
-        self.refine = refine  # the second opinion, when it is on [O-95]
+        self.refine = refine  # the second opinion, when it is on [O-96]
         self._stories: dict[str, _Live] = {}
         self._by_ticker: dict[str, list[str]] = {}
         self._articles: dict[str, Article] = {}
@@ -271,7 +271,7 @@ class Clusterer:
         return sorted(found, key=self._headline_rank)
 
     async def reconsider(self, story_id: str) -> list[StoryUpdate]:
-        """A second opinion on the story has arrived [O-95]: take the better type, then join
+        """A second opinion on the story has arrived [O-96]: take the better type, then join
         the live story about the same event, so that two newsrooms can confirm each other."""
         lv = self._stories.get(story_id)
         if lv is None or lv.story.status is not StoryStatus.OPEN:

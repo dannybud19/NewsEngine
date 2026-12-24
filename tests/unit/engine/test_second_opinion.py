@@ -1,4 +1,4 @@
-"""The second opinion through the whole engine [D-13, O-95]: what it adds, what it may never do."""
+"""The second opinion through the whole engine [D-13, O-96]: what it adds, what it may never do."""
 
 from __future__ import annotations
 
@@ -168,13 +168,17 @@ async def test_a_restart_repeats_nothing(tmp_path: Path, answers: dict[str, Any]
     await r.eng.stop()
 
 
-async def test_a_wrong_raise_cannot_mute_later_real_news(tmp_path: Path) -> None:
-    """A type only Claude gave does not make the next day's real news a mere repeat."""
-    r = Run(tmp_path, FakeClaude({"tempers": GUIDANCE}))
+@pytest.mark.slow  # two simulated days
+@pytest.mark.parametrize("then", [GUIDANCE, NOTHING])
+async def test_a_wrong_raise_cannot_mute_later_real_news(tmp_path: Path, then: Any) -> None:
+    """A type only Claude gave does not make the next day's real news a mere repeat. If Claude
+    also doubts the real news, it is in the digest."""
+    r = Run(tmp_path, FakeClaude({"tempers": GUIDANCE, "revenue": then}))
     r.say(AT, MISSED[0])
     assert await r.until(AT + 30 * MIN) == []
     nxt = AT + timedelta(days=1, hours=1)
     r.say(nxt, "Apple cuts its revenue guidance", "Apple lowers its revenue forecast")
     got = await r.until(nxt + 10 * MIN)
-    assert [p["kind"] for p in got] == [AlertKind.CRITICAL_NEWS.value]
+    assert [p["kind"] for p in got] == [AlertKind.CRITICAL_NEWS.value] * (then is GUIDANCE)
+    assert any(a.created_at >= nxt for a in await r.rows())
     await r.eng.stop()

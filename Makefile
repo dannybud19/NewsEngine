@@ -98,7 +98,7 @@ compare-demo:
 		--labels tests/fixtures/labels/fixture-day.yaml --set price.trigger_pct=3
 
 # Is the second opinion worth switching on? Needs the Claude key, shows the cost and asks first.
-# Without a key it scores the rules alone [O-95]
+# Without a key it scores the rules alone [O-96]
 score-news:
 	@$(PY) -m newsengine score-news --with-claude
 

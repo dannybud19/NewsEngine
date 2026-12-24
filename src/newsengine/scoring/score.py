@@ -48,9 +48,15 @@ def in_doubt(story: Story) -> bool:
     return not DOUBT_FLAGS.isdisjoint(story.flags)
 
 
-def _shaky(story: Story) -> bool:
-    """In doubt, or judged by Claude alone: it may not mute a later story as its repeat."""
-    return in_doubt(story) or not {QUESTIONED_FLAG, RAISED_FLAG}.isdisjoint(story.flags)
+def _no_precedent(other: Story, story: Story) -> bool:
+    """Nothing was reported yet that ``story`` could repeat: the earlier one was in doubt
+    [O-83], or Claude questioned it or gave it its type, which must never mute what the rules
+    themselves see [O-96]."""
+    return (
+        (in_doubt(other) and not in_doubt(story))
+        or QUESTIONED_FLAG in other.flags
+        or (RAISED_FLAG in other.flags and RAISED_FLAG not in story.flags)
+    )
 
 
 def story_confidence(story: Story, min_tier1: int = 2) -> float:
@@ -84,8 +90,8 @@ def novelty(story: Story, history: Sequence[Story] = ()) -> float:
             continue
         if other.event_type is not story.event_type:
             continue
-        if _shaky(other) and not _shaky(story):
-            continue  # nothing was reported yet that this one could repeat
+        if _no_precedent(other, story):
+            continue
         gap = story.first_seen - other.first_seen
         if not timedelta(0) < gap <= FOLLOW_UP_LOOKBACK:
             continue
@@ -161,6 +167,8 @@ def judge(story: Story, cfg: Settings, history: Sequence[Story] = ()) -> NewsVer
     nov = novelty(story, history)
     tier1 = cfg.scoring.critical_min_tier1_outlets
     n = news_score(story, novelty_value=nov, velocity_k=cfg.scoring.velocity_k, min_tier1=tier1)
+    if RAISED_FLAG in story.flags and nov > 0:  # a better type may be a repeat, never silent
+        n = max(n, min(n / nov, cfg.scoring.digest_news))
     sure = not in_doubt(story)
     return NewsVerdict(
         n=n,

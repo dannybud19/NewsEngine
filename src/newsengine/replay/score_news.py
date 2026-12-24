@@ -1,4 +1,4 @@
-"""``newsengine score-news``: is the second opinion worth switching on? [D-13, O-95]
+"""``newsengine score-news``: is the second opinion worth switching on? [D-13, O-96]
 
 Every labelled headline runs the real way (relevance, clusterer, score) as if two major
 newsrooms carried it, first by the rules alone, then with Claude's answer where the engine

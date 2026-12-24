@@ -1,4 +1,4 @@
-"""``newsengine score-news`` with a stand-in client [O-95]."""
+"""``newsengine score-news`` with a stand-in client [O-96]."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Second opinion: one cheap Claude question about news the rules are unsure of [D-13, O-95].
+"""Second opinion: one cheap Claude question about news the rules are unsure of [D-13, O-96].
 
 Off unless ``[second_opinion] enabled = true``. Asked once per story version, and only when a
 major newsroom or a primary source carries the story and the rules

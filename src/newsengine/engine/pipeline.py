@@ -1225,7 +1225,7 @@ class Engine:
             if updates:
                 await self.evaluate(story.ticker, self.clock.now())
 
-    # ================================================================ second opinion [O-95]
+    # ================================================================ second opinion [O-96]
     def _ask_second_opinion(self, ticker: str, now: datetime) -> list[Ask]:
         """Ask Claude about this ticker's unclear stories. Returns the questions an interrupt
         at a flat price has to wait for; the others land in ``_on_second_opinion``."""

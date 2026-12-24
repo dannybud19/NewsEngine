@@ -311,7 +311,7 @@ class SummariserSettings(_Section):
 
 
 class SecondOpinionSettings(_Section):
-    """One cheap Claude question about unclear news (``summarise.second_opinion``) [O-95].
+    """One cheap Claude question about unclear news (``summarise.second_opinion``) [O-96].
     Its spend also counts towards ``summariser.monthly_budget_usd``."""
 
     enabled: bool = False  # Danny's decision [D-13]: run `make score-news` first
