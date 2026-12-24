@@ -1,8 +1,8 @@
 """What ``newsengine serve`` needs around uvicorn: the port taken before the engine starts,
 and a stop that does not wait for open pages [O-05, O-07].
 
-``bind_sockets`` takes the port up front: a second copy, or another program
-on the port, is reported before any provider is called or any database is opened.
+``bind_sockets`` takes the port up front: another program on it is reported before any
+provider is called or any database is opened.
 
 ``EngineServer`` ends the live streams itself on Ctrl-C and SIGTERM (an open ``/stream`` would
 otherwise keep uvicorn waiting for ever), and returns normally, so the process ends with exit
