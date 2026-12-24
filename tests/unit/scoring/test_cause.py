@@ -22,7 +22,9 @@ from newsengine.models import (
 )
 from newsengine.scoring.cause import NAMED_TYPES, NEVER_QUOTED, grade, quotable
 from newsengine.scoring.decide import Decider
+from newsengine.scoring.score import judge
 from newsengine.taxonomy import SPEC, EventType
+from tests.fakes.scenarios import settings
 from tests.fakes.stories import story
 from tests.unit.scoring.test_decide_news import T0
 
@@ -138,3 +140,19 @@ def test_a_story_in_doubt_is_at_most_possible(flags: list[str], expected: Cause)
         event_type=s.event_type, corroboration=s.corroboration, last_seen=T0, flags=flags
     )
     assert grade(view) is expected
+
+
+def test_a_listicle_does_not_hide_the_overnight_cause() -> None:
+    since = T0 - timedelta(hours=18)
+    miss = story(E.EARNINGS, outlets=BOTH, first_seen=since + M)
+    listicle, analyst = at(E.OPINION, 20), at(E.ANALYST, 20)
+    verdicts = {s.id: judge(s, settings()) for s in (miss, listicle, analyst)}
+
+    def choose(*stories: Story) -> Story | None:
+        return Decider.attached_story(
+            "NVDA", T0 + 30 * M, stories, heavy_since=since, verdicts=verdicts
+        )
+
+    assert choose(miss, listicle) is miss
+    assert choose(miss, analyst) is analyst  # a named event of the last hour still wins
+    assert choose(listicle) is listicle
