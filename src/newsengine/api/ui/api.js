@@ -1,0 +1,243 @@
+// @ts-check
+// Talks to the engine: REST for data, one event stream for news of a change, and a check that
+// the engine is really alive. The stream alone is not enough: after a restart it says nothing
+// about what was missed, so every (re)connect reads everything again.
+
+import { changed, clock, dayWindow, grow, set, state, useMarksFor } from "./store.js";
+import { symbols } from "./text.js";
+
+const EVENTS = "snapshot,ticker,alert,alert_updated,alert_deferred,digest,status";
+const NY_DAY = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York" });
+
+/** @param {string} path @param {number} [timeout] */
+async function get(path, timeout = 8000) {
+  const r = await fetch(path, { signal: AbortSignal.timeout(timeout) });
+  if (!r.ok) throw new Error(`${path}: ${r.status}`);
+  return r.json();
+}
+
+/** Answers can overtake each other. Only one asked later than what is on screen may replace it.
+ * @type {Record<string, { asked: number, used: number }>} */
+const turns = {};
+/** @param {string} what @returns {() => boolean} call it with the answer in hand */
+function turn(what) {
+  const seen = (turns[what] ??= { asked: 0, used: 0 });
+  const mine = ++seen.asked;
+  return () => {
+    if (mine < seen.used) return false;
+    seen.used = mine;
+    return true;
+  };
+}
+
+/** Several readings at once. One that fails leaves the old data on screen. */
+const all = (/** @type {Promise<void>[]} */ ...jobs) => Promise.allSettled(jobs);
+
+// ------------------------------------------------------------------ readings
+async function readHealth() {
+  const current = turn("health");
+  const health = await get("/health");
+  if (!current()) return;
+  clock.sample(health.now);
+  state.health = health;
+  useMarksFor(health);
+  changed();
+}
+
+async function readTickers() {
+  const current = turn("tickers");
+  const tickers = await get("/tickers");
+  if (!current()) return;
+  if (!tickers.some((/** @type {any} */ t) => t.symbol === state.sel)) {
+    state.sel = tickers[0]?.symbol ?? "";
+  }
+  set({ tickers });
+}
+
+/** Alerts that came over the stream, so a slower answer cannot drop them. @type {Map<string, any>} */
+const recent = new Map();
+
+const since = () => encodeURIComponent(new Date(dayWindow()).toISOString());
+
+async function readAlerts() {
+  const current = turn("alerts");
+  const asked = performance.now();
+  const from = since();
+  const [page, digest] = await Promise.all([
+    get(`/alerts?limit=1000&since=${from}`),
+    get(`/digest?since=${from}`),
+  ]);
+  if (!current()) return;
+  const alerts = new Map(page.items.map((/** @type {any} */ a) => [a.id, a]));
+  for (const [id, { alert, at }] of recent) {
+    if (at >= asked) alerts.set(id, alert);
+    else recent.delete(id);
+  }
+  set({ alerts, digest: digest.items });
+}
+
+/** @param {string} sym */
+async function readStock(sym) {
+  if (!sym) return;
+  const current = turn(`stock ${sym}`);
+  const [detail, stories] = await Promise.all([
+    get(`/tickers/${encodeURIComponent(sym)}`),
+    get(`/stories?limit=100&ticker=${encodeURIComponent(sym)}`),
+  ]);
+  if (!current()) return;
+  stories.items.sort(
+    (/** @type {any} */ a, /** @type {any} */ b) =>
+      Date.parse(b.first_seen) - Date.parse(a.first_seen) || (a.id < b.id ? -1 : 1),
+  );
+  state.detail[sym] = detail;
+  state.stories[sym] = stories.items;
+  changed();
+}
+
+/** Stocks whose whole line has to be read again: after a restart a replay is back at an earlier
+ * hour, and asking only for newer prices would keep the old line. @type {Set<string>} */
+const reread = new Set();
+
+/** The latest trading day only, and after the first time only what is new. @param {string} sym */
+async function readPrices(sym) {
+  const current = turn(`prices ${sym}`);
+  const have = reread.has(sym) ? [] : (state.prices[sym] ?? []);
+  const last = have.at(-1);
+  const query = last ? `?since=${encodeURIComponent(new Date(last.t).toISOString())}` : "";
+  const answer = await get(`/tickers/${encodeURIComponent(sym)}/prices${query}`);
+  if (!current()) return;
+  reread.delete(sym);
+  const points = answer.points.map((/** @type {any} */ p) => ({ t: Date.parse(p.t), p: p.p, s: p.s }));
+  const all = [...have.filter((p) => !points.length || p.t < points[0].t), ...points];
+  const today = all.length ? NY_DAY.format(all[all.length - 1].t) : "";
+  state.prices[sym] = all.filter((p) => NY_DAY.format(p.t) === today);
+  changed();
+}
+
+const symbolsNow = () => state.tickers.map((t) => t.symbol);
+
+async function readSlow() {
+  const jobs = [readAlerts()];
+  if (state.host === "terminal") {
+    jobs.push(readStock(state.sel), ...symbolsNow().map((s) => readPrices(s)));
+  }
+  await all(...jobs);
+}
+
+async function readEverything() {
+  await all(readHealth(), readTickers()); // the clock first: the other questions need a time
+  for (const s of symbolsNow()) reread.add(s);
+  await readSlow();
+  if (state.host === "terminal") {
+    await all(...symbolsNow().filter((s) => s !== state.sel).map(readStock));
+  }
+}
+
+/** @param {string} sym */
+export const loadStock = (sym) => all(readStock(sym), readPrices(sym));
+
+// ------------------------------------------------------------------ connection
+let opened = false; // the stream is open
+let healthy = true; // and the engine behind it is moving
+let errors = 0;
+/** @type {EventSource | null} */
+let source = null;
+/** @type {(text: string) => void} */
+let announce = () => {};
+
+function showConnection() {
+  const was = state.conn;
+  const conn = opened && healthy ? "live" : errors >= 2 || !healthy ? "offline" : was;
+  if (conn === was) return;
+  set({ conn });
+  if (was === "offline" && conn === "live") announce("back");
+}
+
+/** @param {any} a */
+async function alertCame(a, /** @type {boolean} */ isNew) {
+  recent.set(a.id, { alert: a, at: performance.now() });
+  state.alerts.set(a.id, a);
+  changed();
+  if (isNew) {
+    await all(readHealth()); // what time is it for the engine, right now
+    grow(a);
+  }
+  const mine = state.host === "pill" ? symbols(a).slice(0, 1) : symbols(a);
+  await all(readAlerts(), ...mine.flatMap((s) => [readStock(s)]));
+}
+
+function connect() {
+  source?.close();
+  const es = new EventSource(`/stream?types=${EVENTS}`);
+  source = es;
+  es.onopen = () => {
+    opened = true;
+    healthy = true;
+    errors = 0;
+    showConnection();
+    void readEverything();
+  };
+  es.onerror = () => {
+    opened = false;
+    errors += 1;
+    showConnection();
+    // The browser gives up for good on some answers. Start again ourselves.
+    if (es.readyState === EventSource.CLOSED) setTimeout(connect, 3000);
+  };
+  /** @param {string} type @param {(data: any) => void} fn */
+  const on = (type, fn) =>
+    es.addEventListener(type, (e) => fn(JSON.parse(/** @type {MessageEvent} */ (e).data)));
+  on("snapshot", (d) => set({ tickers: d.tickers }));
+  on("ticker", (t) => {
+    set({ tickers: state.tickers.map((old) => (old.symbol === t.symbol ? t : old)) });
+    const line = state.prices[t.symbol];
+    const at = Date.parse(t.as_of);
+    if (line?.length && at > line[line.length - 1].t) line.push({ t: at, p: t.price, s: t.session });
+  });
+  on("alert", (a) => void alertCame(a, true));
+  on("alert_updated", (a) => void alertCame(a, false));
+  on("alert_deferred", (a) => void alertCame(a, false));
+  on("digest", () => void all(readAlerts()));
+  on("status", () => void all(readHealth(), readTickers()));
+  on("resync", () => void readEverything());
+}
+
+/** The stream's own keep-alive is invisible to the page, so ask the engine if it still beats. */
+async function checkAlive() {
+  if (!opened) return;
+  let ok = true;
+  try {
+    await get("/healthz", 5000);
+  } catch {
+    ok = false;
+  }
+  if (!opened || ok === healthy) return;
+  healthy = ok;
+  showConnection();
+  if (ok) void readEverything();
+}
+
+/** Repeat on the engine's clock, so a fast replay moves on screen too.
+ * @param {number} every @param {() => Promise<unknown>} job */
+function repeat(every, job) {
+  const next = async () => {
+    const paused = state.host === "terminal" && document.hidden;
+    if (!paused && opened) await job();
+    setTimeout(next, Math.max(2500, every / clock.rate));
+  };
+  // Soon after opening, because the second reading of the clock tells how fast it runs.
+  setTimeout(next, 2500);
+}
+
+/** @param {{ host: "terminal" | "pill", say: (text: string) => void }} options */
+export function start({ host, say }) {
+  state.host = host;
+  announce = say;
+  connect();
+  setTimeout(() => state.health || set({ slow: true }), 3000);
+  repeat(30_000, () => all(checkAlive(), readHealth(), readTickers()));
+  repeat(60_000, readSlow);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && opened) void readEverything();
+  });
+}
