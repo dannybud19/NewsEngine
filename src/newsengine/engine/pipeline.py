@@ -112,6 +112,13 @@ from newsengine.store.memory import InMemoryStore
 from newsengine.store.snapshot import SNAPSHOT_FILE, Snapshot
 from newsengine.summarise.base import Summariser
 from newsengine.summarise.service import SummaryService, build_summary_service
+from newsengine.wording import (
+    CLOSE_NOT_CONFIRMED,
+    NO_LIVE_PRICE,
+    NO_PRICE_YET,
+    STEP_HELD,
+    on_hold_text,
+)
 
 log = get_logger(__name__)
 
@@ -599,6 +606,25 @@ class Engine:
             signed = [lvl if d == "up" else -lvl for d, (lvl, _) in sorted(dirs.items())[::-1]]
             out[sym] = signed[0] if len(signed) == 1 else signed
         return out
+
+    def _price_alerts(self, now: datetime) -> dict[str, Any]:
+        """For /health: which stocks cannot make a price alert now, and why. The rules live in
+        the Decider and the gates; without this a hold looks like a quiet day."""
+        why: dict[str, str] = {}
+        news_waits = False
+        for sym in self.symbols:
+            st = self.book.state(sym, now)
+            news_waits |= st.price is None or st.ref_price is None
+            if st.price is None:
+                why[sym] = NO_PRICE_YET
+            elif st.ref_price is None or st.ref_provisional:
+                why[sym] = CLOSE_NOT_CONFIRMED
+            elif st.freshness is Freshness.DEAD:
+                why[sym] = NO_LIVE_PRICE
+            elif self.gates.standing.get(sym):
+                why[sym] = STEP_HELD
+        text = on_hold_text(list(why.values()), news_waits=news_waits)
+        return {"on_hold": bool(why), "why": text, "tickers": why}
 
     def _floor_unknown_arms(self) -> None:
         """Alerts made before Mongo history is read must not reuse a stored alert's key.
@@ -1599,6 +1625,7 @@ class Engine:
             "store": self._store_status(store_ok),
             # Price-only steps waiting for Mongo history, as the signed ladder level.
             "held_moves": self._held_moves(),
+            "price_alerts": self._price_alerts(now),
             "embedder": self.clusterer.embedder.name,
             "summariser": {
                 "enabled": svc.primary is not None and svc.disabled_reason is None,

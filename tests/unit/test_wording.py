@@ -18,11 +18,15 @@ from newsengine.taxonomy import (
     event_type_for_8k_item,
 )
 from newsengine.wording import (
+    CLOSE_NOT_CONFIRMED,
+    NO_LIVE_PRICE,
+    NO_PRICE_YET,
     cause_text,
     eight_k_headline,
     eight_k_text,
     market_wide_text,
     move_text,
+    on_hold_text,
     pct,
     shown_direction,
     stale_price_text,
@@ -157,3 +161,13 @@ def test_plain_words_only() -> None:
     ]
     for text in said:
         assert "\u2014" not in text and "because" not in text.lower(), text
+
+
+def test_on_hold_text() -> None:
+    assert on_hold_text([]) is None
+    assert on_hold_text([CLOSE_NOT_CONFIRMED] * 5) == (
+        "Price alerts on hold: previous close not confirmed yet. News alerts still work."
+    )
+    assert on_hold_text([NO_LIVE_PRICE, NO_PRICE_YET], news_waits=True) == (
+        "Price alerts on hold: no live price; no price yet. News alerts also need a first price."
+    )
