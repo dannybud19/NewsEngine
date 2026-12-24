@@ -67,6 +67,7 @@ class AlertCandidate:
     direction: Direction | None = None
     observed_at: datetime | None = None  # provider time of the poll; one poll = one value
     ref_provisional: bool = False  # O-50: price-only alerts wait for a dated close
+    price_stale: bool = False  # the price is dead: a news row, no percentage shown [O-84]
     event_type: str | None = None  # story event type, for quiet_hours_breakthrough [O-01]
     second_source_confirms: bool = False  # split guard release [O-32]
     is_backfill: bool = False  # backfilled data never interrupts (ARCH 3.2 step 5)

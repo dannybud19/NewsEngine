@@ -23,14 +23,17 @@ from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from typing import Protocol
 
+from newsengine.alerts.presentation import lead_text
 from newsengine.clock import Clock
 from newsengine.models import (
     Alert,
     AlertKind,
     Article,
+    Cause,
     Confidence,
     Corroboration,
     Direction,
+    ReasonStatus,
     ReferenceType,
     Session,
     SourceRef,
@@ -39,6 +42,7 @@ from newsengine.models import (
     ny_date,
     sha1_hex,
 )
+from newsengine.scoring.cause import grade, quotable
 from newsengine.store.base import Store
 from newsengine.summarise.base import (
     MAX_ARTICLES,
@@ -49,6 +53,7 @@ from newsengine.summarise.base import (
 )
 from newsengine.summarise.fallback import HeadlineFallbackSummariser
 from newsengine.summarise.service import SummaryService
+from newsengine.wording import cause_text
 
 NO_CLEAR_NEWS_TEXT = "No clear news yet."
 SESSION_SHORT: dict[Session, str] = {
@@ -152,6 +157,26 @@ def to_summary_articles(
     )
 
 
+def name_cause(alert: Alert, story: Story, now: datetime) -> None:
+    """Grade the story of a price step and put the grade in front of the reason [O-80].
+
+    Call it once after the reason slot was filled with a headline or a Claude sentence. Only
+    rows of the price ladder are about a move that needs a cause; in a news row the news is
+    the event itself and keeps its own words. The story stays attached whatever its grade."""
+    if alert.ladder_level is None:
+        return
+    text: str | None = alert.reason
+    alert.cause = grade(story)
+    if alert.reason_status is ReasonStatus.NO_CATALYST:  # Claude read it and found nothing
+        alert.cause, text = Cause.NONE, None
+    elif not quotable(story):
+        text = None
+    if text is None:  # no links either: beside a move a link reads like a cause
+        alert.url, alert.sources = None, []
+    age = now - alert.created_at
+    alert.reason = cause_text(alert.cause, text, outlets=len(story.outlets), age=age)
+
+
 class AlertComposer:
     def __init__(
         self,
@@ -186,13 +211,16 @@ class AlertComposer:
     ) -> SummaryRequest:
         picked = to_summary_articles(articles, self.max_articles)
         story_id = candidate.story_id or (story.id if story else f"price:{candidate.ticker}")
+        # a dead price: no move, so Claude cannot write about one [O-84]
+        stale = bool(getattr(candidate, "price_stale", False))
+        move = state.move_day if state and state.move_day is not None else candidate.move_day
         ids = list(story.article_ids) if story and story.article_ids else [a.id for a in picked]
         return SummaryRequest(
             ticker=candidate.ticker,
             company=self.companies.get(candidate.ticker, candidate.ticker),
-            move_pct=state.move_day if state and state.move_day is not None else candidate.move_day,
+            move_pct=None if stale else move,
             from_price=state.ref_price if state else candidate.ref_price,
-            to_price=state.price if state else None,
+            to_price=state.price if state and not stale else None,
             window="today",
             session=state.session if state else Session.REGULAR,
             as_of=self.clock.now(),
@@ -265,6 +293,7 @@ class AlertComposer:
             price=state.price if state else None,
             session=session,
             extended=extended,
+            price_stale=bool(getattr(candidate, "price_stale", False)),
             direction=direction,
             window_start=getattr(candidate, "window_start", None),
             confidence=confidence,
@@ -331,12 +360,15 @@ class AlertComposer:
         """One line, numbers from the alert fields only, e.g.
         ``NVDA -5.2% (regular, vs 24 Dec close 136.10): <reason>``."""
         tickers = "+".join(alert.tickers)
-        move = "n/a" if alert.move_pct is None else f"{alert.move_pct:+.1f}%"
+        day = "n/a" if alert.move_pct is None else f"{alert.move_pct:+.1f}%"
+        move = lead_text(alert) or day
         ref_day = ny_date(alert.ref_time) if alert.ref_time else alert.session_day
         label = SESSION_SHORT[alert.session]
         head = (
             f"{tickers} {move} ({label}, vs {ref_day.day} {ref_day:%b} close {alert.ref_price:.2f})"
         )
+        if alert.price_stale:
+            head = f"{tickers} {move} ({label})"
         if alert.kind is AlertKind.MARKET_WIDE:
             head = f"Market-wide: {head}"
         if alert.unconfirmed:

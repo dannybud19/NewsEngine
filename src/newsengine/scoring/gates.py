@@ -234,6 +234,14 @@ class _Group:
     members: list[str]
 
 
+def _seen_move(x: Alert | AlertCandidate) -> float | None:
+    """The move Danny was shown. None while the price is dead: the stored number is the last
+    known one, so it is no ladder step he has seen and no new move either [O-84]."""
+    if x.price_stale:
+        return None
+    return x.move_pct if isinstance(x, Alert) else x.move_day
+
+
 def _floor_minute(t: datetime) -> datetime:
     return t.replace(second=0, microsecond=0)
 
@@ -937,7 +945,12 @@ class AlertGates:
             and row.session_day == c.session_day
             and row.ref_price != c.ref_price
         )
-        if c.move_day and (fallback or abs(c.move_day) > abs(row.move_pct or 0.0)):
+        # a dead price never replaces a number; the first live one replaces a dead one [O-84]
+        if (
+            c.move_day
+            and not c.price_stale
+            and (fallback or row.price_stale or abs(c.move_day) > abs(row.move_pct or 0.0))
+        ):
             # Capture the observation before commit fires the new rung. A
             # deferred row's original key and timestamp can predate a re-arm.
             ladder = self._lad(c.ticker)
@@ -968,6 +981,7 @@ class AlertGates:
                     "session": c.session,
                     "extended": c.extended,
                     "confidence": c.confidence,
+                    "price_stale": False,
                     # Within a reference the original crossing remains the
                     # dedupe key and the step recovered by a restart.
                     "direction": direction_of(c.move_day) if new_reference else row.direction,
@@ -998,8 +1012,8 @@ class AlertGates:
             return True
         return (
             self.breakthrough_pct is not None
-            and c.move_day is not None
-            and abs(c.move_day) >= self.breakthrough_pct
+            and (move := _seen_move(c)) is not None
+            and abs(move) >= self.breakthrough_pct
         )
 
     def _story_gate(self, c: AlertCandidate, now: datetime, trace: list[str]) -> GateResult | None:
@@ -1017,7 +1031,7 @@ class AlertGates:
             # first step after the 04:00 ET reset, ARCH 10.3 seam). A move that has climbed
             # above it pushes, even at the first poll inside the window (O-63 replaces the
             # O-62 "max(digested, current step)" baseline).
-            lvl = self.rung_of(c.move_day)
+            lvl = self.rung_of(_seen_move(c))
             if st.baseline is None:
                 st.baseline = max(st.digested_level or 0, self.first_rung)
             new_condition = (
@@ -1152,6 +1166,7 @@ class AlertGates:
             price=c.price,
             session=c.session,
             extended=c.extended,
+            price_stale=c.price_stale,
             direction=c.direction,
             window_start=c.window_start,
             confidence=c.confidence,
@@ -1297,7 +1312,7 @@ class AlertGates:
             st.alert_id = alert.id
         if alert.tier is Tier.INTERRUPT:
             st.max_ladder = max(
-                st.max_ladder, alert.ladder_level or 0, self.rung_of(alert.move_pct)
+                st.max_ladder, alert.ladder_level or 0, self.rung_of(_seen_move(alert))
             )
         self.story_alerts[alert.id] = alert
 
@@ -1314,16 +1329,16 @@ class AlertGates:
                 st.alert_id = alert.id
             if alert.tier is Tier.INTERRUPT:
                 st.max_ladder = max(
-                    st.max_ladder, alert.ladder_level or 0, self.rung_of(alert.move_pct)
+                    st.max_ladder, alert.ladder_level or 0, self.rung_of(_seen_move(alert))
                 )
                 if st.digested_at is not None:
-                    st.baseline = max(st.baseline or 0, self.rung_of(alert.move_pct))
+                    st.baseline = max(st.baseline or 0, self.rung_of(_seen_move(alert)))
             at = alert.delivered.get(DIGEST_DELIVERED)
             if at is not None and (st.digested_at is None or at > st.digested_at):
                 # rebuild: the digest builder stamped this row, so the carry-over rule
                 # survives a restart [O-41, O-63]
                 st.digested_at = at
-                st.digested_level = max(alert.ladder_level or 0, self.rung_of(alert.move_pct))
+                st.digested_level = max(alert.ladder_level or 0, self.rung_of(_seen_move(alert)))
                 st.baseline = None
             if alert.deferred and alert.tier is Tier.DIGEST_PRIORITY:
                 until = self.quiet.next_work_start(alert.created_at)

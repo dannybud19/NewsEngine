@@ -5,9 +5,10 @@ from collections.abc import Iterable
 from datetime import datetime
 
 from newsengine.config import Settings
-from newsengine.models import Alert, AlertKind, Direction, Tier
+from newsengine.models import Alert, AlertKind, Direction, ReferenceType, Tier
 from newsengine.scoring.candidates import direction_of, level_int
 from newsengine.scoring.gates import OBSERVATION_CROSSING, original_peer_arms
+from newsengine.wording import NO_LIVE_PRICE, leads_with_news, move_text
 
 
 def _displayed_crossing(row: Alert, first: int) -> tuple[int, datetime, bool]:
@@ -65,6 +66,23 @@ def present_group(group: Alert, delivered: Iterable[Alert], cfg: Settings) -> Al
     prefix = group_label(len(group.members), len(members))
     reason = f"{prefix}: {', '.join(members)} {group.direction.value}."
     return group.model_copy(update={"tickers": members, "members": members, "reason": reason})
+
+
+def lead_text(a: Alert) -> str | None:
+    """The move in words when ``move_pct`` alone would mislead: the reaction since the news
+    first, or no number on a dead price [O-84]. None: show ``move_pct``.
+
+    A price step is about the day's move, so it always leads with that one. Presentation
+    only: ``Alert.direction`` is in the dedupe key and stays as it is."""
+    if a.price_stale:
+        return NO_LIVE_PRICE
+    day = a.move_pct
+    if a.reference_type is ReferenceType.SESSION_CLOSE:  # "today" is against the day before
+        day = a.move_prev_close_pct
+    early = a.kind is AlertKind.EARLY_MOVE
+    if a.ladder_level is None and leads_with_news(day, a.move_since_news_pct, early_move=early):
+        return move_text(day, a.move_since_news_pct, early_move=early)
+    return None
 
 
 def group_label(total: int, shown: int) -> str:
