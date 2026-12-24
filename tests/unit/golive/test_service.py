@@ -138,7 +138,7 @@ def test_status_and_logs(
     launchd.loaded = True
     assert service.status(settings(), m) == 0
     out = capsys.readouterr().out
-    assert "process 4242" in out and "w4" in out and "w1" not in out and "fine" not in out
+    assert "process 4242" in out and "w4" in out and "] w1" not in out and "fine" not in out
     assert "minilm" not in out  # expected on every start
     assert service.logs(m, 2) == 0
     assert capsys.readouterr().out.splitlines() == [

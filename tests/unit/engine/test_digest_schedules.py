@@ -190,7 +190,7 @@ async def test_capped_deal_step_stays_visible(tmp_path, price):
         await poll_group(engine, clock, {**flat, "NVDA": 104.5}, 3)
         wake = await engine.build_digest("wake")
         assert [row[1] for row in await pushes(engine)] == ["early_move"]
-        [deal] = [i for i in wake.items if i.url]
+        [deal] = [i for i in wake.items if i.tier == "digest_priority"]
         assert (deal.headline, deal.url) == ("Consortium to buy Nvidia", "https://reuters.com/1504")
         assert deal.move_pct == pytest.approx(4.5)
 
