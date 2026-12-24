@@ -16,9 +16,9 @@ The retention tiers of D-12 apply either way. This page is the how-to for Danny'
 - A damaged file is renamed to `rows.sqlite3.damaged-1` and a new one is started with every row
   that could still be read. The log says `store.file_set_aside`. One bad row is just skipped.
   A damaged `state/local.sqlite3` is renamed in the same way, with or without Mongo.
-- Size: about 100 MB after 90 days at 300 articles a day (simulated), then about 20 MB a month, because
-  links, headlines and one-line summaries are kept for good (D-12). It is safe to delete the
-  file while the engine is stopped; you lose the history in it.
+- Size: about 100 MB after 90 days at 300 articles a day (simulated), then about 20 MB a month,
+  because links, headlines and one-line summaries are kept for good (D-12). It is safe to
+  delete the file while the engine is stopped; you lose the history in it.
 - `/health` says which store is in use: `local_file`, `mongo`, `mongo_degraded` or `memory`.
 
 ## How it fits together
@@ -40,7 +40,8 @@ The retention tiers of D-12 apply either way. This page is the how-to for Danny'
 | `mongo` | empty | refuses to start, with a message |
 
 `python -m newsengine check-config` prints `"store": "mongo"` or `"memory"` so you can see
-which one you will get ("memory" there means "no Mongo", so the local file too). The URI itself is never printed or logged.
+which one you will get ("memory" there means "no Mongo", so the local file too). The URI itself
+is never printed or logged.
 
 ## Users and roles
 

@@ -317,7 +317,7 @@ async def test_tiers_apply_to_the_file(tmp_path: Path) -> None:
     for n, age in enumerate(TIER_AGES.values(), 1):
         clock.advance((NOW + age + timedelta(days=1) - clock.now()).total_seconds())
         await RetentionJob(s, clock, symbols=["NVDA"]).run()
-        assert await s.flush()
+        await s.close()
         s = await opened(s.file.path)  # the next step works on what a restart read back
         assert {a.tier for a in s._articles.values()} == {n}
         assert {x.tier for x in s._stories.values()} == {n}
