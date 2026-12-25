@@ -108,7 +108,8 @@ make notch
 
 This builds a small app in `~/Applications` with Apple's command line tools (macOS 12 or newer) and
 starts it now and at every login. Right-click the pill to hide it for an hour or to quit.
-`make notch-off` removes it. After an update or another port, run `make notch` again.
+macOS may tell you once that a background item was added: that is this app. `make notch-off` removes
+it, also when you cannot see the pill. After an update or another port, run `make notch` again.
 
 > **It has never run on a Mac.** If the build fails, it prints the first errors: send those lines
 > to Claude. Nothing else on your Mac changes then.
@@ -117,8 +118,10 @@ starts it now and at every login. Right-click the pill to hide it for an hour or
   is there afterwards.
 - **It can be seen when you share your screen.** We found no supported way for an app to notice
   that. Hide it first.
-- On a monitor, and on a MacBook Pro that has Apple's own Dynamic Island, it floats just below the
-  menu bar.
+- It covers a little of the menu bar on both sides of the camera, more while it shows a missed
+  alert. You cannot click a menu bar icon under it: hide the pill for that.
+- It stays on the MacBook's own screen. With the lid shut it moves to your monitor. There, and on a
+  MacBook Pro that has Apple's own Dynamic Island, it floats just below the menu bar.
 
 **A second opinion from Claude** (optional, off). The news rules are careful: on 72 headlines
 written for this test (not real news), 9 in 10 of their alerts were right, but they missed about 6 in 10 big events. Those
