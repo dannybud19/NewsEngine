@@ -44,8 +44,9 @@ from newsengine.store.memory import InMemoryStore
 UI_DIR = Path(__file__).parent / "ui"
 ALLOWED_HOSTS = ("127.0.0.1", "localhost", "[::1]")  # any port; never add test names here
 UI_POLICY = (
-    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-    "img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
+    "connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'none'"
 )
 
 

@@ -225,8 +225,8 @@ def test_digest_shows_what_was_pushed_and_held_back(engine: FakeEngine, open_pag
     assert "AAPL +2" in lead and "up to -4.3% +1 more" in lead, "pushed before held back"
     open_alerts(page)
     text = " ".join(page.inner_text("#alerts-list").split())
-    order = ["Market-wide", "3 of your 5 fell together", "+5.5%", "since today's close",
-             "Possible cause", "Microsoft results beat", "held back", "AMZN",
+    order = ["Market-wide", "3 of your 5 fell together", "+5.5%", "Possible cause",
+             "Microsoft results beat", "since today's close", "held back", "AMZN",
              "quieter"]  # fmt: skip
     at = [text.index(part) for part in order]
     assert at == sorted(at), text

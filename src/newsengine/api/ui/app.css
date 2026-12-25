@@ -273,7 +273,7 @@ stop.down { stop-color: var(--down); }
 #alerts-list .open .dot { align-self: start; margin-top: 7px; }
 #alerts-list .open:focus-visible { outline-offset: -2px; }
 #alerts-list .at { color: var(--ink3); }
-#alerts-list .head { display: grid; grid-template-columns: 64px auto 1fr; gap: 0 8px; }
+#alerts-list .head { display: grid; grid-template-columns: 64px auto; justify-content: start; gap: 0 8px; }
 #alerts-list .say { font-size: 14px; }
 #alerts-list .grade { line-height: 20px; }
 #alerts-list .grade b { font-weight: 400; color: var(--ink2); }

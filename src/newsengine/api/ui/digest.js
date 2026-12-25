@@ -104,15 +104,16 @@ function card(row, part) {
  * @param {store.Row} row @param {Part} part */
 function tabRow(row, part) {
   const r = read(row, part);
+  // The names behind "+2", unless the sentence has them.
+  const names = r.syms.length > 1 && !r.syms.every((s) => r.w.text.includes(s)) ? t.list(r.syms) : "";
   return line(
     r,
     h("span", { class: "at" }, r.at),
     h("span", { class: "head" }, r.unread ? sr("Unread. ") : null, h("b", { class: "sym" }, r.syms.length > 1 ? t.shortSymbols({ tickers: r.syms }) : r.name),
-      r.m.value === null ? null : move(r.m.value, r.a ? t.upTo(r.a) : ""),
-      r.unit ? h("span", { class: "unit" }, r.unit) : null),
+      r.m.value === null ? null : move(r.m.value, r.a ? t.upTo(r.a) : "")),
     h("span", { class: "grade" }, h("b", {}, r.w.grade)),
     sentence(r, "cut") ?? h("span", { class: "say" }),
-    h("span", { class: "basis" }, facts(r.basis)),
+    h("span", { class: "basis" }, facts([r.unit, names, ...r.basis])),
   );
 }
 

@@ -122,7 +122,7 @@ def test_one_day(demo: Demo, open_page: Open) -> None:
     open_alerts(page)
     page.wait_for_timeout(500)
     shot("demo-1740-digest")
-    rows = page.locator(".row .head").all_inner_texts()
+    rows = page.locator(".row").all_inner_texts()
     assert any("AAPL" in r and "GOOGL" in r and "MSFT" in r for r in rows)
     assert any("NVDA" in r for r in rows) and any("AMZN" in r for r in rows)
     assert len(rows) == 3, "no separate GOOGL or MSFT price row"
