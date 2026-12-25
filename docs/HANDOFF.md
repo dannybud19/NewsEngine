@@ -1,6 +1,6 @@
 # Handoff: where things stand
 
-Updated 24 Dec 2026. This page is the current truth; how it got here is in
+Updated 25 Dec 2026. This page is the current truth; how it got here is in
 [PROGRESS.md](PROGRESS.md), and why is in [DECISIONS.md](DECISIONS.md) (later rows win).
 
 ## In short
@@ -44,6 +44,8 @@ Six audits, two council reports, then one package per area (O-80 to O-98).
 | P7 | `setup`, `doctor`, `service`, menu bar script, these pages (O-90) | #35, merged |
 | Final review | Real server through 12 pretend days, three rounds (issue #28). First start at any hour, alert decisions part 2, weekend news, menu bar, pill, README | #38 to #42, merged |
 | Second opinion | A Claude check of unclear news, built and **off** (O-96) | #37, merged |
+| Notch window | The pill at the camera, `make notch` (O-90) | #43 |
+| Page v2 | The look of [DESIGN.md](DESIGN.md), the reason first, light and dark (O-99) | #44 |
 
 Last checks on the merged code: `make check` 4,769 passed, 44 skipped (they need a real MongoDB or
 MiniLM; earlier that day 43 of them passed against both); slow tests 1,116 passed, 3 known failures (scenarios 12, 44,

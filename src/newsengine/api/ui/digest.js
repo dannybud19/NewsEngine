@@ -107,7 +107,7 @@ function card(row, part) {
 function tabRow(row, part) {
   const r = read(row, part);
   // The names behind "+2", unless the sentence has them.
-  const names = r.syms.length > 1 && !r.syms.every((s) => r.w.text.includes(s)) ? t.list(r.syms) : "";
+  const names = r.syms.length > 1 && !r.syms.every((/** @type {string} */ s) => r.w.text.includes(s)) ? t.list(r.syms) : "";
   return line(
     r,
     h("span", { class: "at" }, r.at),

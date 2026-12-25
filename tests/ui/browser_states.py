@@ -244,4 +244,4 @@ def test_the_chart_of_an_earlier_day_ends_with_it(engine: FakeEngine, open_page:
     )
     assert gap < 10
     text = str(page.text_content("#plot"))
-    assert "last close" not in text and "close before" in text
+    assert "last close" not in text and "prev. close" in text

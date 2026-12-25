@@ -107,7 +107,7 @@ function drawing(m, /** @type {any} */ tick) {
   // Prices of another day say which one.
   const lineDay = t.nyDay(m.lastT);
   const earlier = lineDay !== t.nyDay(store.clock.now());
-  const refName = earlier ? "close before" : "last close"; // there has been another one since
+  const refName = earlier ? "prev. close" : "last close"; // there has been another one since
   if (earlier) {
     parts.push(svg("text", { class: "day", x: m.edge, y: TOP - 10 }, `Prices from ${lineDay}`));
   }

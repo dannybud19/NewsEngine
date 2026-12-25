@@ -901,11 +901,11 @@ FastAPI app built by `create_app(settings, clock, store, engine=None)`. Bound to
 | Method and path | Returns | Notes |
 |---|---|---|
 | `GET /healthz` | 200 / 503 | liveness: heartbeat ran within 3 x tick and supervisor alive. Provider trouble does NOT make it 503 |
-| `GET /health` | `HealthStatus` | version, uptime, last wake gap, per provider (breaker, active, last ok, quota used/left, sticky), per ticker freshness, store mode (`mongo`, `mongo_degraded`, `memory`), outbox depth, Claude calls/spend today |
-| `GET /state` | `list[TickerView]` | always 200 with data and `as_of`, `stale`, `age_s`, `provider`, `session`, `move_day_pct`, `ref_price`, `ref_time`, `ref_source` (a stale reference is visible) |
+| `GET /health` | `HealthStatus` | version, uptime, last wake gap, per provider (breaker, active, last ok, quota used/left, sticky), per ticker freshness, store mode (`mongo`, `mongo_degraded`, `memory`), outbox depth, Claude calls/spend today, `next_session_change` [O-99] |
+| `GET /state` | `list[TickerView]` | always 200 with data and `as_of`, `stale`, `age_s`, `provider`, `session`, `move_day_pct`, `ref_price`, `ref_time`, `ref_source` (a stale reference is visible). A price of an earlier day keeps that day's move and close [O-99] |
 | `GET /tickers/{sym}` | `TickerDetail` | plus latest why-line, top 3 stories, last alert |
 | `GET /stories?ticker=&since=&limit=` | `Page[StoryView]` | `Store.stories()`; scored stories including ones that did not alert (threshold debugging) |
-| `GET /alerts?since=&symbol=&tier=&after_seq=&limit=` | `Page[Alert]` | `Store.alerts(tiers=...)`; `tier` may repeat; cursor = `seq`, same key as the stream |
+| `GET /alerts?since=&symbol=&tier=&after_seq=&limit=` | `Page[AlertView]` | an `Alert` plus `reason_text` and `outlet_count` [O-99]. `Store.alerts(tiers=...)`; `tier` may repeat; cursor = `seq`, same key as the stream |
 | `GET /digest?since=` | `Digest` | built on demand from stored DIGEST_PRIORITY and DIGEST Alert rows (never calls Claude; uses stored summaries) |
 | `GET /digests/latest` | `Digest` | last delivered digest |
 | `GET /stream` | SSE | `Last-Event-ID` header, `types=` filter, `limit=` test hook |
