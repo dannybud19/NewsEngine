@@ -1,5 +1,5 @@
 // @ts-check
-// The notch window's side of pill.html. main.swift runs this before the page's own scripts;
+// The notch window's side of pill.html. Notch.swift runs this before the page's own scripts;
 // a normal browser never sees it.
 (() => {
   // @ts-ignore: only there inside the window
@@ -20,6 +20,12 @@
       size(w, h) {
         document.documentElement.style.setProperty("--notch-w", `${w}px`);
         document.documentElement.style.setProperty("--notch-h", `${h}px`);
+      },
+      /** The pointer came or left: WebKit does not say so in a window without the keyboard.
+       * @param {boolean} on */
+      hover(on) {
+        const kind = on ? "pointerenter" : "pointerleave";
+        document.querySelector(".shape")?.dispatchEvent(new PointerEvent(kind));
       },
       /** A click somewhere else. The window never has the keyboard, so Esc cannot close it. */
       outside() {

@@ -72,6 +72,25 @@ def test_the_window_always_knows_the_visible_shape(engine: FakeEngine, notch: An
     assert pill_state(page) == "alert"
 
 
+def test_the_window_says_where_the_pointer_is(engine: FakeEngine, notch: Any) -> None:
+    """WebKit ignores mouse moves in a window without the keyboard, so `:hover` stays as the last
+    click left it. Here the real pointer stays on the pill to imitate that."""
+    page = notch()
+    page.mouse.move(WINDOW[0] / 2, 10)
+    page.evaluate("neNotch.hover(false)")
+    engine.push("alert", engine.alert("AMZN", -4.5, 0.1))
+    expect_state(page, "alert")
+    page.evaluate("neNotch.hover(true)")
+    page.wait_for_timeout(8000)
+    assert pill_state(page) == "alert", "held while the pointer is on it"
+    page.evaluate("neNotch.hover(false)")
+    expect_state(page, "missed", 8000)
+
+    engine.push("alert", engine.alert("NVDA", -5, 0.1))
+    expect_state(page, "alert")
+    expect_state(page, "missed", 9000)  # a stuck `:hover` does not hold the next one
+
+
 def test_the_terminal_opens_in_the_browser_not_here(engine: FakeEngine, notch: Any) -> None:
     page = notch()
     story = engine.story("AMZN", "Amazon Web Services outage", 1)

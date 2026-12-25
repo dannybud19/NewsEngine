@@ -56,7 +56,6 @@ final class Notch: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
     var hiddenUntil = Date.distantPast
     var filmIsOn = false
     var inside = false  // the pointer is on the shape
-    var lastPointer = NSPoint.zero
     var pointerTimer: Timer?
     var kept: [Any] = []  // the mouse monitors and the activity, for as long as the app runs
 
@@ -267,24 +266,15 @@ final class Notch: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
     // MARK: pointer
 
     /// Clicks reach the page only while the pointer is on the shape. The page also learns about
-    /// the pointer from here, because WebKit follows it by itself in the active window only.
+    /// the pointer from here: WebKit ignores mouse moves in a window without the keyboard
+    /// (WebFrame.cpp, passMouseMovedEventToScrollbars), also the ones an app sends itself.
     @objc func followPointer() {
-        let now = NSEvent.mouseLocation
-        let on = panel.isVisible && NSMouseInRect(now, onScreen(shape, in: panel.frame), false)
-        if on != inside || (on && now != lastPointer) {
-            lastPointer = now
-            let spot = NSPoint(x: now.x - panel.frame.minX, y: now.y - panel.frame.minY)
-            if let move = NSEvent.mouseEvent(
-                with: .mouseMoved, location: spot, modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
-                context: nil, eventNumber: 0, clickCount: 0, pressure: 0)
-            {
-                web.mouseMoved(with: move)
-            }
-        }
+        let area = onScreen(shape, in: panel.frame)
+        let on = panel.isVisible && NSMouseInRect(NSEvent.mouseLocation, area, false)
         guard on != inside else { return }
         inside = on
         panel.ignoresMouseEvents = !on
+        run("neNotch.hover(\(on))")
         // On the shape the monitor can miss the way out, so look 10 times a second until then.
         pointerTimer?.invalidate()
         pointerTimer = nil
