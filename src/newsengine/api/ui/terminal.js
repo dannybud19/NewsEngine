@@ -25,7 +25,8 @@ export function drawHeader() {
       ? [
           h("span", { class: "session" }, h("b", {}, t.SESSION[session] ?? ""),
             Date.parse(next) > now && until && !store.isReplay() ? [` ${until} `, clock(next)] : null),
-          h("span", { class: "now", title: `${t.nyTime(now)} in New York` }, num(t.time(now)), " UK"),
+          h("span", { class: "clock", title: `${t.nyTime(now)} in New York` },
+            store.isEarlier(state.tickers[0]) ? `${t.weekday(now)} ` : null, num(t.time(now)), " UK"),
           store.isReplay() ? h("span", { class: "chip" }, `Replay ${t.day(now)}`) : null,
         ]
       : state.slow
@@ -43,28 +44,24 @@ export function drawHeader() {
 const shortName = (name) =>
   t.tidy(name).replace(/,?\s+(Corporation|Corp\.?|Inc\.?|Ltd\.?|plc)$/i, "").replace(/\.com$/i, "");
 
-/** The alert a stock's reason comes from: the newest one of today that names it. @param {string} sym */
-function alertOf(sym) {
-  const now = store.clock.now();
-  return [...state.alerts.values()]
-    .filter((a) => a.tier !== "ambient" && t.symbols(a).includes(sym) && !t.otherDay(a.created_at, now))
-    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
-}
+/** The alert a stock's reason comes from: the newest one that names it, from the day of the
+ * prices on screen. @param {any} k */
+const alertOf = (k) => store.alertsOfDay(k, k.symbol)[0];
 /** The newest story, but never a listicle, a price comment or an insider form [O-80].
  * @param {string} sym */
 const companyNews = (sym) => store.newsFor(sym).find((s) => !t.NEVER_QUOTED.includes(s.event_type));
 
 /** One quiet line under a small chart. The sentence of the stock on screen stands beside it
- * in full, so here only its grade is said. @param {any} k @param {number} now */
-function note(k, now) {
+ * in full, so here only its grade is said. @param {any} k */
+function note(k) {
   if (k.price === null) return "No price yet";
   if (k.stale) return ["old, ", clock(k.as_of)];
-  const a = alertOf(k.symbol);
+  const a = alertOf(k);
   if (a) {
     const w = toldWith(a);
     // Said once: the same sentence under every stock of a group would read as several events.
     const text = k.symbol === state.sel || a.kind === "market_wide" ? "" : w.text;
-    return [h("b", {}, w.grade), ...(text ? [sep(), h("bdi", { class: "told" }, text)] : [" at ", num(t.time(a.created_at))])];
+    return [h("b", {}, w.grade), ...(text ? [sep(), h("bdi", { class: "told" }, text)] : [" at ", clock(a.created_at)])];
   }
   const s = companyNews(k.symbol);
   if (!s) return store.newsFor(k.symbol).length ? "Only minor news" : "No news in 24 hours";
@@ -73,7 +70,6 @@ function note(k, now) {
 }
 
 export function drawWatchlist() {
-  const now = store.clock.now();
   update(
     byId("watchlist"),
     state.tickers.map((k) => {
@@ -95,7 +91,7 @@ export function drawWatchlist() {
           h("span", { class: "co" }, shortName(k.company)),
           h("span", { class: "mv" }, move(k.move_day_pct)),
           spark(k.symbol, "watch"),
-          h("span", { class: "note" }, note(k, now)),
+          h("span", { class: "note" }, note(k)),
         ),
       );
     }),
@@ -150,16 +146,25 @@ const onChart = (a) => {
     at <= axisEnd(line, store.ticker(state.sel));
 };
 
-/** "All five are under 1%", when that is so. */
+/** "All five are under 1%", when that is so. With prices of an earlier day it says which. */
 function calm() {
   const all = state.tickers;
   if (all.length < 2 || all.some((k) => k.stale || typeof k.move_day_pct !== "number")) return "";
   const top = [...all].sort((a, b) => Math.abs(b.move_day_pct) - Math.abs(a.move_day_pct))[0];
+  const then = store.isEarlier(top) ? t.nyWeekday(top.as_of) : "";
+  if (then && all.some((k) => store.priceDay(k) !== store.priceDay(top))) return "";
   if (Math.abs(top.move_day_pct) >= 1) {
-    return [`The largest move is ${top.symbol} `, num(t.pct(top.move_day_pct))];
+    return [`The largest move ${then ? `on ${then} was` : "is"} ${top.symbol} `, num(t.pct(top.move_day_pct))];
   }
-  const n = ["", "", "both", "three", "four", "five", "six", "seven", "eight", "nine"][all.length] ?? all.length;
-  return all.length === 2 ? "Both are under 1%" : `All ${n} are under 1%`;
+  const who = all.length === 2 ? "Both" : `All ${t.inWords(all.length)}`;
+  return then ? `${who} were under 1% on ${then}` : `${who} are under 1%`;
+}
+
+/** "No alerts today.", or of the day the prices are from. @param {any} k */
+function noAlert(k) {
+  const day = store.isEarlier(k) ? `on ${t.nyWeekday(k.as_of)}` : "today";
+  if (!store.knowsDay(k)) return k.session === "closed" ? "Market closed." : t.T.noAlert;
+  return store.alertsOfDay(k).length ? `No alert for ${shortName(k.company)} ${day}.` : `No alerts ${day}.`;
 }
 
 /** @param {any} k @param {number} now */
@@ -171,16 +176,19 @@ function drawWhy(k, now) {
     return;
   }
   // The alert in the list is newer than the copy inside the detail answer.
-  const a = d.last_alert && (state.alerts.get(d.last_alert.id) ?? d.last_alert);
-  const byAlert = a && (d.why_source === "alert" || a.reason_status === "pending");
-  box.dataset.kind = byAlert ? "alert" : "quiet";
-  if (!byAlert) {
+  const last = d.last_alert && (state.alerts.get(d.last_alert.id) ?? d.last_alert);
+  const byAlert = last && (d.why_source === "alert" || last.reason_status === "pending");
+  // The engine names an alert for 24 hours. While its prices still stand here on a Sunday, so
+  // does their reason.
+  const a = byAlert ? last : store.isEarlier(k) ? alertOf(k) : null;
+  box.dataset.kind = a ? "alert" : "quiet";
+  if (!a) {
     // Its news stands in the list below and is not said twice.
     const minor = store.newsFor(k.symbol).length > 0 && !companyNews(k.symbol);
     update(
       box,
       h("p", { class: "grade" }, calm()),
-      h("p", { class: "reason soft" }, alertCount() ? `No alert for ${shortName(k.company)} today.` : t.T.noAlert),
+      h("p", { class: "reason soft" }, noAlert(k)),
       minor ? h("p", { class: "latest" }, t.T.onlyMinor) : null,
     );
     return;
@@ -193,7 +201,7 @@ function drawWhy(k, now) {
   const m = t.alertMove(a, now);
   const drift = !group && !a.price_stale && typeof a.move_prev_close_pct === "number" && typeof k.move_day_pct === "number";
   const was =
-    drift && !t.otherDay(a.created_at, now) && Math.abs(a.move_prev_close_pct - k.move_day_pct) >= 1
+    drift && store.sameDay(a, k) && Math.abs(a.move_prev_close_pct - k.move_day_pct) >= 1
       ? ["was ", num(t.pct(a.move_prev_close_pct)), " at ", num(t.time(a.created_at))]
       : null;
   const elsewhere = t.otherDay(a.created_at, now) ? "" : t.company(t.symbols(a), state.tickers);
@@ -209,7 +217,7 @@ function drawWhy(k, now) {
         [
           w.basis,
           w.claude ? "written by Claude" : "",
-          onChart(a) ? null : h("span", {}, "alert ", clock(a.created_at)),
+          onChart(a) && !t.otherDay(a.created_at, now) ? null : h("span", {}, "alert ", clock(a.created_at)),
           a.tier === "interrupt" ? "" : "kept for the digest",
         ],
         true,
@@ -222,9 +230,9 @@ function drawWhy(k, now) {
       "p",
       { class: "facts" },
       facts([
-        own === null ? null : h("span", {}, h("span", { class: "sym" }, k.symbol), " ", move(own), " at ", num(t.time(a.created_at))),
+        own === null ? null : h("span", {}, h("span", { class: "sym" }, k.symbol), " ", move(own), " at ", clock(a.created_at)),
         group && t.symbols(a).length && !t.symbols(a).every((s) => said.includes(s)) ? t.list(t.symbols(a)) : null,
-        !group && m.value !== null && m.unit !== "today"
+        !group && m.value !== null && m.unit !== "today" && !(m.unit === "that day" && store.sameDay(a, k))
           ? h("span", {}, move(m.value), ` ${[m.unit, m.rest].filter(Boolean).join(" ")}`)
           : null,
         m.value === null ? [m.unit, m.rest].filter(Boolean).join(", ") : null,

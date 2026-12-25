@@ -71,8 +71,12 @@ function drawing(m, /** @type {any} */ tick) {
       const to = j < line.length ? x(line[j].t) : x(m.lastT);
       parts.push(svg("rect", { class: "band", x: from, y: TOP, width: Math.max(0, to - from), height: bottom - TOP }));
       if (to - from > 120) {
+        // The lowest place where its name touches neither the line nor the close.
+        const taken = [y(m.ref), ...line.slice(i, j).map((p) => y(p.p))];
+        let at = bottom - 12;
+        while (at > TOP + 40 && taken.some((v) => v > at - 16 && v < at + 6)) at -= 8;
         const name = { pre: "Pre-market", post: "After hours" }[line[i].s] ?? "Closed";
-        parts.push(svg("text", { class: "band-name", x: from + (from < m.edge ? m.edge : 12), y: bottom - 12 }, name));
+        parts.push(svg("text", { class: "band-name", x: from + (from < m.edge ? m.edge : 12), y: at }, name));
       }
     }
     i = j;
@@ -107,10 +111,11 @@ function drawing(m, /** @type {any} */ tick) {
   // Prices of another day say which one.
   const lineDay = t.nyDay(m.lastT);
   const earlier = lineDay !== t.nyDay(store.clock.now());
-  const refName = earlier ? "prev. close" : "last close"; // there has been another one since
-  if (earlier) {
-    parts.push(svg("text", { class: "day", x: m.edge, y: TOP - 10 }, `Prices from ${lineDay}`));
-  }
+  const refDay = t.nyWeekday(tick?.ref_time).slice(0, 3);
+  // There has been another close since, so it goes by its own day.
+  const refName = !earlier ? "last close" : refDay ? `${refDay} close` : "prev. close";
+  // The date stands where a date does: at the end of the time axis, on the margin of the panel.
+  if (earlier) parts.push(svg("text", { class: "day", x: m.width - m.edge, y: bottom + LANE + 20, "text-anchor": "end" }, lineDay));
 
   // The last close, then the day itself.
   const ys = line.map((p) => y(p.p));
@@ -119,8 +124,8 @@ function drawing(m, /** @type {any} */ tick) {
   if (tick?.ref_price) {
     parts.push(svg("line", { class: "close", x1: 0, x2: w, y1: refY, y2: refY }));
     if (near) {
-      const above = ys[0] >= refY; // on the side the line does not start on
-      parts.push(svg("text", { class: "ref-in", x: m.edge, y: refY + (above ? -9 : 18) },
+      const { px, above } = clearPlace(m, refY);
+      parts.push(svg("text", { class: "ref-in", x: px, y: refY + (above ? -9 : 18) },
         svg("tspan", {}, `${refName} `), svg("tspan", { class: "num" }, t.price(m.ref))));
     } else {
       parts.push(svg("text", { class: "axis ref", x: w + 12, y: refY + 4 }, t.price(m.ref)));
@@ -165,6 +170,26 @@ function drawing(m, /** @type {any} */ tick) {
     svg("text", { class: "last", x: w + 12, y: lastY + 4 }, t.price(last)),
   );
   return svg("svg", { width: m.width, height: m.height, "aria-hidden": "true", focusable: "false" }, parts);
+}
+
+/** The first place from the left, above or below the close, where the line leaves room for the
+ * name of the close. @param {ReturnType<typeof layout>} m @param {number} refY */
+function clearPlace(m, refY) {
+  const WIDE = 112;
+  const dots = m.line.map((p) => [m.x(p.t), m.y(p.p) - refY]);
+  let best = { px: m.edge, above: true, hits: Infinity };
+  for (let px = m.edge; px < m.w - WIDE - 40; px += 24) {
+    for (const above of [true, false]) {
+      const [from, to] = above ? [-24, -4] : [4, 24];
+      const hits = dots.filter(([x, y], i) => {
+        const [x0, y0] = dots[i - 1] ?? [x, y];
+        return x > px - 4 && x0 < px + WIDE && Math.max(y, y0) > from && Math.min(y, y0) < to;
+      }).length;
+      if (hits < best.hits) best = { px, above, hits };
+      if (!hits) return best;
+    }
+  }
+  return best;
 }
 
 /** Market hours and the rest, each piece with the point where the next one starts.

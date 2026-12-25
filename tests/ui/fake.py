@@ -26,7 +26,7 @@ from newsengine.api.schemas import (
     TickerDetail,
     TickerView,
 )
-from newsengine.models import Alert, DigestItem, PairedDigestItem
+from newsengine.models import Alert, DigestItem, PairedDigestItem, Session
 
 NAMES = {
     "NVDA": "NVIDIA Corporation",
@@ -293,6 +293,31 @@ class FakeEngine:
                    event_type="product")  # fmt: skip
         self.story("AAPL", "Why Apple stock could double, according to one analyst", 210,
                    outlets=["fool"], event_type="opinion")  # fmt: skip
+
+    def weekend(self) -> None:
+        """Turn the day into last Friday, whole and with after-hours, and look at it on Saturday
+        at 11:20. Call it on a new engine, before ``busy_day`` or ``quiet_day``."""
+        while self.now.weekday() != 4:
+            self.now -= timedelta(days=1)
+
+    def to_saturday(self) -> None:
+        friday, lines = self.now, {s: self.prices(s) for s in NAMES}
+        for sym, line in lines.items():
+            rng, last, off = random.Random(sym), line.points[-1], 0.0
+            for i in range(1, 280):
+                off = off * 0.97 + rng.gauss(0, 0.0004)
+                p = round(last.p * (1 + off * (1 - i / 279)), 2)
+                line.points.append(SessionPrice(t=self.at(i - 1), p=p, s=Session.REGULAR))
+            for i in range(280, 516, 5):  # 21:00 to 00:55, sparser
+                line.points.append(SessionPrice(t=self.at(i - 1), p=last.p, s=Session.POST))
+        self.prices = lines.__getitem__  # type: ignore[method-assign]
+        thursday = (friday - timedelta(days=1)).replace(hour=21, minute=0)
+        self.now = (friday + timedelta(days=1)).replace(hour=11, minute=20)
+        closed = {"session": "closed", "session_label": "closed", "ref_time": thursday,
+                  "as_of": lines["AMZN"].points[-1].t}  # fmt: skip
+        self.ticker_changes = {s: closed for s in NAMES}
+        monday = (self.now + timedelta(days=2)).replace(hour=9, minute=0)
+        self.health_changes = {"next_session_change": monday.isoformat()}
 
     def health(self) -> dict[str, Any]:
         base = {

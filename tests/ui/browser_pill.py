@@ -181,7 +181,8 @@ def test_a_group_names_its_stocks(engine: FakeEngine, open_page: Open) -> None:
     page.keyboard.press("Escape")
     expect_state(page, "missed")
     page.wait_for_timeout(400)
-    assert "up to -4.3%" in page.inner_text("#pill")
+    assert "up to -4.3%" in " ".join(page.inner_text("#pill").split())
+    assert page.get_attribute("#pill .move", "title") == "up to -4.3%"
     ends = "[...document.querySelectorAll('.end')].map(e => e.scrollWidth - e.clientWidth)"
     assert page.evaluate(ends) == [0, 0], "nothing is cut"
 

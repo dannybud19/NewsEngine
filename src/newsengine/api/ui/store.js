@@ -1,7 +1,7 @@
 // @ts-check
 // The one place that holds state, and the one place for every value worked out from it.
 
-import { causeRank, day, nyDay, otherDay, symbols, weekday } from "./text.js";
+import { causeRank, day, nyDay, symbols, weekday } from "./text.js";
 
 /** @typedef {any} Alert */
 
@@ -328,13 +328,30 @@ export const lastPriceAt = () =>
   Math.max(...state.tickers.map((t) => (t.as_of ? Date.parse(t.as_of) : 0)), 0);
 export const ticker = (/** @type {string} */ sym) => state.tickers.find((t) => t.symbol === sym);
 
-/** The day's move of an alert's stock right now. Null for a group, for an alert of another day,
- * and without a live price or a running engine: then only the alert's own number is known.
- * @param {Alert} a */
+/** The trading day a stock's price is from. On a weekend that is Friday, and its move, its line
+ * and its alerts belong together. @param {any} k */
+export const priceDay = (k) => nyDay(k?.as_of ?? clock.now());
+/** The prices are of an earlier day than today. @param {any} k */
+export const isEarlier = (k) => Boolean(k?.as_of) && priceDay(k) !== nyDay(clock.now());
+/** @param {Alert} a @param {any} k */
+export const sameDay = (a, k) => nyDay(a.created_at) === priceDay(k);
+/** The alerts of that day which name a stock, or any stock, newest first. @param {any} k
+ * @param {string} [sym] */
+export const alertsOfDay = (k, sym) =>
+  [...state.alerts.values()]
+    .filter((a) => a.tier !== "ambient" && !a.delivered?.superseded && sameDay(a, k))
+    .filter((a) => !sym || symbols(a).includes(sym))
+    .sort(newestFirst);
+/** Were all alerts of that day asked for? After a long weekend they were not.  @param {any} k */
+export const knowsDay = (k) => !isEarlier(k) || askFrom() <= Date.parse(k.as_of) - 16 * HOUR;
+
+/** The latest move of an alert's stock on the day of the alert. Null for a group, once the price
+ * is of a later day, and without a live price or a running engine: then only the alert's own
+ * number is known. @param {Alert} a */
 export function liveMove(a) {
   const k = symbols(a).length === 1 ? ticker(symbols(a)[0]) : null;
   if (!k || k.stale || state.conn === "offline" || a.price_stale || typeof k.move_day_pct !== "number") return null;
-  return otherDay(a.created_at, clock.now()) ? null : k.move_day_pct;
+  return sameDay(a, k) ? k.move_day_pct : null;
 }
 /** The same, when it is a point or more away from what the alert said. @param {Alert} a */
 export function movedOn(a) {
@@ -349,7 +366,7 @@ export function movedOn(a) {
 export function ownMoveAt(sym, at) {
   const ref = ticker(sym)?.ref_price;
   const p = (state.prices[sym] ?? []).findLast((x) => x.t <= at);
-  if (!ref || !p || at - p.t > 10 * MIN || nyDay(at) !== nyDay(clock.now())) return null;
+  if (!ref || !p || at - p.t > 10 * MIN || nyDay(at) !== priceDay(ticker(sym))) return null;
   return (p.p / ref - 1) * 100;
 }
 

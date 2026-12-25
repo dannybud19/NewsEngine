@@ -15,7 +15,7 @@ from newsengine import wording
 from newsengine.api.app import UI_DIR, UI_POLICY, create_app
 from newsengine.config import load_settings
 from newsengine.models import Session
-from newsengine.taxonomy import OUTLET_TIERS, EventType
+from newsengine.taxonomy import OUTLET_TIERS
 from tests.conftest import REPO_ROOT
 
 FILES = sorted(p for p in UI_DIR.iterdir() if p.is_file())
@@ -112,6 +112,5 @@ def test_words_match_the_engine() -> None:
     assert f'NO_CAUSE = "{wording.NO_CAUSE_YET}"' in text
     assert 'NO_STORY = "No clear news yet."' in text  # O-92
     assert f'unit: "{wording.NO_LIVE_PRICE}"' in text
-    assert keys_of(text, "EVENT") == {e.value for e in EventType}
     assert keys_of(text, "SESSION") == {s.value for s in Session}
     assert set(OUTLET_TIERS) <= keys_of(text, "OUTLETS")

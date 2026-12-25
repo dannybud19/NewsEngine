@@ -237,7 +237,7 @@ def test_the_chart_of_an_earlier_day_ends_with_it(engine: FakeEngine, open_page:
     engine.now += timedelta(hours=17)
     engine.prices = line.__getitem__  # type: ignore[method-assign]
     page = open_page(engine, "/ui/?s=AMZN")
-    page.wait_for_selector("#plot >> text=Prices from")
+    page.wait_for_selector("#plot .day", state="attached")
     gap = page.evaluate(
         """() => document.querySelector('#plot .floor').getBoundingClientRect().right -
         document.querySelector('#plot .last-dot').getBoundingClientRect().right"""

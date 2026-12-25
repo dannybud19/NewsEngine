@@ -24,6 +24,7 @@ const nyDayFmt = new Intl.DateTimeFormat("en-GB", {
   day: "numeric",
   month: "short",
 });
+const nyWeekdayFmt = new Intl.DateTimeFormat("en-GB", { timeZone: "America/New_York", weekday: "long" });
 const weekdayFmt = new Intl.DateTimeFormat("en-GB", { timeZone: UK, weekday: "short" });
 
 /** @param {any} t */
@@ -46,6 +47,12 @@ export const otherDay = (t, now) => day(t) !== day(now) || nyDay(t) !== nyDay(no
 /** The trading day in New York: `Wed 16 Dec`. @param {any} t */
 export const nyDay = (t) => (Number.isFinite(ms(t)) ? nyDayFmt.format(ms(t)).replace(",", "") : "");
 
+/** Its weekday in full: `Wednesday`. @param {any} t */
+export const nyWeekday = (t) => (Number.isFinite(ms(t)) ? nyWeekdayFmt.format(ms(t)) : "");
+
+const WORDS = ["none", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
+/** @param {number} n */
+export const inWords = (n) => WORDS[n] ?? String(n);
 /** @param {number} n @param {string} word */
 export const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 /** @param {string[]} names */
@@ -208,7 +215,7 @@ export function company(own, tickers) {
     return `${names} ${moving.length > 1 ? "are" : "is"} moving too.`;
   }
   if (own.length !== 1 || !(Math.abs(move(tickers.find((k) => k.symbol === own[0]) ?? {})) >= 1)) return "";
-  const n = ["", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"][others.length] ?? others.length;
+  const n = inWords(others.length);
   return `Only ${own[0]} is moving. The other ${n} ${others.length > 1 ? "are" : "is"} under 1%.`;
 }
 

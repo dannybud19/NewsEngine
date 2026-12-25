@@ -360,15 +360,15 @@ def test_yesterday_is_never_called_today(engine: FakeEngine, open_page: Open) ->
     engine.now += timedelta(hours=16)  # 08:21 the next morning
     engine.prices = line.__getitem__  # type: ignore[method-assign]
     page = open_page(engine, "/ui/?s=AMZN")
-    page.wait_for_selector("#plot >> text=Prices from")
+    page.wait_for_selector("#plot .day", state="attached")
     day = f"{then:%a} {then.day} {then:%b}"
-    assert f"Prices from {day}" in str(page.text_content("#plot"))
+    assert page.text_content("#plot .day") == day
     hero, why = page.inner_text("#hero"), page.inner_text("#why")
-    assert f"on {day}" in hero and "that day" in why
+    assert f"on {day}" in hero and f"alert {then:%a} 16:21" in " ".join(why.split())
     assert f"{then:%a} 16:20" in page.inner_text("#pill"), "prices old carries its day"
     page.keyboard.press("d")
     page.wait_for_selector(".row >> text=since that day's close")
-    assert "that day" in page.inner_text(".row >> nth=0")
+    assert f"{then:%a} 16:21" in " ".join(page.inner_text(".row >> nth=0").split())
     assert "today" not in page.inner_text("#alerts-list") + hero + why
 
 
@@ -944,3 +944,117 @@ def test_only_one_tab_looks_selected(engine: FakeEngine, open_page: Open) -> Non
     page.keyboard.press("Tab")
     assert page.evaluate("document.activeElement.id") == "tab-alerts"
     assert page.evaluate(ring) == "solid"
+
+
+# ------------------------------------------------------------------ a day without a market
+def saturday(engine: FakeEngine, day: str) -> None:
+    engine.weekend()
+    getattr(engine, f"{day}_day")()
+    engine.to_saturday()
+
+
+@pytest.mark.parametrize("size", [(1512, 982), (1280, 800)])
+def test_on_saturday_fridays_prices_keep_their_reason(
+    engine: FakeEngine, open_page: Open, size: tuple[int, int]
+) -> None:
+    saturday(engine, "busy")
+    # The engine names an alert for 24 hours: on Sunday it no longer does.
+    detail = engine.detail
+    engine.detail = lambda sym: detail(sym).model_copy(  # type: ignore[method-assign]
+        update={"last_alert": None, "why": None, "why_source": None}
+    )
+    engine.now += timedelta(days=1)
+    page = open_page(engine, "/ui/?s=AMZN", size)
+    page.wait_for_selector("#why .reason >> text=Amazon Web Services outage")
+    why = " ".join(page.inner_text("#why").split())
+    assert "Possible cause" in why and "alert Fri 16:04" in why
+    assert "Sun 11:20" in " ".join(page.inner_text("#market").split())
+    assert str(page.text_content("#plot .day")).startswith("Fri ")
+    assert "Thu close" in str(page.text_content("#plot"))
+    assert "last close" not in str(page.text_content("#plot"))
+    note = " ".join(page.inner_text(".stock[data-sym=NVDA] .note").split())
+    assert note.startswith("Possible cause") and "supplier" in note
+    assert "today" not in page.inner_text("#app")
+    assert page.evaluate("document.querySelector('#plot .line').getBBox().width") > 500
+
+
+def test_a_quiet_friday_seen_on_saturday(engine: FakeEngine, open_page: Open) -> None:
+    saturday(engine, "quiet")
+    page = open_page(engine, "/ui/?s=NVDA")
+    page.wait_for_selector("#why >> text=No alerts on Friday.")
+    assert "All five were under 1% on Friday" in page.inner_text("#why")
+    # Longer ago than the page asks alerts for: then it does not say there were none.
+    engine.now += timedelta(days=3)
+    page = open_page(engine, "/ui/?s=NVDA")
+    page.wait_for_selector("#why >> text=Market closed.")
+
+
+def test_the_mark_of_friday_says_friday(engine: FakeEngine, open_page: Open) -> None:
+    saturday(engine, "busy")
+    engine.ticker_changes["AMZN"] = {**engine.ticker_changes["AMZN"], "move_day_pct": -1.0}
+    page = open_page(engine, "/ui/pill.html")
+    bar = " ".join(page.inner_text("#pill").split())
+    assert "-1.0% Fri" in bar and "-4.5%" not in bar
+    page.click("#pill button")
+    page.wait_for_selector(".row .now")
+    row = " ".join(page.inner_text(".row >> nth=0").split())
+    assert "-4.5%" in row and "Fri 16:04" in row and "last down -1.0%" in row
+    assert page.locator(".row .spark .line").count() == 3
+
+
+def test_the_name_of_the_close_keeps_clear_of_the_line(engine: FakeEngine, open_page: Open) -> None:
+    engine.busy_day()
+    for sym in ("AAPL", "GOOGL"):
+        page = open_page(engine, f"/ui/?s={sym}")
+        page.wait_for_selector("#plot .ref-in", state="attached")
+        touched = page.evaluate(
+            """() => { const r = document.querySelector('.ref-in').getBBox();
+            const l = document.querySelector('#plot .line'); let n = 0;
+            for (let d = 0; d < 400; d++) { const p = l.getPointAtLength(d);
+              if (p.x > r.x && p.x < r.x + r.width && p.y > r.y && p.y < r.y + r.height) n++; }
+            return n }"""
+        )
+        assert touched == 0, sym
+
+
+def test_the_ring_comes_back_with_the_focus(engine: FakeEngine, open_page: Open) -> None:
+    engine.busy_day()
+    page = open_page(engine)
+    ring = "getComputedStyle(document.activeElement).outlineStyle"
+    for _ in range(3):  # "?", the pill, the first stock
+        page.keyboard.press("Tab")
+    was = page.evaluate("document.activeElement.dataset.sym")
+    assert was and page.evaluate(ring) == "solid"
+    page.keyboard.press("?")
+    page.wait_for_selector("#help[open]")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(100)
+    assert page.evaluate("document.activeElement.dataset.sym") == was
+    assert page.evaluate(ring) == "solid"
+
+
+def test_the_headline_has_room_in_the_alerts_tab(engine: FakeEngine, open_page: Open) -> None:
+    engine.busy_day()
+    page = open_page(engine, "/ui/", (1280, 800))
+    open_alerts(page)
+    cut = "[...document.querySelectorAll('.row .say')].map(e => e.scrollHeight - e.clientHeight)"
+    assert page.evaluate(cut) == [0, 0, 0], "two lines before a word is lost"
+    part = page.locator(".part")
+    assert part.count() == 1 and not part.is_visible()
+    page.click("#alerts-list .open >> nth=1")
+    assert part.is_visible(), "the opened row says it"
+
+
+def test_a_long_list_of_quiet_stocks_fits_the_footer(engine: FakeEngine, open_page: Open) -> None:
+    engine.item(engine.alert("AMZN", -2.6, 30, tier="digest"))
+    page = open_page(engine, "/ui/pill.html")
+    page.click("#pill button")
+    page.wait_for_selector("text=Nothing from the other four")
+    assert page.evaluate("document.querySelector('.digest footer').offsetHeight") <= 50
+
+
+def test_the_sources_can_be_reached_on_a_phone(engine: FakeEngine, open_page: Open) -> None:
+    engine.busy_day()
+    page = open_page(engine, "/ui/", (390, 844))
+    page.click("#keys")
+    page.wait_for_selector("#help[open] >> text=Finnhub")

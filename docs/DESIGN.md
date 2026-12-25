@@ -89,6 +89,7 @@ analyses, not the companies' own documents. We borrow principles, never logos, n
    the day and the chart takes the rest, so no half panel stands empty.
 9. **Honest states look calm too:** old prices, offline, alerts on hold. Plain words, no red banners. A number
    that can stand for hours is the number of now, or its time stands beside it.
+   On a weekend the page is Friday's page: its prices, line, alerts and reasons stay together, and each says Friday.
 10. **Nothing leaves the Mac.** Fonts, icons and scripts are served locally. Strict CSP.
 
 ## Do not

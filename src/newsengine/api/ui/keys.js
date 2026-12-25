@@ -9,10 +9,19 @@ import { symbols } from "./text.js";
 
 /** Where the focus goes back to when a layer closes. @type {HTMLElement | null} */
 let before = null;
+let ringed = false; // he got there with Tab, so the ring comes back with the focus
 
-/** Focus that the page moves by itself, not he with Tab: it shows no ring. @param {Element | null} el */
-function place(el) {
+/** @param {Element | null} el */
+function leave(el) {
+  before = /** @type {HTMLElement | null} */ (el);
+  ringed = Boolean(before?.matches(":focus-visible")) && !("placed" in (before?.dataset ?? {}));
+}
+
+/** Focus that the page moves by itself, not he with Tab: it shows no ring.
+ * @param {Element | null} el @param {boolean} [ring] */
+function place(el, ring = false) {
   if (!(el instanceof HTMLElement)) return;
+  if (ring) return el.focus({ preventScroll: true });
   el.dataset.placed = "";
   el.addEventListener("blur", () => delete el.dataset.placed, { once: true });
   el.focus({ preventScroll: true });
@@ -78,7 +87,7 @@ function openStory() {
 
 /** @param {"digest" | "help"} layer */
 export function openLayer(layer) {
-  if (!state.layer) before = /** @type {HTMLElement | null} */ (document.activeElement);
+  if (!state.layer) leave(document.activeElement);
   if (layer === "digest") state.since = store.sinceRead();
   store.set({ layer, popup: null, allQuieter: false });
   if (layer === "digest") focusList();
@@ -96,11 +105,12 @@ export function back() {
     store.set({ layer: null });
     state.expanded.clear();
     const to = before;
+    const ring = ringed;
     before = null;
     setTimeout(() => {
       const tab = byId("tab-alerts");
-      if (to?.isConnected && to !== document.body && to !== tab) place(to);
-      else if (tab && (to === tab || document.activeElement === tab)) place(byId("tab-news"));
+      if (to?.isConnected && to !== document.body && to !== tab) place(to, ring);
+      else if (tab && (to === tab || document.activeElement === tab)) place(byId("tab-news"), ring);
       else if (to !== document.body) place(document.querySelector(".pill button"));
     }, 20);
   } else if (state.popup) store.set({ popup: null });
@@ -182,7 +192,7 @@ export function mountActions({ press, goTo: other }) {
     if (target.closest("a")) return;
     const el = /** @type {HTMLElement | null} */ (target.closest("[data-act]"));
     if (el?.dataset.act === "pill") {
-      before = /** @type {HTMLElement} */ (el);
+      leave(el);
       state.since = store.sinceRead();
       press();
       if (state.layer === "digest") focusList();

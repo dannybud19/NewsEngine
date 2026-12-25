@@ -6,15 +6,16 @@ import * as store from "./store.js";
 import * as t from "./text.js";
 
 /** An arrow and a signed number in the colour of the direction. Never colour alone.
- * @param {number | null | undefined} v @param {string} [lead] words before the number */
-export const move = (v, lead = "") =>
+ * @param {number | null | undefined} v @param {string} [lead] words before the number
+ * @param {boolean} [quietly] those words only as a title and for a screen reader */
+export const move = (v, lead = "", quietly = false) =>
   typeof v === "number"
     ? h(
         "span",
-        { class: `move ${t.arrow(v)}` },
+        { class: `move ${t.arrow(v)}`, title: quietly && lead ? `${lead} ${t.pct(v)}` : null },
         h("i", { class: `arrow ${t.arrow(v)}`, "aria-hidden": "true" }),
         sr(t.arrow(v) === "flat" ? "flat " : `${t.arrow(v)} `),
-        lead && h("span", { class: "lead" }, `${lead} `),
+        lead && h("span", { class: quietly ? "sr" : "lead" }, `${lead} `),
         t.pct(v),
       )
     : h("span", { class: "move flat" }, "--");

@@ -28,21 +28,24 @@ function read(row, part) {
     : { grade: "News", text: t.tidy(item.one_line), latest: "", claude: false,
         basis: item.unconfirmed ? t.outletCount(1, true) : "" };
   const found = a ? t.foundLater(a, story) : "";
-  const moved = a ? store.movedOn(a) : null; // the row keeps the alert's number and says today's
+  const moved = a ? store.movedOn(a) : null; // the row keeps the alert's number and says the latest
+  const k = syms.length === 1 ? store.ticker(syms[0]) : undefined;
   return {
     id: row.id, a, item, syms, story, m, paired, w,
     unread: store.isUnread(a),
     open: state.expanded.has(row.id),
     name: syms.length > 3 ? t.shortSymbols({ tickers: syms }) : syms.join(" "),
-    // "today" needs no word. Everything else is said.
-    unit: m.value === null || m.unit !== "today" ? m.unit : "",
+    // The day of the alert needs no word: its time stands in the row. Everything else is said.
+    unit: m.value !== null && ["today", "that day"].includes(m.unit) ? "" : m.unit,
+    // The small line is one day, so it belongs only to an alert of that day.
+    line: a && k && store.sameDay(a, k) ? k.symbol : "",
     basis: [
-      moved === null ? "" : h("span", { class: "now" }, "now ", move(moved)),
+      moved === null ? "" : h("span", { class: "now" }, store.isEarlier(k) ? "last " : "now ", move(moved)),
       w.basis,
       w.claude ? "written by Claude" : "",
       a && store.causeFound(a) ? "cause found" : "",
       item?.critical ? "critical" : "",
-      part,
+      part && h("span", { class: "part" }, part),
       found,
     ],
     at: a ? clock(a.created_at) : null,
@@ -95,7 +98,7 @@ function card(row, part) {
     h("span", { class: "head" }, r.unread ? sr("Unread. ") : null, h("b", { class: "sym" }, r.name),
       r.m.value === null ? null : move(r.m.value, r.a ? t.upTo(r.a) : ""),
       r.unit ? h("span", { class: "unit" }, r.unit) : null),
-    r.syms.length === 1 && !r.unit ? spark(r.syms[0], "row") : h("span", { class: "spark" }),
+    r.line && !r.unit ? spark(r.line, "row") : h("span", { class: "spark" }),
     h("span", { class: "at" }, r.at),
     h("span", { class: "grade" }, h("b", {}, r.w.grade), facts(r.basis, true)),
     sentence(r, "clamp2"),
@@ -114,7 +117,7 @@ function tabRow(row, part) {
     h("span", { class: "head" }, r.unread ? sr("Unread. ") : null, h("b", { class: "sym" }, r.syms.length > 1 ? t.shortSymbols({ tickers: r.syms }) : r.name),
       r.m.value === null ? null : move(r.m.value, r.a ? t.upTo(r.a) : "")),
     h("span", { class: "grade" }, h("b", {}, r.w.grade)),
-    sentence(r, "cut") ?? h("span", { class: "say" }),
+    sentence(r, "clamp2") ?? h("span", { class: "say" }),
     h("span", { class: "basis" }, facts([r.unit, names, ...r.basis])),
   );
 }
@@ -139,7 +142,12 @@ export const alertCount = () => {
   return d.sent.length + d.held.length + d.quieter.length;
 };
 /** @param {string[]} names */
-const nothingFrom = (names) => (names.length ? `Nothing from ${t.list(names)}` : "");
+const nothingFrom = (names) =>
+  !names.length
+    ? ""
+    : names.length > 3 && names.length < state.tickers.length
+      ? `Nothing from the other ${t.inWords(names.length)}`
+      : `Nothing from ${t.list(names)}`;
 
 /** `since Thu 16:21` */
 export const since = () => ["since ", clock(store.awayFrom())];
