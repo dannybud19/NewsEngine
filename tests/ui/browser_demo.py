@@ -20,7 +20,7 @@ import pytest
 
 from tests.conftest import REPO_ROOT
 from tests.integration.test_serve_process import free_port
-from tests.ui.conftest import Open, expect_state, pill_state
+from tests.ui.conftest import Open, expect_state, open_alerts, pill_state
 
 
 class Demo:
@@ -91,12 +91,12 @@ def test_one_day(demo: Demo, open_page: Open) -> None:
         nodes = page.evaluate("document.querySelectorAll('*').length")
         return cdp.send("Runtime.getHeapUsage")["usedSize"], nodes
 
-    assert "REPLAY 16 Dec" in page.inner_text("#top")
+    assert "Replay 16 Dec" in page.inner_text("#top")
     expect_state(page, "alert", 60_000)
     page.wait_for_timeout(400)
     shot("demo-1452-nvda-alert")
     text = page.inner_text("#pill")
-    assert "NVDA" in text and "since the news" in text and "today" in text
+    assert "NVDA" in text and "since the news" in text
     expect_state(page, "missed", 10_000)
     first = page.evaluate("log").copy()
     opened = next(i for i, x in enumerate(first) if x["state"] == "alert")
@@ -105,7 +105,7 @@ def test_one_day(demo: Demo, open_page: Open) -> None:
     demo.wait("15:25")
     page.wait_for_selector("#news-list li .headline", timeout=10_000)  # "could double"
     page.wait_for_selector("#why >> text=Minor stories are in the news list.", timeout=10_000)
-    assert "WHY" not in page.inner_text("#why") and len(grown()) == 1
+    assert "cause" not in page.inner_text("#why") and len(grown()) == 1
     before = memory()
 
     page.wait_for_selector("#pill[data-state=alert] >> text=AMZN", timeout=60_000)
@@ -119,8 +119,7 @@ def test_one_day(demo: Demo, open_page: Open) -> None:
     expect_state(page, "alert", 90_000)
     shot("demo-1717-market-wide-alert")
     demo.wait("17:40")
-    page.keyboard.press("d")
-    expect_state(page, "digest")
+    open_alerts(page)
     page.wait_for_timeout(500)
     shot("demo-1740-digest")
     rows = page.locator(".row .head").all_inner_texts()

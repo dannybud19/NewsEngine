@@ -16,7 +16,7 @@
   --up: #3ddc97;
   --down: #ff5d5d;
   --signal: #ffb547;
-  --glow: 6.5%;
+  --glow: 5%;
   --sans: Geist, -apple-system, "Helvetica Neue", Arial, sans-serif;
   --mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, monospace;
   --quick: 140ms;
@@ -40,7 +40,7 @@
     --up: #0b7a4b;
     --down: #c62f2f;
     --signal: #b86e00;
-    --glow: 5.5%;
+    --glow: 4.5%;
     color-scheme: light;
   }
 }
@@ -295,6 +295,7 @@ stop.down { stop-color: var(--down); }
 .pill.float { top: 8px; }
 .frame { position: relative; flex: none; max-width: calc(100vw - 16px); }
 .shape { position: relative; background: #000; overflow: hidden; font-size: 12px; line-height: 16px; max-width: 100%; display: flex; justify-content: center; }
+.shape { transition: border-radius 220ms; }
 .notch .shape { border-radius: 0 0 12px 12px; }
 .float .shape { border-radius: 16px; }
 .inner { flex: none; width: 100%; }
@@ -424,8 +425,8 @@ input { accent-color: var(--ink2); width: 14px; height: 14px; }
 /* ---------------------------------------------------------------- narrower windows */
 @media (max-width: 1400px), (max-height: 860px) {
   #app { grid-template: 48px minmax(0, 1fr) 12px 300px 32px / 248px minmax(0, 1fr); }
-  .stock { grid-template-rows: 20px 18px minmax(0, 1fr) 16px; padding: 10px 14px; }
-  .stock .note { -webkit-line-clamp: 1; line-clamp: 1; }
+  .stock { grid-template-rows: 20px 18px minmax(0, 1fr) 32px; padding: 10px 14px 8px; }
+  .stock .spark { padding: 4px 0; }
   #head { padding-top: 20px; min-height: 130px; }
   .reason { font-size: 24px; line-height: 30px; margin-top: 8px; }
   .price { font-size: 36px; line-height: 40px; }

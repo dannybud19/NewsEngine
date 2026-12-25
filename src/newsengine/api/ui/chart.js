@@ -10,7 +10,7 @@ import * as t from "./text.js";
 
 const MIN = 60_000;
 const RIGHT = 88; // price labels, and the margin of the panel
-const EDGE = 24; // the margin on the left: the line itself runs to the edge of the panel
+const MARGIN = 24; // the margin on the left: the line itself runs to the edge of the panel
 const TOP = 28;
 const LANE = 32; // the numbered news
 const TIMES = 32;
@@ -42,6 +42,7 @@ function priceAt(line, at) {
 /** @param {{t: number, p: number, s: string}[]} line */
 function layout(line, /** @type {any} */ tick, /** @type {number} */ width, /** @type {number} */ height) {
   const w = width - RIGHT;
+  const edge = innerWidth <= 900 ? 16 : MARGIN;
   const bottom = height - LANE - TIMES;
   const first = line[0].t;
   const lastT = line[line.length - 1].t;
@@ -55,7 +56,7 @@ function layout(line, /** @type {any} */ tick, /** @type {number} */ width, /** 
   hi += room;
   const x = (/** @type {number} */ at) => ((at - first) / (end - first)) * w;
   const y = (/** @type {number} */ p) => TOP + ((hi - p) / (hi - lo)) * (bottom - TOP);
-  return { w, bottom, first, end, lastT, ref, lo, hi, x, y, line, width, height };
+  return { w, edge, bottom, first, end, lastT, ref, lo, hi, x, y, line, width, height };
 }
 
 /** @param {ReturnType<typeof layout>} m */
@@ -73,7 +74,7 @@ function drawing(m, /** @type {any} */ tick) {
       parts.push(svg("rect", { class: "band", x: from, y: TOP, width: Math.max(0, to - from), height: bottom - TOP }));
       if (to - from > 120) {
         const name = { pre: "Pre-market", post: "After hours" }[line[i].s] ?? "Closed";
-        parts.push(svg("text", { class: "band-name", x: from + (from < EDGE ? EDGE : 12), y: bottom - 12 }, name));
+        parts.push(svg("text", { class: "band-name", x: from + (from < m.edge ? m.edge : 12), y: bottom - 12 }, name));
       }
     }
     i = j;
@@ -98,7 +99,7 @@ function drawing(m, /** @type {any} */ tick) {
 
   // Times: whole quarters and hours.
   const every = step(m.end - m.first, Math.max(2, Math.min(8, w / 110)), TIME_STEPS);
-  const start = beforeOpen(m).length ? 190 : EDGE + 18;
+  const start = beforeOpen(m).length ? 190 : m.edge + 18;
   for (let at = Math.ceil(m.first / every) * every; at <= m.end; at += every) {
     const px = x(at);
     if (px < start || px > w - 18) continue;
@@ -109,7 +110,7 @@ function drawing(m, /** @type {any} */ tick) {
   // Prices of another day say which one.
   const lineDay = t.nyDay(m.lastT);
   if (lineDay !== t.nyDay(store.clock.now())) {
-    parts.push(svg("text", { class: "day", x: EDGE, y: TOP - 10 }, `Prices from ${lineDay}`));
+    parts.push(svg("text", { class: "day", x: m.edge, y: TOP - 10 }, `Prices from ${lineDay}`));
   }
 
   // The last close, then the day itself.
@@ -193,7 +194,7 @@ function markers(m) {
   const placed = news
     .map((s, i) => ({ s, n: i + 1, at: Date.parse(s.first_seen), x: 0 }))
     .filter((o) => o.at >= m.first)
-    .map((o) => ({ ...o, x: Math.max(EDGE + MARK / 2, Math.min(m.w - MARK / 2, m.x(o.at))) }))
+    .map((o) => ({ ...o, x: Math.max(m.edge + MARK / 2, Math.min(m.w - MARK / 2, m.x(o.at))) }))
     .sort((a, b) => a.x - b.x);
   for (const o of placed) {
     let g = { x: o.x, all: [o] };
@@ -237,7 +238,7 @@ function markers(m) {
           "data-act": "marker",
           "data-ids": before.map((s) => s.id).join(" "),
           "aria-pressed": before.some((s) => s.id === state.story) ? "true" : "false",
-          style: { left: `${EDGE - 12}px`, top: `${m.bottom + LANE + 4}px` },
+          style: { left: `${m.edge - 12}px`, top: `${m.bottom + LANE + 4}px` },
         },
         h("span", { class: "num" }, String(before.length)),
         open ? " before the open" : " earlier",

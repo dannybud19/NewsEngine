@@ -219,7 +219,7 @@ function drawWhy(k, now) {
       "p",
       { class: "facts" },
       facts([
-        own === null ? null : h("span", {}, `${k.symbol} `, move(own), " at ", num(t.time(a.created_at))),
+        own === null ? null : h("span", {}, h("span", { class: "sym" }, k.symbol), " ", move(own), " at ", num(t.time(a.created_at))),
         group && t.symbols(a).length && !t.symbols(a).every((s) => said.includes(s)) ? t.list(t.symbols(a)) : null,
         !group && m.value !== null && m.unit !== "today"
           ? h("span", {}, move(m.value), ` ${[m.unit, m.rest].filter(Boolean).join(" ")}`)
