@@ -37,15 +37,17 @@ export const facts = (list, after = false) =>
 
 /**
  * The grade of a reason and what it rests on, for the small line above it.
- * @param {any} a @param {any} [story] @returns {t.Told & { basis: string }}
+ * @param {any} a @param {any} [story] @returns {t.Told & { basis: string, count: string }}
  */
 export function toldWith(a, story) {
   const w = t.told(a);
   const outlets = new Set((a.sources ?? []).map((/** @type {any} */ s) => s.outlet).filter(Boolean)).size;
   const count = w.outlets || (story?.outlets?.length ?? 0) || (a.outlet_count ?? outlets);
-  const silent = a.kind === "market_wide" || !t.mayName(a) || !count || w.grade.startsWith("No clear");
+  const silent = a.kind === "market_wide" || !t.mayName(a) || !count;
   const alone = count === 1 && (story ? story.unconfirmed : a.corroboration === "single_source");
-  return { ...w, basis: silent ? "" : t.outletCount(count, alone) };
+  const said = silent ? "" : t.outletCount(count, alone);
+  // Beside "no clear cause" the outlets belong to the latest headline and not to the grade.
+  return w.grade.startsWith("No clear") ? { ...w, basis: "", count: w.latest ? said : "" } : { ...w, basis: said, count: said };
 }
 
 /** @param {string} kind */

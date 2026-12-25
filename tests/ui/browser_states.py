@@ -77,7 +77,7 @@ def test_conditions(
 ) -> None:
     engine.ticker_changes = {s: changes for s in engine.moves}
     engine.health_changes = health
-    page = open_page(engine)
+    page = open_page(engine, "/ui/?s=NVDA")
     expect_state(page, state)
     page.wait_for_selector(f"#notice >> text={says}")
     if state == "rest":
@@ -93,7 +93,7 @@ def test_never_priced_and_one_old_price(engine: FakeEngine, open_page: Open) -> 
         "NVDA": {**none, "ref_price": None},
         "AAPL": {"stale": True, "freshness": "stale", "as_of": engine.at(-102)},
     }
-    page = open_page(engine)
+    page = open_page(engine, "/ui/?s=NVDA")
     page.wait_for_selector("#plot >> text=No price yet")
     assert "--" in page.inner_text("#hero") and "no price yet" in page.inner_text("#hero")
     assert "old, 14:39" in page.inner_text("#watchlist")
@@ -123,9 +123,13 @@ def test_reasons_with_and_without_claude(engine: FakeEngine, open_page: Open, cl
     page = open_page(engine, "/ui/?s=AMZN")
     why = page.inner_text("#why")
     if claude:
-        assert "WHY · written by Claude" in why and "An outage hit its cloud unit." in why
+        assert (
+            "Possible cause" in why
+            and "written by Claude" in why
+            and "An outage hit its cloud unit." in why
+        )
     else:
-        assert "CHECKING" in why and "Looking for the cause." in why
+        assert "Checking" in why and "Looking for the cause." in why
     page.keyboard.press("?")
     page.wait_for_selector("#help[open]")
     assert ("Add a Claude key" in page.inner_text("#help")) is not claude

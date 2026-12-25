@@ -267,8 +267,9 @@ class FakeEngine:
             self.story("AMZN", text, ago, outlets=outlets, **{"event_type": "other", **more})
             for ago, text, outlets, more in news
         ]
-        deal = self.story("MSFT", "Microsoft wins 9 billion dollar Pentagon cloud contract", 57,
-                          outlets=["reuters", "bloomberg"], event_type="big_deal", heavy=True)  # fmt: skip
+        wins = "Microsoft wins 9 billion dollar Pentagon cloud contract"
+        both = ["reuters", "bloomberg"]
+        deal = self.story("MSFT", wins, 57, outlets=both, event_type="big_deal", heavy=True)
         chips = self.story("NVDA", "Nvidia supplier warns of slower chip orders into the spring",
                            82, outlets=["wsj"], event_type="guidance", heavy=True)  # fmt: skip
         self.story("AAPL", "Apple said to test a thinner MacBook Air for 2027", 96)

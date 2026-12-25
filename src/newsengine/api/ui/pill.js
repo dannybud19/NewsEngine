@@ -111,7 +111,10 @@ function alertBody(notch, line) {
       h("span", { class: "grade" }, grade, facts([w.basis, a.confidence === "low" ? "low confidence" : ""], true),
         h("span", { class: "at" }, facts([more, unit, num(t.time(later ? story.first_seen : a.created_at))]))),
       h("bdi", { class: "say clamp2" }, sentence),
-      names || later || m.rest ? h("span", { class: "facts" }, facts([names, later, m.rest.replace(/^\(|\)$/g, "")])) : null,
+      names || later || m.rest || w.latest
+        ? h("span", { class: "facts" },
+            facts([names, later, m.rest.replace(/^\(|\)$/g, ""), w.latest && `Latest headline: ${w.latest}`]))
+        : null,
     ),
   );
 }

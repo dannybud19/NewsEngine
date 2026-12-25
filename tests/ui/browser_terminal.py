@@ -10,7 +10,7 @@ import pytest
 
 from newsengine import wording
 from newsengine.models import Cause, Direction
-from tests.ui.conftest import Open, expect_state, pill_state
+from tests.ui.conftest import Open, expect_state, open_alerts, pill_state
 from tests.ui.fake import FakeEngine
 
 LONG = (
@@ -62,15 +62,14 @@ def test_keys(engine: FakeEngine, open_page: Open) -> None:
     page.keyboard.press("o")
     assert page.evaluate("opened") == ["https://news.test/st_AMZN_1", "_blank", FEATURES]
 
-    page.keyboard.press("d")
-    expect_state(page, "digest")
-    page.wait_for_timeout(50)
-    assert page.evaluate("document.activeElement.id") == "digest-title"
+    open_alerts(page)
+    assert page.evaluate("document.activeElement.id") == "tab-alerts"
+    assert pill_state(page) == "rest", "the list is a tab here and covers nothing"
     page.keyboard.press("?")
     page.wait_for_selector("#help[open]")
     page.keyboard.press("Escape")
     page.wait_for_selector("#help:not([open])", state="attached")
-    expect_state(page, "rest")
+    page.wait_for_selector("#news-list:not([hidden])")
     page.wait_for_timeout(50)
     assert page.evaluate("document.activeElement.className") == "headline", "focus goes back"
     page.keyboard.press("Escape")
@@ -86,9 +85,9 @@ def test_letter_keys_can_be_turned_off(engine: FakeEngine, open_page: Open) -> N
     page.reload()
     page.wait_for_selector("#watchlist .stock")
     page.keyboard.press("d")
-    page.keyboard.press("5")
+    page.keyboard.press("1")
     page.wait_for_timeout(100)
-    assert pill_state(page) == "rest" and "NVDA" in page.inner_text("#hero")
+    assert page.is_hidden("#alerts-list") and "AMZN" in page.inner_text("#hero")
 
 
 def test_marker_and_row_follow_each_other(engine: FakeEngine, open_page: Open) -> None:
@@ -110,7 +109,7 @@ def test_marker_and_row_follow_each_other(engine: FakeEngine, open_page: Open) -
 
 def test_thirty_stories_merge_and_scroll(engine: FakeEngine, open_page: Open) -> None:
     for i in range(30):
-        engine.story("AMZN", f"Story {i + 1} about Amazon", 2 + i * 9)
+        engine.story("AMZN", f"Story {i + 1} about Amazon", 2 + i * 2 if i < 20 else 100 + i * 9)
     page = open_page(engine, "/ui/?s=AMZN")
     page.wait_for_selector("#news-list li >> nth=29")
     boxes = page.evaluate(
@@ -127,7 +126,8 @@ def test_thirty_stories_merge_and_scroll(engine: FakeEngine, open_page: Open) ->
         assert box and box["y"] >= 48 and box["y"] + box["height"] <= 982
     assert len(seen) >= 2, "pressing again steps through the stories"
     # Before the first price of the day: counted at the edge.
-    assert "earlier" in page.inner_text("#markers")
+    assert "before the open" in page.inner_text("#markers")
+    assert "+" not in page.inner_text("#markers"), "a number of stories never looks like a move"
     page.keyboard.press("4")
     page.wait_for_selector("text=No news in the last 24 hours. >> nth=0")
     assert page.locator(".marker").count() == 0
@@ -136,21 +136,25 @@ def test_thirty_stories_merge_and_scroll(engine: FakeEngine, open_page: Open) ->
 def test_hostile_text_and_links(engine: FakeEngine, open_page: Open) -> None:
     bad = engine.story("AMZN", HOSTILE, 1, url="javascript:alert(1)")
     engine.item(engine.alert("AMZN", -3, 5, story=bad, tier="digest"))
-    engine.push("alert", engine.alert("AMZN", -4.5, 0.1, story=bad))
-    page = open_page(engine, "/ui/?s=AMZN")
+    page = open_page(engine, "/ui/?s=NVDA")
     page.on("dialog", lambda d: pytest.fail("a headline ran as code"))
-    engine.push("alert", engine.alert("AMZN", -4.5, 0.1, story=bad))
+    reason = f"Possible cause (1 outlet): {bad.headline}"
+    pushed = engine.alert("AMZN", -4.5, 0.1, story=bad, cause="possible", reason=reason)
+    engine.push("alert", pushed)
     expect_state(page, "alert")
     shown = "<img src=x onerror=alert(1)><b>bold</b> gnp.exe &amp; bell"
+    assert shown in page.inner_text("#pill")
+    page.keyboard.press("5")
+    page.wait_for_selector("#news-list .headline")
+    page.wait_for_timeout(100)
     assert shown in page.inner_text("#news-list") and shown in page.inner_text("#why")
     page.evaluate("void (window.open = () => { window.opened = true })")
     page.keyboard.press("n")
     page.keyboard.press("o")
-    page.keyboard.press("d")
-    page.wait_for_selector(".row .open")
+    open_alerts(page)
     page.click(".row .open")
     page.wait_for_selector(".row .more")
-    assert shown in page.inner_text(".digest")
+    assert shown in page.inner_text("#alerts-list")
     assert page.locator("#app img, #app .headline b, #app a").count() == 0
     assert page.evaluate("window.opened") is None
 
@@ -158,7 +162,8 @@ def test_hostile_text_and_links(engine: FakeEngine, open_page: Open) -> None:
 @pytest.mark.parametrize("size", SIZES, ids=lambda s: f"{s[0]}x{s[1]}")
 def test_nothing_overflows(engine: FakeEngine, open_page: Open, size: tuple[int, int]) -> None:
     engine.story("AMZN", LONG, 1)
-    word = engine.story("AMZN", "x" * 200, 30)
+    engine.story("AMZN", "x" * 200, 30)
+    word = engine.story("NVDA", "x" * 200, 1)
     for i in range(30):
         engine.story(
             "AMZN", LONG, 40 + i * 5, outlets=["reuters", "cnbc", "wsj", "businessinsider"]
@@ -171,12 +176,13 @@ def test_nothing_overflows(engine: FakeEngine, open_page: Open, size: tuple[int,
         && getComputedStyle(e).display !== 'inline').map(e => e.id + '.' + e.className)]"""
     page.wait_for_selector("#news-list li >> nth=20")
     assert page.evaluate(wide) == [0]
-    engine.push("alert", engine.alert("AMZN", -4.5, 0.1, story=word))
+    engine.push("alert", engine.alert("NVDA", -4.5, 0.1, story=word))
     expect_state(page, "alert")
     page.wait_for_timeout(350)
     assert page.evaluate(wide) == [0]
     page.keyboard.press("d")
-    expect_state(page, "digest")
+    page.wait_for_selector(".row .open")
+    page.wait_for_timeout(350)
     page.click(".row .open")
     page.wait_for_timeout(350)
     assert page.evaluate(wide) == [0]
@@ -214,13 +220,14 @@ def test_digest_shows_what_was_pushed_and_held_back(engine: FakeEngine, open_pag
         urls=("https://news.test/a", "https://news.test/b"),
         moves_pct=(2.7, 2.6),
     )
-    page = open_page(engine)
-    assert "2 alerts" in page.inner_text("#pill")
-    page.keyboard.press("d")
-    expect_state(page, "digest")
-    text = page.inner_text(".digest").replace("\n", " ")
-    order = ["ALERTS", "Market-wide: 3 of your 5 fell together", "HELD BACK", "+5.5%",
-             "since today's close", "Possible cause (1 outlet)", "QUIETER", "AMZN"]  # fmt: skip
+    page = open_page(engine, "/ui/?s=NVDA")
+    lead = " ".join(page.inner_text("#pill").split())
+    assert "AAPL +2" in lead and "up to -4.3% +1 more" in lead, "pushed before held back"
+    open_alerts(page)
+    text = " ".join(page.inner_text("#alerts-list").split())
+    order = ["Market-wide", "3 of your 5 fell together", "+5.5%", "since today's close",
+             "Possible cause", "Microsoft results beat", "held back", "AMZN",
+             "quieter"]  # fmt: skip
     at = [text.index(part) for part in order]
     assert at == sorted(at), text
     rows = page.evaluate("[...document.querySelectorAll('.row')].map(r => r.dataset.id)")
@@ -231,7 +238,7 @@ def test_digest_shows_what_was_pushed_and_held_back(engine: FakeEngine, open_pag
     assert links.all_inner_texts() == ["First story", "Second story"]
     assert "beats estimates / Apple revenue" in page.inner_text(f".row[data-id={pair.id}]")
     page.click("text=Mark all read")
-    page.wait_for_selector("text=You have not missed anything.")
+    page.wait_for_selector("#alerts-list >> text=No alerts")
     page.keyboard.press("Escape")
     expect_state(page, "rest")
     page.keyboard.press("2")
@@ -244,7 +251,7 @@ def test_long_digest_marks_only_what_was_seen(engine: FakeEngine, open_page: Ope
         engine.item(engine.alert("NVDA", 2.6, 10 + i, story=story, tier="digest"))
     page = open_page(engine)
     page.wait_for_selector("#pill >> text=25 in digest")
-    page.keyboard.press("d")
+    open_alerts(page)
     page.wait_for_selector(".row >> nth=4")
     assert page.locator(".row").count() == 5
     page.click("text=and 20 more")
@@ -262,7 +269,8 @@ def test_story_later_than_the_move_and_a_changed_move(engine: FakeEngine, open_p
     engine.alert("AMZN", -4.5, 18, story=story)  # no grade: a row from before the grades
     page = open_page(engine, "/ui/?s=AMZN")
     why = page.inner_text("#why")
-    assert "No clear cause yet. Latest headline: Amazon Web Services outage" in why
+    assert "No clear cause yet" in why
+    assert "Latest headline Amazon Web Services outage" in " ".join(why.split())
     assert "found 17 min after the move" in why and "was -4.5% at 16:03" in why
     assert "1 outlet, unconfirmed" in why
 
@@ -283,7 +291,7 @@ def test_news_that_is_not_a_price_step_keeps_its_own_words(
     engine.item(row)
     engine.item_changes = {"critical": True}  # added to the digest by the alert decisions
     page = open_page(engine, "/ui/?s=MSFT")
-    page.wait_for_selector("#why >> text=NEWS")
+    page.wait_for_selector("#why >> text=News")
     assert "cause" not in page.inner_text("#why")
     page.keyboard.press("d")
     page.wait_for_selector(".row >> text=critical")
@@ -313,13 +321,14 @@ def test_an_opinion_piece_leaves_no_trace_beside_a_move(
     story = engine.story("AMZN", "Why Amazon could double", 25, outlets=["fool"])
     a = engine.alert("AMZN", -4.5, 0.1, story=story, cause="none", sources=[], url=None,
                      reason="No clear cause yet.")  # fmt: skip
-    page = open_page(engine, "/ui/?s=AMZN")
+    page = open_page(engine, "/ui/?s=NVDA")
     engine.push("alert", a)
     expect_state(page, "alert")
+    first = page.inner_text("#pill")
+    page.keyboard.press("5")
     page.wait_for_selector("#news-list >> text=Motley Fool")
-    for part in ("#pill", "#why"):
-        text = page.inner_text(part)
-        assert "No clear cause yet." in text and "Fool" not in text and "outlet" not in text
+    for text in (first, page.inner_text("#why")):
+        assert "No clear cause yet" in text and "Fool" not in text and "outlet" not in text
 
 
 def test_latest_headline_is_the_newest_and_never_a_listicle(
@@ -328,14 +337,14 @@ def test_latest_headline_is_the_newest_and_never_a_listicle(
     engine.story("AAPL", "Apple small update", 10, event_type="product", score=10.0)
     engine.story("AAPL", "Apple big story", 300, event_type="big_deal", score=80.0)
     page = open_page(engine, "/ui/?s=AAPL")
-    page.wait_for_selector("#why >> text=LATEST HEADLINE")
+    page.wait_for_selector("#why >> text=Latest headline")
     assert "Apple small update" in page.inner_text("#why") and "16:11" in page.inner_text("#why")
     engine.stories["AAPL"].insert(
         0, engine.story("AAPL", "Why Apple could double", 1, event_type="opinion", id="op")
     )
     engine.stories["AAPL"].pop()
     page.keyboard.press("2")
-    page.wait_for_selector("#why >> text=LATEST COMPANY NEWS")
+    page.wait_for_selector("#why >> text=Latest company news")
     assert "Apple small update" in page.inner_text("#why")
 
 
@@ -362,7 +371,7 @@ def test_yesterday_is_never_called_today(engine: FakeEngine, open_page: Open) ->
     page.keyboard.press("d")
     page.wait_for_selector(".row >> text=since that day's close")
     assert "that day" in page.inner_text(".row >> nth=0")
-    assert "today" not in page.inner_text(".digest") + hero + why
+    assert "today" not in page.inner_text("#alerts-list") + hero + why
 
 
 def test_news_of_a_long_sleep_is_shown_until_read(engine: FakeEngine, open_page: Open) -> None:
@@ -386,10 +395,9 @@ def test_news_of_a_long_sleep_is_shown_until_read(engine: FakeEngine, open_page:
         page.reload()
         page.wait_for_selector("#watchlist .stock")
         page.wait_for_timeout(500)
-        page.keyboard.press("d")
-        page.wait_for_selector(".digest")
+        open_alerts(page)
         page.wait_for_timeout(300)
-        return page.inner_text(".digest")
+        return page.inner_text("#alerts-list")
 
     engine.now = datetime(2026, 12, 18, 10, tzinfo=UTC)
     held = engine.alert(
@@ -419,7 +427,7 @@ def test_first_visit_lists_a_day_not_the_history(engine: FakeEngine, open_page: 
     page = open_page(engine)
     page.keyboard.press("d")
     page.wait_for_selector(".row >> text=The new one")
-    text = page.inner_text(".digest")
+    text = page.inner_text("#alerts-list")
     assert "The late one" in text and "The old one" not in text
 
 
@@ -437,12 +445,13 @@ def test_alert_names_on_the_chart_do_not_touch(engine: FakeEngine, open_page: Op
 
 def test_a_hole_in_the_prices_is_a_hole_in_both_charts(engine: FakeEngine, open_page: Open) -> None:
     line = engine.prices("AMZN")
-    line.points = line.points[:60] + line.points[120:]
+    line.points = line.points[:120] + line.points[160:]
     engine.prices = lambda sym: line  # type: ignore[method-assign]
     page = open_page(engine, "/ui/?s=AMZN")
-    page.wait_for_selector("#watchlist .spark path")
-    d = str(page.get_attribute("#watchlist .spark path", "d"))
-    assert d.count("M") == 2, "two pieces, not one flat line across"
+    page.wait_for_selector("#watchlist .spark .line", state="attached")
+    for one in ("#watchlist .spark .line", "#plot .line"):
+        d = str(page.get_attribute(one, "d"))
+        assert d.count("M") == 2, "two pieces, not one flat line across"
 
 
 def test_a_group_move_is_never_shown_as_one_stocks_own(engine: FakeEngine, open_page: Open) -> None:
@@ -465,7 +474,7 @@ def test_a_group_move_is_never_shown_as_one_stocks_own(engine: FakeEngine, open_
     assert "-4.3%" not in page.inner_text("#why")
     page.keyboard.press("d")
     page.wait_for_selector(".row .head")
-    assert "up to -4.3% today" in " ".join(page.inner_text(".row .head").split())
+    assert "up to -4.3%" in " ".join(page.inner_text(".row .head").split())
 
     # Without a price from that time there is nothing to say about this stock.
     line = engine.prices("GOOGL")
@@ -491,7 +500,7 @@ def test_outlets_are_counted_once(engine: FakeEngine, open_page: Open, outlets: 
 
 
 def test_no_live_price_shows_no_percentage(engine: FakeEngine, open_page: Open) -> None:
-    page = open_page(engine)
+    page = open_page(engine, "/ui/pill.html")
     story = engine.story("NVDA", "Nvidia chief executive resigns", 1, event_type="exec_exit")
     a = engine.alert(
         "NVDA", -1.2, 0.1, story=story, kind="critical_news", price_stale=True, cause="likely",
@@ -509,6 +518,10 @@ def test_chart_by_keyboard_and_as_a_table(engine: FakeEngine, open_page: Open) -
     page = open_page(engine, "/ui/?s=AMZN")
     page.wait_for_selector("#plot svg")
     page.focus("#slider")
+    page.keyboard.press("Home")
+    assert str(page.get_attribute("#slider", "aria-valuetext")).startswith("14:30"), "the open"
+    page.keyboard.press("p")
+    page.wait_for_selector("#plot >> text=Pre-market")
     page.keyboard.press("Home")
     assert page.get_attribute("#slider", "aria-valuetext") == "13:01, 230.00"
     page.keyboard.press("PageDown")
@@ -541,7 +554,7 @@ def test_tab_reaches_everything_and_focus_shows(engine: FakeEngine, open_page: O
         if found:
             seen.add(found[0])
             assert found[1], f"no focus ring on {found[0]}"
-    assert {"btn", "face", "stock", "slider", "marker", "headline", "outlet"} <= seen
+    assert {"tab", "face", "stock", "slider", "marker", "headline", "outlet"} <= seen
 
 
 def test_moves_read_like_the_engine(engine: FakeEngine, open_page: Open) -> None:
@@ -600,3 +613,217 @@ def test_a_redraw_keeps_focus_scroll_and_place(engine: FakeEngine, open_page: Op
     page.wait_for_selector("#news-list li:first-child >> text=Brand new story")
     assert page.evaluate("document.activeElement.dataset.id") == before[1] and before[0] > 0
     assert engine.now - timedelta(minutes=1) < fresh.first_seen
+
+
+# ------------------------------------------------------------------ the page of docs/DESIGN.md
+OUTAGE = "Amazon Web Services outage disrupts major websites and payment providers"
+
+
+def test_every_headline_has_its_grade(engine: FakeEngine, open_page: Open) -> None:
+    engine.busy_day()
+    page = open_page(engine, "/ui/?s=AMZN")
+    why = page.inner_text("#why")
+    assert why.index("Possible cause") < why.index(OUTAGE) and "(1 outlet):" not in why
+    app = page.inner_text("#app")
+    assert app.count(OUTAGE) <= 2, "the reason and the list, and nowhere else"
+    assert "cause, above" in page.inner_text("#news-list li >> nth=0")
+    open_alerts(page)
+    for row in page.locator("#alerts-list .row").all_inner_texts():
+        assert "cause" in row.split("Amazon Web")[0]
+    for grade in page.locator("#watchlist .note:has(.told)").all_inner_texts():
+        assert "cause" in grade
+
+    notch = open_page(engine, "/ui/pill.html")
+    engine.push(
+        "alert",
+        engine.alert("AMZN", -4.6, 0.1, id="again", story=engine.stories["AMZN"][0],
+                     cause="possible", reason=f"Possible cause (1 outlet): {OUTAGE}"),
+    )  # fmt: skip
+    expect_state(notch, "alert")
+    notch.wait_for_timeout(400)
+    say = notch.locator("#pill .say")
+    assert len(OUTAGE) >= 70 and say.inner_text() == OUTAGE
+    assert say.evaluate("e => e.scrollHeight <= e.clientHeight"), "nothing is cut"
+
+
+@pytest.mark.parametrize(("size", "chart", "rows"), [((1512, 982), 1150, 9), ((1280, 800), 980, 7)])
+def test_the_room_goes_to_the_chart(
+    engine: FakeEngine, open_page: Open, size: tuple[int, int], chart: int, rows: int
+) -> None:
+    engine.busy_day()
+    page = open_page(engine, "/ui/", size)
+    page.wait_for_selector("#news-list li >> nth=17")
+    box = page.locator("#chart").bounding_box()
+    assert box and box["width"] >= chart
+    whole = """() => { const l = document.querySelector('#news-list').getBoundingClientRect();
+      return [...document.querySelectorAll('#news-list li')].filter(e =>
+        e.getBoundingClientRect().bottom <= l.bottom + 0.5).length }"""
+    assert page.evaluate(whole) == rows
+    last = page.locator(".stock >> nth=4").bounding_box()
+    foot = page.locator("#keys").bounding_box()
+    assert last and foot and 0 <= foot["y"] - last["y"] - last["height"] <= 16
+
+
+def test_the_chart_is_the_trading_day(engine: FakeEngine, open_page: Open) -> None:
+    engine.busy_day()
+    page = open_page(engine, "/ui/?s=AMZN")
+    page.wait_for_selector("#plot svg")
+    assert page.locator("#plot .band").count() == 0
+    page.keyboard.press("p")
+    page.wait_for_selector("#plot .band", state="attached")
+    page.reload()
+    page.wait_for_selector("#plot .band", state="attached")
+    page.keyboard.press("p")
+    page.wait_for_function("() => !document.querySelector('#plot .band')")
+    texts = page.evaluate("[...document.querySelectorAll('#plot text')].map(e => e.textContent)")
+    assert texts and not [x for x in texts if x.startswith("+")]
+    floor, top = page.evaluate(
+        """() => [document.querySelector('#plot .floor').getBoundingClientRect().bottom,
+        Math.min(...[...document.querySelectorAll('.marker')].map(e =>
+          e.getBoundingClientRect().top))]"""
+    )
+    assert top >= floor, "the numbers have their own lane"
+
+
+def test_the_crosshair_goes_away(engine: FakeEngine, open_page: Open) -> None:
+    page = open_page(engine, "/ui/?s=AMZN")
+    page.wait_for_selector("#plot svg")
+    page.click("#chart", position={"x": 400, "y": 150})
+    assert page.is_visible("#cross-text")
+    page.mouse.move(100, 500)
+    page.wait_for_timeout(50)
+    assert page.is_hidden("#cross-text"), "a click leaves nothing behind"
+    page.hover("#chart", position={"x": 300, "y": 150})
+    page.wait_for_timeout(3300)
+    assert page.is_hidden("#cross-text"), "nor does a mouse at rest"
+    page.focus("#slider")
+    page.keyboard.press("ArrowLeft")
+    page.wait_for_timeout(3300)
+    assert page.is_visible("#cross-text"), "the keyboard keeps it"
+
+
+def test_a_quiet_day_is_full_and_calm(engine: FakeEngine, open_page: Open) -> None:
+    engine.quiet_day()
+    page = open_page(engine)
+    page.wait_for_selector("#news-list >> text=Other stocks")
+    assert "NVDA" in page.inner_text("#hero"), "no alert: the biggest mover"
+    right = page.inner_text("#main") + page.inner_text("#news")
+    assert "No alerts today." in right and "All five are under 1%" in right
+    page.click("#news-list >> text=Apple said to test")
+    page.wait_for_selector("#hero >> text=AAPL")
+    assert "Apple said to test" in page.inner_text("#news-list li.on")
+    page.keyboard.press("3")
+    page.wait_for_selector("#hero >> text=MSFT")
+    page.wait_for_timeout(100)
+    right = page.inner_text("#main") + page.inner_text("#news")
+    assert right.count("No news") == 1
+
+    notch = open_page(engine, "/ui/pill.html")
+    notch.click("#pill button")
+    notch.wait_for_selector(".calm .spark path >> nth=9", state="attached")
+    rows = [" ".join(r.split()) for r in notch.locator(".calm").all_inner_texts()]
+    assert len(rows) == 5 and rows[0].startswith("NVDA") and rows[0].endswith("+0.6% 1 story")
+    assert rows[1].endswith("2 stories") and rows[2].endswith("no news")
+    text = notch.inner_text(".digest")
+    assert "No alerts" in text and "Market closes 21:00" in text
+
+
+def test_opens_on_the_unread_alert(engine: FakeEngine, open_page: Open) -> None:
+    engine.alert("MSFT", 1.4, 30)
+    page = open_page(engine)
+    page.wait_for_selector("#hero >> text=MSFT")  # and not AMZN, which moved more
+
+
+def test_an_alert_on_the_stock_in_front_of_him(engine: FakeEngine, open_page: Open) -> None:
+    page = open_page(engine, "/ui/?s=AMZN")
+    engine.push("alert", engine.alert("AMZN", -4.5, 0.1, id="seen"))
+    page.wait_for_selector("#plot .alert-line", state="attached")
+    page.wait_for_timeout(300)
+    assert pill_state(page) == "rest", "it changed in place"
+
+    page.evaluate("document.hasFocus = () => false")
+    engine.push("alert", engine.alert("AMZN", -7.5, 0.1, id="away", ladder_level=7))
+    expect_state(page, "alert")
+    page.wait_for_timeout(400)
+    box = page.locator(".shape").bounding_box()
+    assert box and box["y"] + box["height"] <= 48, "one line in the header, over nothing"
+    page.keyboard.press("Escape")
+    expect_state(page, "missed")
+    page.evaluate("document.hasFocus = () => true")
+    page.mouse.move(300, 300)
+    page.mouse.move(310, 300)
+    expect_state(page, "rest")
+
+
+@pytest.mark.parametrize("scheme", ["dark", "light"])
+@pytest.mark.parametrize("day", ["busy", "quiet"])
+def test_sizes_targets_and_contrast(
+    engine: FakeEngine, open_page: Open, day: str, scheme: str
+) -> None:
+    getattr(engine, f"{day}_day")()
+    page = open_page(engine, "/ui/", color_scheme=scheme)
+    page.wait_for_selector("#news-list li")
+    page.wait_for_timeout(300)
+    check = """() => { const out = [];
+      const cv = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+      const rgba = c => { cv.clearRect(0, 0, 1, 1); cv.fillStyle = c; cv.fillRect(0, 0, 1, 1);
+        return [...cv.getImageData(0, 0, 1, 1).data]; };
+      const lum = c => { const [r, g, b] = c.map(v => (v /= 255) <= .03928 ? v / 12.92
+        : ((v + .055) / 1.055) ** 2.4); return .2126 * r + .7152 * g + .0722 * b; };
+      const sizes = new Set();
+      const walk = document.createTreeWalker(document.querySelector('#app'), 4);
+      while (walk.nextNode()) { const e = walk.currentNode.parentElement;
+        if (!walk.currentNode.nodeValue.trim() || e.closest('.sr') || !e.getClientRects().length)
+          continue;
+        const s = getComputedStyle(e); sizes.add(parseFloat(s.fontSize));
+        let bg = e;
+        while (rgba(getComputedStyle(bg).backgroundColor)[3] < 250) bg = bg.parentElement;
+        const a = lum(rgba(e.closest('svg') ? s.fill : s.color).slice(0, 3));
+        const b = lum(rgba(getComputedStyle(bg).backgroundColor).slice(0, 3));
+        const ratio = (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
+        if (ratio < 4.5) out.push(walk.currentNode.nodeValue + ' ' + ratio.toFixed(2)); }
+      for (const e of document.querySelectorAll('#app button, #app a')) {
+        const r = e.getBoundingClientRect(); const row = e.closest('.item');
+        if (r.width && r.height < 24 && !row) out.push(e.textContent + ' is ' + r.height); }
+      return [out, [...sizes].sort((a, b) => a - b)]; }"""
+    faults, sizes = page.evaluate(check)
+    assert faults == []
+    assert min(sizes) == 12 and len(sizes) <= 6, sizes
+
+
+def test_a_new_price_moves_nothing(engine: FakeEngine, open_page: Open) -> None:
+    page = open_page(engine, "/ui/?s=AMZN")
+    page.wait_for_selector("#why .grade")
+    where = """() => ['.price', '#why', '#chart', '.stock .px', '.stock .mv', '#tabs'].map(q => {
+      const r = document.querySelector(q).getBoundingClientRect();
+      return [q, r.x, r.y, r.width, r.height] })"""
+    before = page.evaluate(where)
+    engine.moves["AMZN"], engine.moves["NVDA"] = -4.8, -0.9
+    for sym in ("AMZN", "NVDA"):
+        engine.push("ticker", engine.ticker(sym))
+    page.wait_for_selector("#hero >> text=218.96")
+    assert page.evaluate(where) == before
+
+
+def test_the_parts_of_a_reason_lose_nothing(engine: FakeEngine, open_page: Open) -> None:
+    """Grade and headline on two lines say what ``wording.py`` says on one."""
+    page = open_page(engine)
+    head = "Amazon Web Services outage"
+    cases = [
+        (wording.cause_text(Cause.LIKELY, head), "likely", ["Likely cause", head, ""]),
+        (wording.cause_text(Cause.POSSIBLE, head, outlets=2), "possible",
+         ["Possible cause", head, ""]),
+        (wording.cause_text(Cause.NONE, head), "none", ["No clear cause yet", "", head]),
+        (wording.no_cause_text(timedelta(hours=2)), "none", ["No clear cause found", "", ""]),
+        ("No clear news yet.", None, ["No clear news yet", "", ""]),
+        ("Possible cause (1 outlet): Likely cause: a study", "possible",
+         ["Possible cause", "Likely cause: a study", ""]),
+    ]  # fmt: skip
+    got = page.evaluate(
+        """async cases => { const t = await import('/ui/text.js');
+          return cases.map(([reason, cause]) => { const w = t.told({ reason, cause,
+            kind: 'price_only', story_id: 'st', reason_status: 'unsummarised', ladder_level: 4,
+            tickers: ['AMZN'] }); return [w.grade, w.text, w.latest] }) }""",
+        [c[:2] for c in cases],
+    )
+    assert got == [c[2] for c in cases]

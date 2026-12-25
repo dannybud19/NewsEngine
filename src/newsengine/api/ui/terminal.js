@@ -126,7 +126,7 @@ export function drawStock() {
       "p",
       { class: "when" },
       facts([
-        !at ? "no price yet" : k.session === "closed" ? h("span", {}, "Market closed · last price ", at) : k.stale ? h("span", {}, "old price, from ", at) : h("span", {}, "at ", at),
+        !at ? "no price yet" : k.session === "closed" ? h("span", {}, "Market closed · last price ", at) : k.stale ? h("span", {}, "old price, ", at) : h("span", {}, "at ", at),
         k.confidence === "low" && k.price !== null ? "low confidence" : "",
         k.ref_provisional ? "close not confirmed" : "",
       ]),
@@ -227,6 +227,7 @@ function drawWhy(k, now) {
         m.value === null ? [m.unit, m.rest].filter(Boolean).join(", ") : null,
         was && h("span", {}, was),
         group || !sources.length ? null : h("span", { class: "links" }, outletLinks(sources, story?.outlets).slice(0, 4)),
+        w.basis ? null : w.count,
         group ? null : t.foundLater(a, story),
       ]),
     ),

@@ -99,6 +99,13 @@ def open_page(browser: Browser) -> Iterator[Open]:
     assert not problems, problems
 
 
+def open_alerts(page: Page) -> None:
+    """``D``: the tab beside the news on a wide page."""
+    page.keyboard.press("d")
+    page.wait_for_selector("#alerts-list:not([hidden]) li")
+    page.wait_for_timeout(50)
+
+
 def pill_state(page: Page) -> str:
     return str(page.get_attribute("#pill", "data-state"))
 
