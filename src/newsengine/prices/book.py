@@ -212,6 +212,17 @@ class PriceBook:
         for old in sorted(st.own_closes)[:-_OWN_CLOSES_KEPT]:
             del st.own_closes[old]
 
+    def _keep_close(
+        self, st: _Ticker, d: date, price: float, source: str, *, replace: bool = False
+    ) -> None:
+        """Remember the close of a day that is no longer the reference, for ``day_ref``."""
+        hours = self.calendar.regular_hours(d)
+        if hours is None or (d in st.own_closes and not replace):
+            return
+        st.own_closes[d] = (price, hours[1] - OWN_CLOSE_WINDOW, source)
+        for old in sorted(st.own_closes)[:-_OWN_CLOSES_KEPT]:
+            del st.own_closes[old]
+
     def seed_close(
         self, ticker: str, close_date: date, price: float, source: str = OWN_SOURCE
     ) -> None:
@@ -253,6 +264,8 @@ class PriceBook:
         checks = dated + ([own] if own is not None else [])
         for c in cands:
             if c.close_date is not None and c.close_date != close_d:
+                if c.close_date < close_d:  # what a price of that earlier day is shown against
+                    self._keep_close(st, c.close_date, c.price, c.source)
                 log.info(
                     "price.ref_wrong_date",
                     ticker=ticker,
@@ -307,6 +320,9 @@ class PriceBook:
         the current price only [review #16 item 2, O-39, O-50]."""
         if st.ref == ref:
             return
+        old = st.ref
+        if old is not None and old.time < ref.time and not old.provisional:
+            self._keep_close(st, ny_date(old.time), old.price, old.source, replace=True)
         st.ref = ref
         st.streaks.clear()
         st.confirmed.clear()
@@ -546,6 +562,23 @@ class PriceBook:
             return self.pin_reference(ticker, day, [])
         return None
 
+    def day_ref(self, ticker: str, now: datetime) -> PinnedRef | None:
+        """The previous close as the page needs it: of the day the latest price is from. On a
+        weekend, and at 04:00 ET before the first trade, that is an earlier day, and against
+        its own close every stock would read 0.0%. Never used for an alert."""
+        today = self.current_ref(ticker, now)
+        st = self._get(ticker)
+        if st.last is None:
+            return today
+        day = self.calendar.session_day(st.last.observed_at)
+        if day >= self.calendar.session_day(now):
+            return today
+        if st.ref is not None and st.ref.session_day == day:
+            return st.ref
+        close_t = self.expected_close(day)
+        kept = st.own_closes.get(ny_date(close_t))
+        return None if kept is None else PinnedRef(kept[0], close_t, kept[2], False, day)
+
     def state(self, ticker: str, now: datetime | None = None) -> PriceState:
         st = self._get(ticker)
         now = self._now(now, st)
@@ -624,13 +657,14 @@ class PriceBook:
         return best
 
     def latest_view(self, ticker: str, now: datetime | None = None) -> LatestPrice | None:
-        """The API view keeps the day move against the previous close at every hour; alerts
-        after the close use today's close (``state``) [O-76]."""
+        """The API view keeps the day move against the previous close at every hour, and a price
+        of an earlier day keeps the move of that day; alerts after the close use today's close
+        (``state``) [O-76]."""
         st = self._get(ticker)
         if st.last is None:
             return None
         s = self.state(ticker, now)
-        prev = self.current_ref(ticker, self._now(now, st))
+        prev = self.day_ref(ticker, self._now(now, st))
         assert s.price is not None and s.observed_at is not None and s.provider is not None
         return LatestPrice(
             symbol=s.ticker,
@@ -641,7 +675,7 @@ class PriceBook:
             prev_close_time=None if prev is None else prev.time,
             ref_source=None if prev is None else prev.source,
             ref_provisional=bool(prev and prev.provisional),
-            move_day_pct=s.move_prev_close,
+            move_day_pct=None if prev is None else pct(s.price, prev.price),
             session=s.session,
             extended=s.extended,
             stale=s.freshness is not Freshness.FRESH,
