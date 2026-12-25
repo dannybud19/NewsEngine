@@ -288,6 +288,27 @@ export const SESSION = {
 };
 /** Never shown as a stock's headline: talk about the stock, and routine forms [O-80]. */
 export const NEVER_QUOTED = ["opinion", "price_explainer", "insider"];
+/** @type {Record<string, string>} */
+export const EVENT = {
+  takeover_target: "takeover",
+  gov_action: "government action",
+  guidance: "guidance",
+  exec_exit: "executive exit",
+  earnings: "earnings",
+  major_legal: "legal",
+  ma_acquirer: "acquisition",
+  security_incident: "security or outage",
+  exec_change_planned: "executive change",
+  big_deal: "deal",
+  capital_action: "capital",
+  analyst: "analyst",
+  product: "product",
+  legal_minor: "legal",
+  insider: "insider trade",
+  price_explainer: "price comment",
+  opinion: "opinion",
+  other: "",
+};
 /** What the next session change is, in words. The time follows. @type {Record<string, string>} */
 export const NEXT = {
   pre: "Market opens",
