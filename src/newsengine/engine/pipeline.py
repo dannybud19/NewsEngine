@@ -1766,6 +1766,7 @@ class Engine:
         return {
             "version": __version__,
             "now": now,
+            "next_session_change": self.calendar.next_session_change(now),
             "started_at": self.started_at,
             "uptime_s": None
             if self.started_at is None

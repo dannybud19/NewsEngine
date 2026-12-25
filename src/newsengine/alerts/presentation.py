@@ -1,6 +1,7 @@
 """O-71(f): project market-wide rows for a single delivery, never for the gates."""
 
 import json
+import re
 from collections.abc import Iterable
 from datetime import datetime
 
@@ -83,6 +84,23 @@ def lead_text(a: Alert) -> str | None:
     if a.ladder_level is None and leads_with_news(day, a.move_since_news_pct, early_move=early):
         return move_text(day, a.move_since_news_pct, early_move=early)
     return None
+
+
+_GRADE = re.compile(r"^(?:Likely cause|Possible cause \((\d+) outlets?\)): ")
+
+
+def reason_parts(a: Alert) -> tuple[str, int | None]:
+    """The headline without the grade in front of it, and how many outlets carry it, so that a
+    page can set the grade on its own line [O-99]. A reason that is not ``grade: headline``
+    ("No clear cause yet.", say) comes back whole. The grade itself is ``Alert.cause``: whoever
+    shows the headline alone has to show that beside it."""
+    found = _GRADE.match(a.reason)
+    text = a.reason[found.end() :] if found else a.reason
+    if found and found.group(1):
+        return text, int(found.group(1))
+    if a.kind is AlertKind.MARKET_WIDE:
+        return text, None
+    return text, len({s.outlet for s in a.sources if s.outlet}) or None
 
 
 def group_label(total: int, shown: int) -> str:

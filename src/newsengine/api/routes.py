@@ -32,6 +32,7 @@ from pydantic import AfterValidator
 from newsengine.alerts.presentation import present_direction
 from newsengine.api.schemas import (
     AlertPage,
+    AlertView,
     DigestView,
     HealthStatus,
     PriceHistory,
@@ -140,7 +141,9 @@ async def alerts(
     seqs = [a.seq for a in rows if a.seq is not None]
     nxt = max(seqs) if seqs and len(rows) >= limit else None
     return AlertPage(
-        items=[present_direction(r) for r in rows], count=len(rows), next_after_seq=nxt
+        items=[AlertView.of(present_direction(r)) for r in rows],
+        count=len(rows),
+        next_after_seq=nxt,
     )
 
 
