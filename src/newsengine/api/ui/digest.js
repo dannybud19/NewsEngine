@@ -11,7 +11,7 @@ import { state } from "./store.js";
 
 const FIRST = 5; // quieter rows before "and N more"
 
-/** @typedef {"" | "held back" | "quieter"} Part */
+/** @typedef {"" | "kept for the digest"} Part */
 
 /** Everything a row says, whatever surface it is on. @param {store.Row} row @param {Part} part */
 function read(row, part) {
@@ -28,6 +28,7 @@ function read(row, part) {
     : { grade: "News", text: t.tidy(item.one_line), latest: "", claude: false,
         basis: item.unconfirmed ? t.outletCount(1, true) : "" };
   const found = a ? t.foundLater(a, story) : "";
+  const moved = a ? store.movedOn(a) : null; // the row keeps the alert's number and says today's
   return {
     id: row.id, a, item, syms, story, m, paired, w,
     unread: store.isUnread(a),
@@ -36,6 +37,7 @@ function read(row, part) {
     // "today" needs no word. Everything else is said.
     unit: m.value === null || m.unit !== "today" ? m.unit : "",
     basis: [
+      moved === null ? "" : h("span", { class: "now" }, "now ", move(moved)),
       w.basis,
       w.claude ? "written by Claude" : "",
       a && store.causeFound(a) ? "cause found" : "",
@@ -124,8 +126,8 @@ function rows(draw) {
   const rest = d.quieter.length - shown.length;
   return [
     d.sent.map((r) => draw(r, "")),
-    d.held.map((r) => draw(r, "held back")),
-    shown.map((r) => draw(r, "quieter")),
+    d.held.map((r) => draw(r, "kept for the digest")),
+    shown.map((r) => draw(r, "")),
     rest > 0
       ? h("li", { "data-key": "rest", class: "rest" }, h("button", { class: "all", "data-act": "all" }, `and ${rest} more`))
       : null,
@@ -183,7 +185,7 @@ export function digest(notch) {
       "header",
       {},
       h("h2", { tabindex: "-1", id: "digest-title" }, empty ? t.T.nothing : t.T.awayTitle),
-      h("span", { class: "since" }, since()),
+      h("span", { class: "since" }, empty ? since() : ["since ", clock(state.since || store.awayFrom())]),
       h("button", { class: "x", "data-act": "back", "aria-label": "Close the digest" }),
     ),
     h(
@@ -198,7 +200,7 @@ export function digest(notch) {
       {},
       h("span", { class: "quiet" }, empty ? nextChange() : nothingFrom(d.quiet)),
       empty ? null : h("button", { class: "btn", "data-act": "readall" }, "Mark all read"),
-      state.host === "pill" ? h("button", { class: "btn", "data-act": "terminal" }, "Terminal") : null,
+      state.host === "pill" ? h("button", { class: "btn", "data-act": "terminal" }, "Open NewsEngine") : null,
     ),
   );
 }

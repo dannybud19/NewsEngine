@@ -3,7 +3,7 @@
 // numbered buttons in a lane of their own below.
 
 import { byId, h, svg, update } from "./dom.js";
-import { paints, range, trace } from "./line.js";
+import { paint, range, side, trace } from "./line.js";
 import * as store from "./store.js";
 import { state } from "./store.js";
 import * as t from "./text.js";
@@ -83,23 +83,22 @@ function drawing(m, /** @type {any} */ tick) {
   // Prices: 3 or 4 round numbers, and never on top of the close or the last price.
   const last = line[line.length - 1].p;
   const refY = y(m.ref);
-  let lastY = y(last);
-  // Below the close there is one more word to clear.
-  if (lastY - refY < 36 && lastY >= refY) lastY = refY + 36;
-  else if (refY - lastY < 24 && lastY < refY) lastY = refY - 24;
+  const lastY = y(last); // always beside its dot
+  const near = Math.abs(lastY - refY) < 36; // then the close is named inside the chart
   const s = step(m.hi - m.lo, 4.5, PRICE_STEPS);
   for (let p = Math.ceil(m.lo / s) * s; p <= m.hi; p += s) {
     const at = y(p);
-    if (at > bottom - 8 || at < TOP + 4 || Math.abs(at - refY) < 6) continue;
+    if (at > bottom - 8 || at < TOP + 4 || Math.abs(at - lastY) <= 20) continue;
+    if (near ? Math.abs(at - refY) < 6 : at > refY - 18 && at < refY + 32) continue;
     parts.push(svg("line", { class: "grid", x1: 0, x2: w, y1: at, y2: at }));
-    if ((at < refY - 18 || at > refY + 32) && Math.abs(at - lastY) > 20) {
-      parts.push(svg("text", { class: "axis", x: w + 12, y: at + 4 }, t.price(p)));
-    }
+    parts.push(svg("text", { class: "axis", x: w + 12, y: at + 4 }, t.price(p)));
   }
 
   // Times: whole quarters and hours.
   const every = step(m.end - m.first, Math.max(2, Math.min(8, w / 110)), TIME_STEPS);
-  const start = beforeOpen(m).length ? 190 : m.edge + 18;
+  const older = beforeOpen(m).length > 0;
+  const start = older ? 190 : m.edge + 72;
+  if (!older) parts.push(svg("text", { class: "axis", x: m.edge, y: bottom + LANE + 20 }, t.time(m.first)));
   for (let at = Math.ceil(m.first / every) * every; at <= m.end; at += every) {
     const px = x(at);
     if (px < start || px > w - 18) continue;
@@ -115,19 +114,26 @@ function drawing(m, /** @type {any} */ tick) {
 
   // The last close, then the day itself.
   const ys = line.map((p) => y(p.p));
-  parts.push(paints("day", Math.min(...ys), refY, Math.max(...ys)));
+  const day = side(last, m.ref);
+  parts.push(paint("day", day, Math.min(...ys), refY, Math.max(...ys)));
   if (tick?.ref_price) {
     parts.push(svg("line", { class: "close", x1: 0, x2: w, y1: refY, y2: refY }));
-    parts.push(svg("text", { class: "axis ref", x: w + 12, y: refY + 4 }, t.price(m.ref)));
-    parts.push(svg("text", { class: "ref-name", x: w + 12, y: refY + 19 }, "last close"));
+    if (near) {
+      const above = ys[0] >= refY; // on the side the line does not start on
+      parts.push(svg("text", { class: "ref-in", x: m.edge, y: refY + (above ? -9 : 18) },
+        svg("tspan", {}, "last close "), svg("tspan", { class: "num" }, t.price(m.ref))));
+    } else {
+      parts.push(svg("text", { class: "axis ref", x: w + 12, y: refY + 4 }, t.price(m.ref)));
+      parts.push(svg("text", { class: "ref-name", x: w + 12, y: refY + 19 }, "last close"));
+    }
   }
   // Colour belongs to market hours. Other hours are grey, unless there is nothing else yet.
   const open = line.some((p) => p.s === "regular");
   const pieces = split(line, open);
   for (const { points, on } of pieces) {
     const d = trace(points, x, y, refY);
-    if (on) parts.push(svg("path", { class: "area", d: d.area, fill: "url(#day-fill)" }));
-    parts.push(svg("path", { class: `line${on ? "" : " ext"}`, d: d.line, ...(on ? { stroke: "url(#day-line)" } : {}) }));
+    if (on) parts.push(svg("path", { class: "area", d: d.area, fill: "url(#day)" }));
+    parts.push(svg("path", { class: `line ${on ? day : "ext"}`, d: d.line }));
   }
 
   // Where an alert went out. Names that would touch go one line down.
@@ -145,16 +151,15 @@ function drawing(m, /** @type {any} */ tick) {
     const unread = store.isUnread(a) ? " unread" : "";
     parts.push(svg("line", { class: `alert-line${unread}`, x1: px, x2: px, y1: TOP - 14 + row * 18, y2: bottom }));
     parts.push(
-      svg("text", { class: `alert-name${unread}`, x: px + (flip ? -8 : 8), y: TOP - 5 + row * 18, "text-anchor": flip ? "end" : "start" },
+      svg("text", { class: "alert-name", x: px + (flip ? -8 : 8), y: TOP - 5 + row * 18, "text-anchor": flip ? "end" : "start" },
         svg("tspan", {}, "alert "), svg("tspan", { class: "num" }, t.time(at))),
     );
   }
 
   // The price now: a dot on the line and its number on the axis.
-  const side = last === m.ref ? "flat" : last > m.ref ? "up" : "down";
   const lx = x(m.lastT);
   const ly = y(last);
-  parts.push(svg("circle", { class: `halo ${side}`, cx: lx, cy: ly, r: 8 }), svg("circle", { class: `last-dot ${side}`, cx: lx, cy: ly, r: 3.5 }));
+  parts.push(svg("circle", { class: `halo ${day}`, cx: lx, cy: ly, r: 8 }), svg("circle", { class: `last-dot ${day}`, cx: lx, cy: ly, r: 3.5 }));
   parts.push(
     svg("rect", { class: "last-box", x: w + 4, y: lastY - 11, width: t.price(last).length * 7.2 + 16, height: 22, rx: 11 }),
     svg("text", { class: "last", x: w + 12, y: lastY + 4 }, t.price(last)),

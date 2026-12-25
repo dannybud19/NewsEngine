@@ -1,7 +1,7 @@
 ---
 version: 1
 name: NewsEngine
-description: A private market desk for one person. Calm like a private bank, exact like an instrument. Near-black layered surfaces, light editorial headlines, mono numerals, one chart as the hero, and a single warm signal colour that means "you have not seen this".
+description: A private market desk for one person. Calm like a private bank, exact like an instrument. Near-black layered surfaces, large calm headlines, mono numerals, one chart as the hero, and a single warm signal colour that means "you have not seen this".
 
 fonts:
   sans: "Geist (variable, OFL, served locally)"      # headlines, sentences, labels, buttons
@@ -59,11 +59,11 @@ that carries no meaning. Quiet is the normal state and has to look intended, nev
 
 | We take | From | How we use it |
 |---|---|---|
-| Light display weight, tight tracking, editorial calm. Colour as atmosphere, not decoration | ElevenLabs | The reason is a light 28 px sentence. One soft glow behind the hero |
+| Restrained display weight, tight tracking, editorial calm. Colour as atmosphere, not decoration | ElevenLabs | The reason is one 28 px sentence at weight 400. One soft glow behind the hero |
 | Depth from tone and soft light instead of lines. Fully round controls. Weights 320 to 400 at display size | Google Gemini | Panels differ by tone. Hairlines only between rows |
 | Nocturnal private-bank mood, translucent pills, large quiet figures | Mercury | Price at 44 px, regular weight |
 | Near-black ladder of surfaces, one accent, dense but luxurious | Linear | canvas, surface-1, 2, 3 and one signal colour |
-| The chart is the screen. Line and fill carry the direction. Tabular numerals always | Robinhood | One wide chart, coloured line, gradient fill to the last close |
+| The chart is the screen. Line and fill carry the direction. Tabular numerals always | Robinhood | One wide chart, one line colour for the day, gradient fill to the last close |
 | Light and dark are both first class. Small loaded colours for status only | Microsoft Fluent (Teams) | Follows the Mac's appearance |
 | A black shape that belongs to the hardware, with curved shoulders | FocusIsland, DynamicNotchKit, MewNotch | The pill |
 | Number, facts, wide chart, rows | stockbar, ticker | Order of the main panel |
@@ -78,15 +78,21 @@ analyses, not the companies' own documents. We borrow principles, never logos, n
 2. **Sans for language, mono for data.** A sentence is never set in mono. A number is never set in sans.
 3. **One signal colour.** Amber means unread. Selection is tone (surface-2), focus is a 2 px ink ring.
 4. **Direction has three carriers:** colour, arrow or sign, and the side of the close line. Never colour alone.
+   A line has one colour for the whole day: the last price against the last close. It does not change where it
+   touches the close; the dashed line shows the side. In the small charts a day under 1% is grey, without a fill.
 5. **One glow.** A very soft radial light behind the hero, tinted by the day's direction, neutral when flat
    (under 1%). At most 10% opacity. It never moves.
 6. **Tone before lines.** A border needs a reason. No box inside a box.
-7. **Say it once.** An alert's sentence appears once in the main panel; other places point to it.
-8. **Quiet is designed.** Five calm lines, one sentence, no apology.
-9. **Honest states look calm too:** old prices, offline, alerts on hold. Plain words, no red banners.
+7. **Say it once.** An alert's sentence appears once in the main panel; other places point to it. A headline
+   that stands in the list is not repeated above the chart.
+8. **Quiet is designed.** Five calm lines, one sentence, no apology. The news panel is as high as the news of
+   the day and the chart takes the rest, so no half panel stands empty.
+9. **Honest states look calm too:** old prices, offline, alerts on hold. Plain words, no red banners. A number
+   that can stand for hours is the number of now, or its time stands beside it.
 10. **Nothing leaves the Mac.** Fonts, icons and scripts are served locally. Strict CSP.
 
 ## Do not
 
-Gradients on text, neon, glass on glass, drop shadows inside the page, emoji, all-caps labels, badges in rows,
+A permanent list of shortcuts (the keys work, and `?` in the header lists them), engine words such as "tier" or
+"quieter", gradients on text, neon, glass on glass, drop shadows inside the page, emoji, all-caps labels, badges in rows,
 skeleton shimmer, more than six type sizes on one screen, a second accent, candles, volume, a price tape.

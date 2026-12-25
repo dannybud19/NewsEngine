@@ -49,15 +49,24 @@ function ends(kind, notch) {
     case "stale":
       return [["prices old"], [clock(store.lastPriceAt())]];
     case "missed": {
-      const wrong = trouble();
-      const what = wrong ? troubleText(wrong) : ""; // "prices old 16:20"
+      const wrong = trouble() || (store.onHold() ? "hold" : "");
+      const what = wrong === "hold" ? "price alerts on hold" : wrong ? troubleText(wrong) : ""; // "prices old 16:20"
       const bang = wrong ? [h("b", { class: "bang", title: what }, "!"), sr(what)] : [];
       // Two or more: the one that matters most by name, and how many wait behind it.
       const a = marks[0];
       const m = t.alertMove(a, now);
-      const right = store.causeFound(a) ? "cause found" : m.value === null ? m.unit : move(m.value, t.upTo(a));
+      // This mark can stand for hours, so it shows the move of now. Only the alert's own number
+      // is known for a group, another day or an old price: then its time stands beside it.
+      const live = store.liveMove(a);
+      const right = store.causeFound(a)
+        ? "cause found"
+        : live !== null
+          ? move(live)
+          : m.value === null
+            ? m.unit
+            : [move(m.value, t.upTo(a)), clock(a.created_at)];
       const others = marks.length > 1 ? [h("span", {}, num(`+${marks.length - 1}`), t.symbols(a).length > 1 ? " more" : "")] : [];
-      return [[...mark, h("b", { class: "sym" }, t.shortSymbols(a))], [right, ...others, ...bang]];
+      return [[...mark, h("b", { class: "sym" }, t.shortSymbols(a))], [right, others, bang].flat()];
     }
     default: {
       const hold = store.onHold();

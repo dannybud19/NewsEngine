@@ -20,6 +20,7 @@
       size(w, h) {
         document.documentElement.style.setProperty("--notch-w", `${w}px`);
         document.documentElement.style.setProperty("--notch-h", `${h}px`);
+        document.documentElement.style.setProperty("--bar-h", `${h}px`); // h covers the menu bar
       },
       /** The pointer came or left: WebKit does not say so in a window without the keyboard.
        * @param {boolean} on */

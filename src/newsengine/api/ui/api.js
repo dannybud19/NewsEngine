@@ -142,11 +142,12 @@ async function readSlow() {
 export const loadDay = () => all(readRecent(), ...symbolsNow().map((s) => readPrices(s)));
 
 async function readEverything() {
-  await all(readHealth(), readTickers()); // the clock first: the other questions need a time
+  // The clock first: the other questions need a time. The news of the day decides the layout.
+  await all(readHealth(), readTickers(), ...(state.host === "terminal" ? [readRecent()] : []));
   for (const s of symbolsNow()) reread.add(s);
   await readSlow();
   if (state.host === "terminal") {
-    await all(readRecent(), ...symbolsNow().filter((s) => s !== state.sel).map(readStock));
+    await all(...symbolsNow().filter((s) => s !== state.sel).map(readStock));
   }
 }
 

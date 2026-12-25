@@ -10,6 +10,14 @@ import { symbols } from "./text.js";
 /** Where the focus goes back to when a layer closes. @type {HTMLElement | null} */
 let before = null;
 
+/** Focus that the page moves by itself, not he with Tab: it shows no ring. @param {Element | null} el */
+function place(el) {
+  if (!(el instanceof HTMLElement)) return;
+  el.dataset.placed = "";
+  el.addEventListener("blur", () => delete el.dataset.placed, { once: true });
+  el.focus({ preventScroll: true });
+}
+
 /** Keep the address in step, so a reload lands on the same stock and story. */
 function remember() {
   const q = new URLSearchParams({ s: state.sel });
@@ -40,7 +48,7 @@ function reveal(focus) {
   setTimeout(() => {
     const row = byId("news-list")?.querySelector("li.on");
     row?.scrollIntoView({ block: "nearest" });
-    if (focus) /** @type {HTMLElement | null} */ (row?.querySelector("button"))?.focus({ preventScroll: true });
+    if (focus) place(row?.querySelector("button") ?? null);
   }, 20);
 }
 
@@ -71,6 +79,7 @@ function openStory() {
 /** @param {"digest" | "help"} layer */
 export function openLayer(layer) {
   if (!state.layer) before = /** @type {HTMLElement | null} */ (document.activeElement);
+  if (layer === "digest") state.since = store.sinceRead();
   store.set({ layer, popup: null, allQuieter: false });
   if (layer === "digest") focusList();
 }
@@ -78,7 +87,7 @@ export function openLayer(layer) {
 /** The list has just opened, in the pill or in its tab. */
 function focusList() {
   if (state.host === "pill") void loadDay();
-  setTimeout(() => byId(store.inTab() ? "tab-alerts" : "digest-title")?.focus({ preventScroll: true }), 20);
+  setTimeout(() => place(byId(store.inTab() ? "tab-alerts" : "digest-title")), 20);
 }
 
 /** One step back: help, then digest, then the chosen story. */
@@ -89,9 +98,10 @@ export function back() {
     const to = before;
     before = null;
     setTimeout(() => {
-      if (to === document.body) return;
-      if (to?.isConnected) to.focus({ preventScroll: true });
-      else /** @type {HTMLElement | null} */ (document.querySelector(".pill button"))?.focus({ preventScroll: true });
+      const tab = byId("tab-alerts");
+      if (to?.isConnected && to !== document.body && to !== tab) place(to);
+      else if (tab && (to === tab || document.activeElement === tab)) place(byId("tab-news"));
+      else if (to !== document.body) place(document.querySelector(".pill button"));
     }, 20);
   } else if (state.popup) store.set({ popup: null });
   else if (state.story) choose(null);
@@ -173,6 +183,7 @@ export function mountActions({ press, goTo: other }) {
     const el = /** @type {HTMLElement | null} */ (target.closest("[data-act]"));
     if (el?.dataset.act === "pill") {
       before = /** @type {HTMLElement} */ (el);
+      state.since = store.sinceRead();
       press();
       if (state.layer === "digest") focusList();
     } else if (el) actions[el.dataset.act ?? ""]?.(el);

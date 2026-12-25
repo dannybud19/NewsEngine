@@ -222,12 +222,12 @@ def test_digest_shows_what_was_pushed_and_held_back(engine: FakeEngine, open_pag
     )
     page = open_page(engine, "/ui/?s=NVDA")
     lead = " ".join(page.inner_text("#pill").split())
-    assert "AAPL +2" in lead and "up to -4.3% +1 more" in lead, "pushed before held back"
+    assert "AAPL +2" in lead and "up to -4.3% 15:21 +1 more" in lead, "pushed before held back"
     open_alerts(page)
     text = " ".join(page.inner_text("#alerts-list").split())
     order = ["Market-wide", "3 of your 5 fell together", "+5.5%", "Possible cause",
-             "Microsoft results beat", "since today's close", "held back", "AMZN",
-             "quieter"]  # fmt: skip
+             "Microsoft results beat", "since today's close", "kept for the digest",
+             "AMZN"]  # fmt: skip
     at = [text.index(part) for part in order]
     assert at == sorted(at), text
     rows = page.evaluate("[...document.querySelectorAll('.row')].map(r => r.dataset.id)")
@@ -331,21 +331,19 @@ def test_an_opinion_piece_leaves_no_trace_beside_a_move(
         assert "No clear cause yet" in text and "Fool" not in text and "outlet" not in text
 
 
-def test_latest_headline_is_the_newest_and_never_a_listicle(
+def test_the_line_under_a_stock_is_the_newest_company_news(
     engine: FakeEngine, open_page: Open
 ) -> None:
     engine.story("AAPL", "Apple small update", 10, event_type="product", score=10.0)
     engine.story("AAPL", "Apple big story", 300, event_type="big_deal", score=80.0)
-    page = open_page(engine, "/ui/?s=AAPL")
-    page.wait_for_selector("#why >> text=Latest headline")
-    assert "Apple small update" in page.inner_text("#why") and "16:11" in page.inner_text("#why")
-    engine.stories["AAPL"].insert(
-        0, engine.story("AAPL", "Why Apple could double", 1, event_type="opinion", id="op")
-    )
-    engine.stories["AAPL"].pop()
+    engine.story("AAPL", "Why Apple could double", 1, event_type="opinion")
+    page = open_page(engine, "/ui/?s=NVDA")
+    note = page.locator(".stock[data-sym=AAPL] .note")
+    page.wait_for_selector(".note >> text=Apple small update")
+    assert note.inner_text().split() == ["16:11", "Apple", "small", "update"]
     page.keyboard.press("2")
-    page.wait_for_selector("#why >> text=Latest company news")
-    assert "Apple small update" in page.inner_text("#why")
+    page.wait_for_selector("#news-list >> text=Apple small update")
+    assert "Apple small update" not in page.inner_text("#main"), "said once, in the list"
 
 
 def test_yesterday_is_never_called_today(engine: FakeEngine, open_page: Open) -> None:
@@ -660,8 +658,7 @@ def test_the_room_goes_to_the_chart(
         e.getBoundingClientRect().bottom <= l.bottom + 0.5).length }"""
     assert page.evaluate(whole) == rows
     last = page.locator(".stock >> nth=4").bounding_box()
-    foot = page.locator("#keys").bounding_box()
-    assert last and foot and 0 <= foot["y"] - last["y"] - last["height"] <= 16
+    assert last and 0 <= size[1] - last["y"] - last["height"] <= 24
 
 
 def test_the_chart_is_the_trading_day(engine: FakeEngine, open_page: Open) -> None:
@@ -720,7 +717,7 @@ def test_a_quiet_day_is_full_and_calm(engine: FakeEngine, open_page: Open) -> No
 
     notch = open_page(engine, "/ui/pill.html")
     notch.click("#pill button")
-    notch.wait_for_selector(".calm .spark path >> nth=9", state="attached")
+    notch.wait_for_selector(".calm .spark .line >> nth=4", state="attached")
     rows = [" ".join(r.split()) for r in notch.locator(".calm").all_inner_texts()]
     assert len(rows) == 5 and rows[0].startswith("NVDA") and rows[0].endswith("+0.6% 1 story")
     assert rows[1].endswith("2 stories") and rows[2].endswith("no news")
@@ -827,3 +824,123 @@ def test_the_parts_of_a_reason_lose_nothing(engine: FakeEngine, open_page: Open)
         [c[:2] for c in cases],
     )
     assert got == [c[2] for c in cases]
+
+
+def sizes_of_gaps(page: Any) -> list[list[float]]:
+    found: list[list[float]] = page.evaluate(
+        """() => [...document.querySelectorAll('.stock')].map(s => {
+        const b = q => s.querySelector(q).getBoundingClientRect(); const line = b('.line');
+        const base = b('.close'); return [Math.min(line.top, base.top) - b('.mv').bottom,
+          b('.note').top - Math.max(line.bottom, base.bottom)] })"""
+    )
+    return found
+
+
+@pytest.mark.parametrize("size", [(1512, 982), (1280, 800)])
+def test_a_day_has_one_colour(engine: FakeEngine, open_page: Open, size: tuple[int, int]) -> None:
+    engine.busy_day()
+    page = open_page(engine, "/ui/?s=GOOGL", size)  # -0.1%, back and forth over the close
+    page.wait_for_selector("#plot .line")
+    assert page.get_attribute("#plot .line", "class") == "line down"
+    assert set(page.evaluate("[...document.querySelectorAll('#plot stop')].map(s => s.className.baseVal)")) == {"down"}  # noqa: E501  # fmt: skip
+    small = page.evaluate(
+        """() => [...document.querySelectorAll('.stock')].map(s => [
+        s.querySelector('.line').className.baseVal, Boolean(s.querySelector('.area'))])"""
+    )
+    flat, down, up = ["line flat", False], ["line down", True], ["line up", True]
+    assert small == [down, flat, up, flat, down], "under 1% it is grey and has no fill"
+    assert all(gap >= 12 for pair in sizes_of_gaps(page) for gap in pair)
+    # The price on the axis stands beside its dot, and the close is named inside the chart.
+    dot, label = page.evaluate(
+        """['.last-dot', '.last-box'].map(q => { const r = document.querySelector('#plot ' + q)
+        .getBoundingClientRect(); return r.top + r.height / 2 })"""
+    )
+    assert abs(dot - label) < 1
+    assert "last close 300.00" in str(page.text_content("#plot .ref-in"))
+    page.keyboard.press("5")
+    page.wait_for_selector("#plot .ref-name", state="attached")
+    assert page.locator("#plot .ref-in").count() == 0
+
+
+def test_the_news_panel_is_as_high_as_the_day_needs(engine: FakeEngine, open_page: Open) -> None:
+    engine.quiet_day()
+    page = open_page(engine)
+    page.wait_for_selector("#news-list li >> nth=2")
+    high = "document.querySelector('#news').offsetHeight"
+    first = page.evaluate(high)
+    assert 180 <= first < 300
+    for key in "234":
+        page.keyboard.press(key)
+        page.wait_for_timeout(120)
+        assert page.evaluate(high) == first, "no jump between stocks"
+        over = "e => e.scrollHeight - e.clientHeight"
+        assert page.locator("#news-list").evaluate(over) <= 0
+    page.click("#tab-alerts")
+    page.wait_for_timeout(100)
+    assert page.evaluate(high) == first
+
+
+def test_a_missed_alert_shows_the_move_of_now(engine: FakeEngine, open_page: Open) -> None:
+    engine.busy_day()
+    engine.moves["AMZN"] = -1.0  # recovered since the alert of 16:04
+    notch = open_page(engine, "/ui/pill.html")
+    bar = " ".join(notch.inner_text("#pill").split())
+    assert "AMZN" in bar and "-1.0%" in bar and "-4.5%" not in bar
+    notch.click("#pill button")
+    page = open_page(engine, "/ui/?s=MSFT")
+    open_alerts(page)
+    for one in (notch, page):
+        one.wait_for_selector(".row .now")
+        row = " ".join(one.inner_text(".row >> nth=0").split())
+        assert "-4.5%" in row and "16:04" in row and "now down -1.0%" in row
+        assert one.locator(".row .now").count() == 1, "only where the two differ"
+
+    # Without a live price only the alert's own number is known, so its time stands beside it.
+    engine.ticker_changes = {"AMZN": {"stale": True, "freshness": "stale"}}
+    old = open_page(engine, "/ui/pill.html")
+    bar = " ".join(old.inner_text("#pill").split())
+    assert "-4.5% 16:04" in bar and "-1.0%" not in bar
+
+
+def test_away_since_he_last_read(engine: FakeEngine, open_page: Open) -> None:
+    engine.health_changes = {"started_at": "2026-12-17T08:00:00Z"}  # always the same replay
+    engine.now = datetime(2026, 12, 18, 16, 21, tzinfo=UTC)
+    engine.item(engine.alert("AMZN", -2.6, 30, tier="digest"))
+    page = open_page(engine, "/ui/pill.html")
+    page.click("#pill button")
+    page.wait_for_selector(".row")
+    page.wait_for_timeout(300)
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(300)
+    engine.now = datetime(2026, 12, 18, 18, 21, tzinfo=UTC)
+    engine.item(engine.alert("NVDA", -2.7, 40, tier="digest"))
+    page.reload()
+    page.wait_for_selector("#pill[data-waiting=true]", state="attached")
+    page.click("#pill button")
+    page.wait_for_selector(".row.unread")
+    assert page.inner_text(".since") == "since 16:21"
+
+
+def test_on_hold_is_said_beside_a_missed_alert(engine: FakeEngine, open_page: Open) -> None:
+    engine.alert("AMZN", -4.5, 30)
+    engine.health_changes = {"price_alerts": {"on_hold": True, "why": "On hold."}}
+    page = open_page(engine, "/ui/pill.html")
+    expect_state(page, "missed")
+    assert page.inner_text("#pill .bang") == "!"
+    assert page.get_attribute("#pill .bang", "title") == "price alerts on hold"
+    assert "price alerts on hold" in str(page.text_content("#pill .sr >> nth=-1"))
+
+
+def test_only_one_tab_looks_selected(engine: FakeEngine, open_page: Open) -> None:
+    engine.busy_day()
+    page = open_page(engine)
+    ring = "getComputedStyle(document.activeElement).outlineStyle"
+    open_alerts(page)
+    assert page.evaluate(ring) == "none", "the page moved the focus, not he"
+    page.keyboard.press("d")
+    page.wait_for_timeout(80)
+    assert page.evaluate("document.activeElement.id") == "tab-news"
+    assert page.evaluate(ring) == "none"
+    page.keyboard.press("Tab")
+    assert page.evaluate("document.activeElement.id") == "tab-alerts"
+    assert page.evaluate(ring) == "solid"

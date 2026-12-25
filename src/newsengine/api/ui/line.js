@@ -1,9 +1,10 @@
 // @ts-check
-// One line for a trading day, the same in the big chart and in the small ones: green above the
-// last close, red below it, with a fill that fades towards the close.
+// One line for a trading day, the same in the big chart and in the small ones: one colour for the
+// day, and a fill that fades towards the last close.
 
 import { h, svg } from "./dom.js";
 import * as store from "./store.js";
+import { arrow } from "./text.js";
 
 const MIN = 60_000;
 export const GAP = 10 * MIN; // no price for longer than this is a hole in the line
@@ -34,34 +35,35 @@ export function trace(line, x, y, base) {
   return { line: d, area };
 }
 
-/** The two gradients, with a hard edge at the last close.
- * @param {string} id @param {number} top @param {number} base @param {number} bottom */
-export function paints(id, top, base, bottom) {
+/** The colour of a day: the last price against the last close, as the percent says it.
+ * @param {number} last @param {number} ref @returns {"up" | "down" | "flat"} */
+export const side = (last, ref) => arrow((last / ref - 1) * 100);
+
+/** The fill between the line and the last close, fading towards the close.
+ * @param {string} id @param {string} side @param {number} top @param {number} base @param {number} bottom */
+export function paint(id, side, top, base, bottom) {
   top = Math.min(top, base - 1);
   bottom = Math.max(bottom, base + 1);
-  const at = (base - top) / (bottom - top);
-  const box = { gradientUnits: "userSpaceOnUse", x1: 0, x2: 0, y1: top, y2: bottom };
-  const stop = (/** @type {string} */ side, /** @type {number} */ offset, /** @type {number} */ o) =>
-    svg("stop", { class: side, offset: offset.toFixed(4), "stop-opacity": o });
-  return svg(
-    "defs",
-    {},
-    svg("linearGradient", { id: `${id}-line`, ...box }, stop("up", at, 1), stop("down", at, 1)),
-    svg("linearGradient", { id: `${id}-fill`, ...box },
-      stop("up", 0, 0.3), stop("up", at, 0.02), stop("down", at, 0.02), stop("down", 1, 0.3)),
-  );
+  const at = ((base - top) / (bottom - top)).toFixed(4);
+  const stop = (/** @type {number | string} */ offset, /** @type {number} */ o) =>
+    svg("stop", { class: side, offset, "stop-opacity": o });
+  return svg("defs", {}, svg("linearGradient",
+    { id, gradientUnits: "userSpaceOnUse", x1: 0, x2: 0, y1: top, y2: bottom },
+    stop(0, 0.3), stop(at, 0.02), stop(1, 0.3)));
 }
 
-/** At least 1% each side of the close, so a quiet day looks quiet.
+/** What the box shows: the line and the last close in the middle, and never less than 2% from
+ * top to bottom, so a quiet day looks quiet.
  * @param {Point[]} line @param {number} ref @returns {[number, number]} */
 export function range(line, ref) {
-  let lo = ref * 0.99;
-  let hi = ref * 1.01;
+  let lo = ref;
+  let hi = ref;
   for (const { p } of line) {
     if (p < lo) lo = p;
     if (p > hi) hi = p;
   }
-  return [lo, hi];
+  const half = Math.max(hi - lo, ref * 0.02) / 2;
+  return [(lo + hi) / 2 - half, (lo + hi) / 2 + half];
 }
 
 /** The small line of a stock, from the open. It fills its box.
@@ -79,12 +81,15 @@ export function spark(sym, place) {
   const d = trace(all, x, y, base);
   const ys = all.map((p) => y(p.p));
   const id = `${place}-${sym.replace(/\W/g, "")}`;
+  // Under 1% there is nothing to see here, and the line says so.
+  const last = all[all.length - 1].p;
+  const day = Math.abs(last / ref - 1) < 0.01 ? "flat" : side(last, ref);
   return svg(
     "svg",
     { class: "spark", viewBox: "0 0 100 40", preserveAspectRatio: "none", "aria-hidden": "true" },
-    paints(id, Math.min(...ys), base, Math.max(...ys)),
-    svg("path", { class: "area", d: d.area, fill: `url(#${id}-fill)` }),
+    day === "flat" ? null : paint(id, day, Math.min(...ys), base, Math.max(...ys)),
+    day === "flat" ? null : svg("path", { class: "area", d: d.area, fill: `url(#${id})` }),
     svg("line", { class: "close", x1: 0, x2: 100, y1: base, y2: base }),
-    svg("path", { class: "line", d: d.line, stroke: `url(#${id}-line)` }),
+    svg("path", { class: `line ${day}`, d: d.line }),
   );
 }

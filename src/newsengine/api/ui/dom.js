@@ -49,7 +49,7 @@ const keyOf = (node) => (node instanceof Element ? node.getAttribute("data-key")
 /** @param {Element} old @param {Element} next */
 function patch(old, next) {
   for (const { name } of [...old.attributes]) {
-    if (name !== "style" && !next.hasAttribute(name)) old.removeAttribute(name);
+    if (name !== "style" && name !== "data-placed" && !next.hasAttribute(name)) old.removeAttribute(name);
   }
   for (const { name, value } of [...next.attributes]) {
     if (name !== "style" && old.getAttribute(name) !== value) old.setAttribute(name, value);

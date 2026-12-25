@@ -1,7 +1,7 @@
 // @ts-check
 // The one place that holds state, and the one place for every value worked out from it.
 
-import { causeRank, day, nyDay, symbols, weekday } from "./text.js";
+import { causeRank, day, nyDay, otherDay, symbols, weekday } from "./text.js";
 
 /** @typedef {any} Alert */
 
@@ -25,6 +25,7 @@ export const state = {
   /** @type {string | null} */ story: null,
   /** @type {null | "digest" | "help"} */ layer: null,
   /** @type {{ id: string, more: number } | null} */ popup: null, // the alert the pill is open for
+  since: 0, // "While you were away since", fixed when the digest opens
   /** @type {Set<string>} */ expanded: new Set(), // digest rows opened in place
   allQuieter: false,
   table: false, // chart shown as a table
@@ -224,6 +225,16 @@ export function awayFrom() {
   if (!read.at && !Object.keys(read.ids).length) return now - (weekday(now) === "Mon" ? 72 : 24) * HOUR;
   return Math.max(read.at, now - 7 * DAY, Math.min(read.look ?? now, now - REACH));
 }
+/** What the opened digest says: since he last read, or since the oldest row he has not read.
+ * `awayFrom` reaches back for days to find late rows, which is not how long he was away. */
+export function sinceRead() {
+  if (!read.look) return awayFrom();
+  const d = digestView();
+  const waiting = [...d.sent, ...d.held, ...d.quieter]
+    .filter((r) => isUnread(r.alert))
+    .map((r) => Date.parse(r.alert.created_at));
+  return Math.min(read.look, ...waiting);
+}
 /** What to ask the engine for: news of a sleep can be older than the last time he read. */
 export const askFrom = () => Math.min(awayFrom(), clock.now() - REACH);
 
@@ -314,6 +325,20 @@ export const allStale = () =>
 export const lastPriceAt = () =>
   Math.max(...state.tickers.map((t) => (t.as_of ? Date.parse(t.as_of) : 0)), 0);
 export const ticker = (/** @type {string} */ sym) => state.tickers.find((t) => t.symbol === sym);
+
+/** The day's move of an alert's stock right now. Null for a group, for an alert of another day,
+ * and without a live price: then only the alert's own number is known. @param {Alert} a */
+export function liveMove(a) {
+  const k = symbols(a).length === 1 ? ticker(symbols(a)[0]) : null;
+  if (!k || k.stale || a.price_stale || typeof k.move_day_pct !== "number") return null;
+  return otherDay(a.created_at, clock.now()) ? null : k.move_day_pct;
+}
+/** The same, when it is a point or more away from what the alert said. @param {Alert} a */
+export function movedOn(a) {
+  const now = liveMove(a);
+  const then = a.move_prev_close_pct;
+  return now !== null && typeof then === "number" && Math.abs(then - now) >= 1 ? now : null;
+}
 
 /** The move of one stock against the previous close at a moment of the current trading day, from
  * its own prices. Null when there is no price within ten minutes before.

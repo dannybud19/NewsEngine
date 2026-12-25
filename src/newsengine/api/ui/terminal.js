@@ -10,6 +10,7 @@ import * as store from "./store.js";
 import { state } from "./store.js";
 import * as t from "./text.js";
 
+const ROWS = 9; // the most rows the news panel makes room for
 const FEW = 6; // fewer stories than this leave room for those of the other stocks
 
 // ------------------------------------------------------------------ header
@@ -67,7 +68,7 @@ function note(k, now) {
   }
   const s = companyNews(k.symbol);
   if (!s) return store.newsFor(k.symbol).length ? "Only minor news" : "No news in 24 hours";
-  if (k.symbol === state.sel) return ["Latest news ", clock(s.first_seen)];
+  if (k.symbol === state.sel) return ""; // it stands in the list
   return [clock(s.first_seen), h("bdi", {}, ` ${t.tidy(s.headline)}`)];
 }
 
@@ -120,8 +121,8 @@ export function drawStock() {
   update(
     byId("hero"),
     h("p", { class: "name" }, h("span", {}, shortName(k.company)), h("b", { class: "sym" }, k.symbol)),
-    h("p", { class: `price${k.stale ? " old" : ""}` }, t.price(k.price)),
-    h("p", { class: "day" }, move(k.move_day_pct), h("span", {}, today)),
+    h("p", { class: `price${k.stale ? " old" : ""}` }, bigPrice(k.price)),
+    h("p", { class: `day${k.stale ? " old" : ""}` }, move(k.move_day_pct), h("span", {}, today)),
     h(
       "p",
       { class: "when" },
@@ -135,15 +136,17 @@ export function drawStock() {
   drawWhy(k, now);
 }
 
-/** @param {string} label @param {any} s @param {string} [headline] */
-const latest = (label, s, headline) =>
-  h(
-    "p",
-    { class: "latest" },
-    h("span", {}, label, s ? [" ", clock(s.first_seen)] : null),
-    h("bdi", { class: "cut" }, headline ?? t.tidy(s?.headline)),
-    s ? h("span", { class: "links" }, outletLinks(s.sources, s.outlets).slice(0, 3)) : null,
-  );
+/** A mono point leaves a hole at this size, so it stands closer. @param {number | null} p */
+const bigPrice = (p) => {
+  const [whole, cents] = t.price(p).split(".");
+  return cents ? [whole, h("span", { class: "point" }, "."), cents] : whole;
+};
+
+/** Is the time of this alert written on the chart below? @param {any} a */
+const onChart = (a) => {
+  const line = store.dayLine(state.sel, state.pre);
+  return a.tier === "interrupt" && !state.table && line.length > 0 && Date.parse(a.created_at) >= line[0].t;
+};
 
 /** "All five are under 1%", when that is so. */
 function calm() {
@@ -170,15 +173,13 @@ function drawWhy(k, now) {
   const byAlert = a && (d.why_source === "alert" || a.reason_status === "pending");
   box.dataset.kind = byAlert ? "alert" : "quiet";
   if (!byAlert) {
-    const news = store.newsFor(k.symbol);
-    const story = companyNews(k.symbol);
+    // Its news stands in the list below and is not said twice.
+    const minor = store.newsFor(k.symbol).length > 0 && !companyNews(k.symbol);
     update(
       box,
       h("p", { class: "grade" }, calm()),
       h("p", { class: "reason soft" }, alertCount() ? `No alert for ${shortName(k.company)} today.` : t.T.noAlert),
-      story
-        ? latest(story === news[0] ? "Latest headline" : "Latest company news", story)
-        : h("p", { class: "latest" }, news.length ? t.T.onlyMinor : t.T.noNews),
+      minor ? h("p", { class: "latest" }, t.T.onlyMinor) : null,
     );
     return;
   }
@@ -206,15 +207,15 @@ function drawWhy(k, now) {
         [
           w.basis,
           w.claude ? "written by Claude" : "",
-          h("span", {}, "alert ", clock(a.created_at)),
+          onChart(a) ? null : h("span", {}, "alert ", clock(a.created_at)),
           a.tier === "interrupt" ? "" : "kept for the digest",
         ],
         true,
       ),
     ),
     // Nothing to add to "no clear cause yet": then those words are the sentence.
-    h("bdi", { class: "reason" }, said || `${w.grade}.`),
-    w.latest ? latest("Latest headline", null, w.latest) : null,
+    h("bdi", { class: "reason", title: said }, said || `${w.grade}.`),
+    w.latest ? h("p", { class: "latest" }, h("span", {}, "Latest headline"), h("bdi", { class: "cut" }, w.latest)) : null,
     h(
       "p",
       { class: "facts" },
@@ -283,6 +284,11 @@ export function drawNews() {
       ? h("span", { class: "tail" }, h("span", {}, since()), h("button", { class: "btn", "data-act": "readall" }, "Mark all read"))
       : null,
   );
+  // As high as the news of the day needs, and the chart takes the rest. Counted over all stocks,
+  // so nothing moves when he looks at another one.
+  const silent = state.tickers.some((k) => !store.newsFor(k.symbol).length) ? 1 : 0; // "No news" is a row too
+  const rows = state.health ? Math.max(state.recent.length + silent, count) : ROWS;
+  byId("app").style.setProperty("--rows", String(Math.min(ROWS, rows)));
   byId("news-list").hidden = tab;
   byId("alerts-list").hidden = !tab;
   update(byId("alerts-list"), tab ? alertsTab() : null);
@@ -295,6 +301,7 @@ export function drawNews() {
   update(
     byId("news-list"),
     news.map((s, i) => newsRow(s, s.id === state.story, { act: "story", text: String(i + 1) }, s.id === above ? "cause, above" : null)),
+    loaded && !news.length ? h("li", { "data-key": "none", class: "rest" }, t.T.noNews) : null,
     news.length >= 100 ? h("li", { class: "rest" }, t.T.newest) : null,
     others.length ? h("li", { "data-key": "others", class: "rest" }, "Other stocks") : null,
     others.map((s) => newsRow(s, false, { act: "other", text: s.ticker, sym: true }, null)),
@@ -313,7 +320,7 @@ const KEYS = [
 ];
 const LEGEND = [
   ["mk", "News. The number matches the list, 1 is the newest"],
-  ["cl", "Last close. Green above it, red below it"],
+  ["cl", "Last close. The line has one colour for the day: up or down from here"],
   ["al", "An alert went out. Amber until it is read"],
   ["bd", "Outside market hours"],
 ];
