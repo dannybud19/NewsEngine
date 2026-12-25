@@ -80,6 +80,14 @@ status:
 logs:
 	@$(PY) -m newsengine service logs
 
+# Mac only, and never run on one: build the pill at the notch, start it now and at every login
+.PHONY: notch notch-off
+notch:
+	@$(PY) -m newsengine notch install
+
+notch-off:
+	@$(PY) -m newsengine notch uninstall
+
 run:
 	$(PY) -m newsengine serve
 
@@ -114,7 +122,8 @@ ui-install:
 	$(BIN)/playwright install chromium
 
 ui-test:
-	$(UI_TEST) tests/ui/browser_pill.py tests/ui/browser_terminal.py tests/ui/browser_states.py
+	$(UI_TEST) tests/ui/browser_pill.py tests/ui/browser_terminal.py tests/ui/browser_states.py \
+		tests/ui/browser_notch.py
 
 # One whole demo day with the page open (about 12 minutes)
 ui-demo:

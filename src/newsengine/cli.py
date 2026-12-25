@@ -35,7 +35,7 @@ rules, and with ``--with-claude`` through the second opinion too: is it worth sw
 
 ``setup``, ``doctor`` and ``service`` (``newsengine.golive``, O-90) are the way to go live: ask
 for the keys and test them, say in plain words what is wrong, and keep the engine running on a
-Mac.
+Mac. ``notch`` builds the small Mac app that shows the pill at the notch.
 """
 
 from __future__ import annotations
@@ -169,6 +169,10 @@ def _golive_args(sub: Any) -> None:
     lg = ssub.add_parser("logs", help="the end of the log")
     lg.add_argument("-n", "--lines", type=int, default=50)
     lg.add_argument("-f", "--follow", action="store_true", help="keep printing new lines")
+    nt = sub.add_parser("notch", help="the pill at the MacBook notch (never run on a Mac yet)")
+    nsub = nt.add_subparsers(dest="notch_cmd", required=True)
+    nsub.add_parser("install", help="build it, start it now and at every login")
+    nsub.add_parser("uninstall", help="stop it and remove it")
     rn = ssub.add_parser("run", help="what macOS starts; not for the terminal")
     rn.add_argument("--log-file", type=Path, required=True)
 
@@ -637,6 +641,10 @@ def _run(args: argparse.Namespace) -> int:
         from newsengine.golive import setup
 
         return asyncio.run(setup.main(offline=args.offline))
+    if args.cmd == "notch":
+        from newsengine.golive import notch
+
+        return notch.main(args)
     if args.cmd == "service":
         from newsengine.golive import service
 
