@@ -13,6 +13,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from newsengine.alerts.presentation import reason_parts
 from newsengine.models import (
     Alert,
     Corroboration,
@@ -71,15 +72,27 @@ class StoryView(_Out):
     sources: list[SourceRef] = Field(default_factory=list)  # every link kept for the story
 
 
+class AlertView(Alert):
+    """An alert as the API answers it: every stored field, plus the reason in two parts."""
+
+    reason_text: str  # the headline or sentence without its grade
+    outlet_count: int | None = None  # None: no story, or a move of several stocks
+
+    @classmethod
+    def of(cls, row: Alert) -> AlertView:
+        text, outlets = reason_parts(row)
+        return cls(**row.model_dump(), reason_text=text, outlet_count=outlets)
+
+
 class TickerDetail(TickerView):
     why: str | None = None  # the latest why-line (alert reason or top story)
     why_source: str | None = None  # "alert" | "story" | None
     top_stories: list[StoryView] = Field(default_factory=list)
-    last_alert: Alert | None = None
+    last_alert: AlertView | None = None
 
 
 class AlertPage(_Out):
-    items: list[Alert]
+    items: list[AlertView]
     count: int
     next_after_seq: int | None = None  # pass as ?after_seq= for the next page
 
@@ -111,6 +124,7 @@ class HealthStatus(BaseModel):
 
     version: str
     now: datetime
+    next_session_change: datetime | None = None  # the next pre-market start, open, close or end
     degraded: bool
     network: dict[str, Any]
     providers: list[dict[str, Any]]

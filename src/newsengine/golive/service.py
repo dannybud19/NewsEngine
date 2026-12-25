@@ -55,10 +55,11 @@ class Mac:
     uid: int = field(default_factory=os.getuid)
     launchctl: Callable[[list[str]], tuple[int, str]] = _launchctl
     clock: Clock = field(default_factory=SystemClock)
+    label: str = LABEL  # the notch window has its own (golive/notch.py)
 
     @property
     def plist(self) -> Path:
-        return self.home / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+        return self.home / "Library" / "LaunchAgents" / f"{self.label}.plist"
 
     @property
     def log(self) -> Path:
@@ -75,7 +76,7 @@ class Mac:
 
     @property
     def target(self) -> str:
-        return f"{self.domain}/{LABEL}"
+        return f"{self.domain}/{self.label}"
 
     def loaded(self) -> str | None:
         """What launchctl knows about the job, or None when it is not loaded."""
@@ -120,6 +121,24 @@ async def _until(mac: Mac, seconds: int, done: Callable[[], bool]) -> bool:
     return done()
 
 
+def write_plist(mac: Mac, content: bytes) -> None:
+    mac.log.parent.mkdir(parents=True, exist_ok=True)
+    mac.plist.parent.mkdir(parents=True, exist_ok=True)
+    new = mac.plist.with_suffix(".tmp")
+    new.write_bytes(content)
+    os.replace(new, mac.plist)
+
+
+async def bootstrap(mac: Mac) -> bool:
+    for attempt in range(3):  # right after a stop macOS can refuse the first try
+        if attempt:
+            await mac.clock.sleep(2)
+        code, _ = mac.launchctl(["bootstrap", mac.domain, str(mac.plist)])
+        if code == 0:
+            return True
+    return False
+
+
 async def install(settings: Settings, mac: Mac, root: Path, python: str = sys.executable) -> int:
     """Write the property list and (re)start the job. Safe to repeat."""
     if not_a_mac(mac):
@@ -138,23 +157,13 @@ async def install(settings: Settings, mac: Mac, root: Path, python: str = sys.ex
             "window. Stop it there with Ctrl-C, then run `make service` again."
         )
         return 1
-    mac.log.parent.mkdir(parents=True, exist_ok=True)
-    mac.plist.parent.mkdir(parents=True, exist_ok=True)
-    new = mac.plist.with_suffix(".tmp")
-    new.write_bytes(plist_bytes(mac, root, python))
-    os.replace(new, mac.plist)
+    write_plist(mac, plist_bytes(mac, root, python))
     mac.launchctl(["bootout", mac.target])  # fails when it was not loaded, which is fine
     stopped = lambda: mac.loaded() is None and checks.port_state(host, port) == "free"  # noqa: E731
     if not await _until(mac, STOP_S + 10, stopped):
         print("The old copy did not stop. Wait a minute, then run `make service` again.")
         return 1
-    for attempt in range(3):  # right after a stop macOS can refuse the first try
-        if attempt:
-            await mac.clock.sleep(2)
-        code, _ = mac.launchctl(["bootstrap", mac.domain, str(mac.plist)])
-        if code == 0:
-            break
-    else:
+    if not await bootstrap(mac):
         print("macOS did not accept the service. NewsEngine is not running in the background.")
         print("Use `make run` for now. This part has not been tried on a real Mac yet.")
         return 1

@@ -65,6 +65,10 @@ class MarketCalendar(Protocol):
         """The New York date of ``t``, with the day boundary at 04:00 ET."""
         ...
 
+    def next_session_change(self, t: datetime) -> datetime:
+        """The next pre-market start, open, close or extended end after ``t``."""
+        ...
+
 
 class _CalendarBase:
     """Everything that follows from ``_regular(d)``; subclasses only answer that."""

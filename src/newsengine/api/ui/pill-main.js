@@ -12,11 +12,12 @@ import { announceAlerts, say } from "./say.js";
 import { onChange, state } from "./store.js";
 import { symbols } from "./text.js";
 
-/** @param {string} sym @param {string | null} story */
-function goTo(sym, story) {
+/** @param {string} sym @param {string | null} story @param {string | null} [alert] */
+function goTo(sym, story, alert) {
   const q = new URLSearchParams();
   if (sym) q.set("s", sym);
   if (story) q.set("story", story);
+  if (alert) q.set("alert", alert);
   const url = `/ui/${q.size ? `?${q}` : ""}`;
   const mine = dispatchEvent(new CustomEvent("ne:open", { detail: { url }, cancelable: true }));
   if (mine) window.open(url, "newsengine");
@@ -31,7 +32,7 @@ mountActions({ press: pill.press, goTo });
 
 onChange(() => {
   pill.draw();
-  watchRows(byId("pill"));
+  watchRows();
   announceAlerts();
 });
 

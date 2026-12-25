@@ -1,6 +1,6 @@
 # Handoff: where things stand
 
-Updated 24 Dec 2026. This page is the current truth; how it got here is in
+Updated 25 Dec 2026. This page is the current truth; how it got here is in
 [PROGRESS.md](PROGRESS.md), and why is in [DECISIONS.md](DECISIONS.md) (later rows win).
 
 ## In short
@@ -44,6 +44,8 @@ Six audits, two council reports, then one package per area (O-80 to O-98).
 | P7 | `setup`, `doctor`, `service`, menu bar script, these pages (O-90) | #35, merged |
 | Final review | Real server through 12 pretend days, three rounds (issue #28). First start at any hour, alert decisions part 2, weekend news, menu bar, pill, README | #38 to #42, merged |
 | Second opinion | A Claude check of unclear news, built and **off** (O-96) | #37, merged |
+| Notch window | The pill at the camera, `make notch` (O-90) | #43 |
+| Page v2 | The look of [DESIGN.md](DESIGN.md), the reason first, light and dark (O-99) | #44 |
 
 Last checks on the merged code: `make check` 4,769 passed, 44 skipped (they need a real MongoDB or
 MiniLM; earlier that day 43 of them passed against both); slow tests 1,116 passed, 3 known failures (scenarios 12, 44,
@@ -59,11 +61,12 @@ MiniLM; earlier that day 43 of them passed against both); slow tests 1,116 passe
 | Rows in a local file while there is no Mongo address? (D-11, O-88) | Yes, and Mongo wins whenever the address is set |
 | Should the hours follow the Mac's time zone, or cross midnight? | No. `make doctor` shows them in both zones |
 | Switch on the second opinion from Claude? (D-13, O-96) | Off. `make score-news` with his key says whether it is worth it |
-| Which MacBook and macOS version? | Needed for the pill at the notch |
+| Which MacBook and macOS version? | `make notch` works it out by itself. It helps when something looks wrong |
 
 ## Next
 
-1. The pill at the notch: one session on his Mac, because it cannot be built or seen anywhere else.
+1. The pill at the notch is written but has never run on a Mac (PR #43). Danny runs `make notch`: it
+   shows the pill or prints lines to send back. Then check by eye: the place, clicks, a film, the lid.
 2. After two weeks of real days: `newsengine replay` with his own labels, then tune the bars (D-14).
 3. Not now, and why: O-91. Rare faults: issue #27. Known limits: [README.md](../README.md), and in detail [PROGRESS.md](PROGRESS.md).
 

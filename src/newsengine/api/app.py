@@ -18,6 +18,7 @@ server (O-89).
 
 from __future__ import annotations
 
+import mimetypes
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -43,9 +44,13 @@ from newsengine.store.memory import InMemoryStore
 UI_DIR = Path(__file__).parent / "ui"
 ALLOWED_HOSTS = ("127.0.0.1", "localhost", "[::1]")  # any port; never add test names here
 UI_POLICY = (
-    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-    "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
+    "connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'none'"
 )
+
+
+mimetypes.add_type("font/woff2", ".woff2")  # not in the table of every Python and system
 
 
 class StreamDisconnectMiddleware:

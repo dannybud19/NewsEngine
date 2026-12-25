@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from newsengine.alerts.composer import SESSION_SHORT
 from newsengine.alerts.presentation import present_direction
 from newsengine.api.schemas import (
+    AlertView,
     DigestView,
     PriceHistory,
     SessionPrice,
@@ -199,7 +200,7 @@ class Views:
             why=why,
             why_source=src,
             top_stories=top,
-            last_alert=last,
+            last_alert=None if last is None else AlertView.of(last),
         )
 
     # ------------------------------------------------------------ digest

@@ -61,6 +61,7 @@ def open_page(browser: Browser) -> Iterator[Open]:
         **options: Any,
     ) -> Page:
         width, height = size
+        options.setdefault("color_scheme", "dark")
         context = browser.new_context(viewport={"width": width, "height": height}, **options)
         contexts.append(context)
         page = context.new_page()
@@ -96,6 +97,13 @@ def open_page(browser: Browser) -> Iterator[Open]:
     for c in contexts:
         c.close()
     assert not problems, problems
+
+
+def open_alerts(page: Page) -> None:
+    """``D``: the tab beside the news on a wide page."""
+    page.keyboard.press("d")
+    page.wait_for_selector("#alerts-list:not([hidden]) li")
+    page.wait_for_timeout(50)
 
 
 def pill_state(page: Page) -> str:

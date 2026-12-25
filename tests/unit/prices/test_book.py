@@ -410,3 +410,47 @@ def test_after_hours_without_own_close_keeps_previous_close(book: PriceBook) -> 
     book.update(quote(103.0, et(2026, 12, 17, 14, 0)))  # nothing near the bell
     s = book.update(quote(97.85, et(2026, 12, 17, 16, 40)))
     assert s.reference_type is ReferenceType.PREV_REGULAR_CLOSE and s.ref_price == 100.0
+
+
+# ------------------------------------------------------------------ a price of an earlier day
+
+
+def test_a_price_of_an_earlier_day_keeps_the_move_of_that_day(book: PriceBook) -> None:
+    """On Saturday, and at 04:00 ET before the first trade, the page shows Friday's price under
+    Friday's date. Against Friday's own close every stock would read "0.0% on Friday"."""
+    thursday = date(2026, 12, 17)
+    book.update(
+        quote(96.0, et(2026, 12, 18, 15, 59), src="alpaca", pc=100.0, pc_date=thursday)
+    )  # -4%
+    for later in (et(2026, 12, 18, 22, 0), et(2026, 12, 19, 12, 0), et(2026, 12, 21, 4, 1)):
+        restored = PriceBook.from_snapshot(book.to_snapshot(), CAL, settings())
+        for one in (book, restored):
+            view = one.latest_view("NVDA", later)
+            assert view is not None and view.prev_close == 100.0
+            assert view.move_day_pct == pytest.approx(-4.0)
+            assert view.prev_close_time == et(2026, 12, 17, 16, 0)
+    # What the alerts are measured from has moved on, as before.
+    assert book.state("NVDA", et(2026, 12, 21, 4, 1)).ref_price == 96.0
+    # The first trade of the new day starts a new move.
+    now = et(2026, 12, 21, 4, 5)
+    book.update(quote(97.0, now))
+    view = book.latest_view("NVDA", now)
+    assert view is not None and view.prev_close == 96.0
+    assert view.move_day_pct == pytest.approx(100 / 96)
+
+
+def test_first_start_on_a_weekend_shows_the_move_of_friday(book: PriceBook) -> None:
+    now = et(2026, 12, 19, 12, 0)
+    seen = quote(96.0, now, src="alpaca", pc=100.0, pc_date=D17, observed=et(2026, 12, 18, 19, 55))
+    seen = seen.model_copy(update={"day_close": 95.5, "day_close_date": date(2026, 12, 18)})
+    book.offer_stale(seen)
+    view = book.latest_view("NVDA", now)
+    assert view is not None and view.move_day_pct == pytest.approx(-4.0)
+
+
+def test_no_move_is_made_up_for_an_earlier_day(book: PriceBook) -> None:
+    """Friday's close alone does not say how Friday went."""
+    book.update(quote(96.0, et(2026, 12, 18, 15, 59)))
+    view = book.latest_view("NVDA", et(2026, 12, 19, 12, 0))
+    assert view is not None and view.price == 96.0
+    assert view.move_day_pct is None and view.prev_close is None

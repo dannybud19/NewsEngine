@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from newsengine.models import Cause
-from tests.ui.conftest import Open, expect_state, pill_state
+from tests.ui.conftest import Open, expect_state, open_alerts, pill_state
 from tests.ui.fake import FakeEngine
 
 PILL = "/ui/pill.html"
@@ -21,7 +21,8 @@ def test_grows_once_then_leaves_a_mark_until_read(engine: FakeEngine, open_page:
     engine.push("alert", a)
     expect_state(page, "alert")
     text = page.inner_text("#pill")
-    assert "AMZN" in text and "-4.5%" in text and "today" in text and "No clear cause yet." in text
+    assert "AMZN" in text and "-4.5%" in text and "No clear cause yet" in text
+    assert "Only AMZN is moving. The other four are under 1%." in text
     assert page.evaluate("document.activeElement.id") == "slider", "an alert never takes focus"
     assert page.text_content("#say") == "Amazon down 4.5 percent today. No clear cause yet."
     page.wait_for_timeout(6000)
@@ -31,11 +32,8 @@ def test_grows_once_then_leaves_a_mark_until_read(engine: FakeEngine, open_page:
 
     page.reload()
     expect_state(page, "missed")  # still unread, and no second growth on load
-    page.click("#pill button")
-    expect_state(page, "digest")
-    page.wait_for_selector(".row.unread")
-    page.wait_for_timeout(200)
-    page.keyboard.press("Escape")
+    page.click("#pill button")  # one mark leads straight to its stock, and is read there
+    page.wait_for_selector("#hero >> text=AMZN")
     expect_state(page, "rest")
     page.reload()
     page.wait_for_timeout(500)
@@ -43,32 +41,38 @@ def test_grows_once_then_leaves_a_mark_until_read(engine: FakeEngine, open_page:
 
 
 def test_better_cause_changes_the_text_and_never_grows(engine: FakeEngine, open_page: Open) -> None:
-    page = open_page(engine)
+    notch = open_page(engine, PILL)
+    page = open_page(engine, "/ui/?s=NVDA")
     a = engine.alert("AMZN", -4.5, 0.1, cause="none", reason="No clear cause yet.")
     engine.push("alert", a)
     expect_state(page, "alert")
+    expect_state(notch, "alert")
     story = engine.story("AMZN", OUTAGE, -17)  # 17 minutes later on the engine's clock
     found = engine.alert(
         "AMZN", -4.5, 0.1, id=a.id, story=story, cause="possible",
         reason=f"Possible cause (1 outlet): {OUTAGE}",
     )  # fmt: skip
     engine.push("alert_updated", found)
-    page.wait_for_selector("text=Possible cause (1 outlet)")
-    page.wait_for_selector("#pill >> text=found 17 min after the move")
-    assert page.inner_text("#pill").count("outlet") == 1, "the sentence counts them already"
-    assert "latest headline" not in page.inner_text("#app").lower(), "the engine's words only"
+    page.wait_for_selector("#pill >> text=Possible cause")
+    notch.wait_for_selector("#pill >> text=Possible cause")
+    notch.wait_for_selector("#pill >> text=found 17 min after the move")
+    assert notch.inner_text("#pill").count("outlet") == 1, "counted once"
+    for part in (page, notch):
+        assert OUTAGE in part.inner_text("#pill")
+        assert "latest headline" not in part.inner_text("#pill").lower()
 
     page.click("#pill button")  # an open alert goes to its stock and story
     expect_state(page, "rest")
     assert "s=AMZN" in page.url and f"story={story.id}" in page.url
     assert page.get_attribute("#news-list li.on", "data-id") == story.id
 
+    page.keyboard.press("1")
     better = found.model_copy(update={"cause": Cause.LIKELY, "reason": f"Likely cause: {OUTAGE}"})
     engine.alerts[a.id] = better
     engine.push("alert_updated", better)
     expect_state(page, "missed")
     assert "cause found" in page.inner_text("#pill")
-    page.keyboard.press("d")
+    open_alerts(page)
     page.wait_for_selector(".row >> text=cause found")
     page.wait_for_timeout(200)
     page.keyboard.press("d")
@@ -157,7 +161,9 @@ def test_second_alert_while_open(engine: FakeEngine, open_page: Open) -> None:
     page.wait_for_selector("#pill >> text=NVDA")
     assert "+1 more" in page.inner_text("#pill")
     expect_state(page, "missed", 9000)
-    assert "2 alerts" in page.inner_text("#pill")
+    page.wait_for_timeout(400)
+    text = " ".join(page.inner_text("#pill").split())
+    assert "AMZN" in text and "-4.5% +1" in text, "the larger move leads, whichever came last"
 
 
 def test_a_group_names_its_stocks(engine: FakeEngine, open_page: Open) -> None:
@@ -168,14 +174,15 @@ def test_a_group_names_its_stocks(engine: FakeEngine, open_page: Open) -> None:
         reason="Market-wide: 3 of your 5 fell together",
     )  # fmt: skip
     engine.push("alert", group)
-    page.wait_for_selector("#pill >> text=Market-wide: 3 of your 5 fell together")
+    page.wait_for_selector("#pill >> text=3 of your 5 fell together")
     text = " ".join(page.inner_text("#pill").split())
-    assert "AAPL, GOOGL and MSFT" in text and "up to -4.3%" in text
+    assert "Market-wide" in text and "AAPL, GOOGL and MSFT" in text and "up to -4.3%" in text
     assert str(page.text_content("#say")).startswith("AAPL, GOOGL and MSFT down up to 4.3 percent")
     page.keyboard.press("Escape")
     expect_state(page, "missed")
     page.wait_for_timeout(400)
-    assert "up to -4.3%" in page.inner_text("#pill")
+    assert "up to -4.3%" in " ".join(page.inner_text("#pill").split())
+    assert page.get_attribute("#pill .move", "title") == "up to -4.3%"
     ends = "[...document.querySelectorAll('.end')].map(e => e.scrollWidth - e.clientWidth)"
     assert page.evaluate(ends) == [0, 0], "nothing is cut"
 
@@ -202,7 +209,7 @@ def test_hover_opens_nothing_and_holds_an_open_alert(engine: FakeEngine, open_pa
 def test_focus_left_on_the_pill_does_not_hold_the_next_alert(
     engine: FakeEngine, open_page: Open
 ) -> None:
-    page = open_page(engine)
+    page = open_page(engine, PILL)
     page.focus("#pill button")
     page.keyboard.press("Enter")
     expect_state(page, "digest")

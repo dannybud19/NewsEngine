@@ -98,6 +98,31 @@ shows a quiet dot, and the name of a stock you missed until you choose **Mark se
 `AMZN ▼4.5%` an alert you have not seen; `NVDA +2 up to ▼4.6%` three stocks at once. `NE off` the engine is not running. The menu bar and the
 web page do not know what you read in the other one.
 
+**At the notch** (Mac, optional). The pill from the web page, around the camera of your MacBook and
+above every window. It opens for a big alert, leaves a mark if you missed it, and shows the digest
+when you click it. It never takes the keyboard, and clicks beside it go to the app below.
+
+```
+make notch
+```
+
+This builds a small app in `~/Applications` with Apple's command line tools (macOS 12 or newer) and
+starts it now and at every login. Right-click the pill to hide it for an hour or to quit.
+macOS may tell you once that a background item was added: that is this app. `make notch-off` removes
+it, also when you cannot see the pill. After an update or another port, run `make notch` again.
+
+> **It has never run on a Mac.** If the build fails, it prints the first errors: send those lines
+> to Claude. Nothing else on your Mac changes then.
+
+- It hides while a full-screen app keeps the display awake: a film, a game, a presentation. The mark
+  is there afterwards.
+- **It can be seen when you share your screen.** We found no supported way for an app to notice
+  that. Hide it first.
+- It covers a little of the menu bar on both sides of the camera, more while it shows a missed
+  alert. You cannot click a menu bar icon under it: hide the pill for that.
+- It stays on the MacBook's own screen. With the lid shut it moves to your monitor. There, and on a
+  MacBook Pro that has Apple's own Dynamic Island, it floats just below the menu bar.
+
 **A second opinion from Claude** (optional, off). The news rules are careful: on 72 headlines
 written for this test (not real news), 9 in 10 of their alerts were right, but they missed about 6 in 10 big events. Those
 stay quiet until the price moves. Claude can read the headlines the rules are unsure about. See
@@ -138,7 +163,7 @@ Start with `make doctor`. It says what to do in one sentence for each problem.
 |---|---|
 | "refused this (HTTP 401)" | The key is wrong or was replaced. Make a new one, then `make setup` |
 | "Price alerts on hold" | Yesterday's close is not confirmed. `make doctor` tests the Alpaca key and shows the day of the close |
-| "Another program uses port 8787" | Stop it, or add `NE_API__PORT=8788` to `.env`, then `make service`. The menu bar follows |
+| "Another program uses port 8787" | Stop it, or add `NE_API__PORT=8788` to `.env`, then `make service`, and `make notch` if you use it. The menu bar follows |
 | "No module named newsengine" | Use the `make` commands, or `.venv/bin/newsengine` |
 | `make status` says not running | `make logs` shows the reason on its last lines |
 | Every price is old | Normal early and late in the day, when few people trade. In US market hours (14:30 to 21:00 UK): `make doctor` |
@@ -154,7 +179,7 @@ Start with `make doctor`. It says what to do in one sentence for each problem.
   can then say "prices old".
 - With the lid shut nothing is sent. What happened is in the digest when you open it.
 - The hours follow London, also when you travel. `make doctor` shows them in your own time.
-- The web page and the menu bar do not share what you have read.
+- The web page, the pill at the notch and the menu bar do not share what you have read.
 
 Keys live only in `.env`. They are never in git, in the log or in the service file. Everything the
 engine remembers is in `state/`, and 14 days of raw answers are in `data/recordings/`.

@@ -24,6 +24,7 @@ const nyDayFmt = new Intl.DateTimeFormat("en-GB", {
   day: "numeric",
   month: "short",
 });
+const nyWeekdayFmt = new Intl.DateTimeFormat("en-GB", { timeZone: "America/New_York", weekday: "long" });
 const weekdayFmt = new Intl.DateTimeFormat("en-GB", { timeZone: UK, weekday: "short" });
 
 /** @param {any} t */
@@ -46,6 +47,12 @@ export const otherDay = (t, now) => day(t) !== day(now) || nyDay(t) !== nyDay(no
 /** The trading day in New York: `Wed 16 Dec`. @param {any} t */
 export const nyDay = (t) => (Number.isFinite(ms(t)) ? nyDayFmt.format(ms(t)).replace(",", "") : "");
 
+/** Its weekday in full: `Wednesday`. @param {any} t */
+export const nyWeekday = (t) => (Number.isFinite(ms(t)) ? nyWeekdayFmt.format(ms(t)) : "");
+
+const WORDS = ["none", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
+/** @param {number} n */
+export const inWords = (n) => WORDS[n] ?? String(n);
 /** @param {number} n @param {string} word */
 export const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 /** @param {string[]} names */
@@ -160,6 +167,58 @@ export function why(a) {
   return { label: "WHY", text: `${NO_CAUSE} Latest headline: ${reason}` };
 }
 
+/** What each engine sentence starts with, and what is left for the line below it. */
+const GRADED = /^(Likely cause|Possible cause)(?: \((\d+) outlets?\))?: /;
+const NONE = /^(No clear (?:cause|news|catalyst)[^.]*)\.\s*(?:Latest headline: (.*))?$/;
+const GROUP = /^Market-wide(?: move)?(?: \([^)]*\))?: /;
+
+/** @typedef {{ grade: string, text: string, latest: string, outlets: number, claude: boolean }} Told */
+
+/**
+ * The same reason in parts, for a surface that sets the grade on its own line above the
+ * headline. The headline alone is never shown: `grade` always goes with it.
+ * `text` is empty when the engine found no cause. `latest` is a headline that is not the cause.
+ * @param {Alert} a @returns {Told}
+ */
+export function told(a) {
+  const w = why(a);
+  const base = { text: w.text, latest: "", outlets: 0, claude: a.reason_status === "summarised" };
+  const graded = GRADED.exec(w.text);
+  if (graded) {
+    const text = clean(a.reason_text) || w.text.slice(graded[0].length);
+    return { ...base, grade: graded[1], outlets: Number(graded[2] ?? 0), text: GRADED.test(text) ? w.text.slice(graded[0].length) : text };
+  }
+  const none = NONE.exec(w.text);
+  if (none) return { ...base, grade: none[1], text: "", latest: none[2] ?? "" };
+  if (a.kind === "market_wide") {
+    const text = w.text.replace(GROUP, "");
+    return { ...base, grade: "Market-wide", text: text.charAt(0).toUpperCase() + text.slice(1) };
+  }
+  if (w.label === "CHECKING") return { ...base, grade: "Checking" };
+  if (a.cause === "likely") return { ...base, grade: "Likely cause" };
+  if (a.cause === "possible") return { ...base, grade: "Possible cause" };
+  // The news is the event itself. Beside a price step it is only the latest headline.
+  if (!isStep(a)) return { ...base, grade: "News" };
+  if (a.cause === "none") return { ...base, grade: NO_CAUSE.slice(0, -1), text: "", latest: w.text };
+  return { ...base, grade: "Reason" }; // written before the engine graded causes
+}
+
+/** "Only AMZN is moving. The other four are under 1%." True now, so only for an alert of today
+ * and only with live prices. @param {string[]} own @param {any[]} tickers */
+export function company(own, tickers) {
+  const move = (/** @type {any} */ k) => k.move_day_pct;
+  if (tickers.length < 3 || tickers.some((k) => k.stale || typeof move(k) !== "number")) return "";
+  const others = tickers.filter((k) => !own.includes(k.symbol));
+  const moving = others.filter((k) => Math.abs(move(k)) >= 1);
+  if (moving.length) {
+    const names = list(moving.map((k) => `${k.symbol} ${pct(move(k))}`));
+    return `${names} ${moving.length > 1 ? "are" : "is"} moving too.`;
+  }
+  if (own.length !== 1 || !(Math.abs(move(tickers.find((k) => k.symbol === own[0]) ?? {})) >= 1)) return "";
+  const n = inWords(others.length);
+  return `Only ${own[0]} is moving. The other ${n} ${others.length > 1 ? "are" : "is"} under 1%.`;
+}
+
 /** False when the engine took the links off a move: the attached story is an opinion piece or
  * the like, and beside a move even its outlet would read like a cause. @param {Alert} a */
 export const mayName = (a) => a.cause !== "none" || Boolean(a.sources?.length);
@@ -199,6 +258,7 @@ const OUTLETS = {
   googlenews: "Google News",
   investing: "Investing.com",
   investorplace: "InvestorPlace",
+  marketaux: "Marketaux",
   marketwatch: "MarketWatch",
   msn: "MSN",
   prnewswire: "PR Newswire",
@@ -213,9 +273,6 @@ const OUTLETS = {
 };
 /** @param {string | null | undefined} id */
 export const outlet = (id) => OUTLETS[id ?? ""] ?? (clean(id) || "source");
-
-/** The engine's sentence already counts the outlets. @param {string} text */
-export const countsOutlets = (text) => /^Possible cause \(\d+ outlets?\)/.test(text);
 
 /** `1 outlet, unconfirmed` or `3 outlets`. @param {number} n @param {boolean} unconfirmed */
 export const outletCount = (n, unconfirmed) =>
@@ -252,9 +309,17 @@ export const EVENT = {
   opinion: "opinion",
   other: "",
 };
+/** What the next session change is, in words. The time follows. @type {Record<string, string>} */
+export const NEXT = {
+  pre: "Market opens",
+  regular: "Market closes",
+  post: "After hours end",
+  closed: "Pre-market starts",
+};
 export const T = {
   awayTitle: "While you were away",
-  nothing: "Nothing new. You have not missed anything.",
+  nothing: "No alerts",
+  noAlert: "No alerts today.",
   noNews: "No news in the last 24 hours.",
   onlyMinor: "Nothing important in the last 24 hours. Minor stories are in the news list.",
   noPrice: "No price yet",

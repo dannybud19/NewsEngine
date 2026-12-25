@@ -1,27 +1,33 @@
 // @ts-check
-// The full-screen page: five stocks on the left, one stock in the middle, its news on the right.
+// The full-screen page: five stocks on the left, one stock on the right with its reason above
+// its chart, and its news below. The alerts are a tab beside the news.
 
-import { notice } from "./digest.js";
-import { GAP } from "./chart.js";
-import { byId, h, svg, update } from "./dom.js";
-import { dot, move, outletLinks, sr } from "./parts.js";
+import { alertCount, alertsTab, notice, since } from "./digest.js";
+import { byId, h, update } from "./dom.js";
+import { axisEnd, spark } from "./line.js";
+import { clock, dot, facts, move, num, outletLinks, sep, sr, toldWith } from "./parts.js";
 import * as store from "./store.js";
 import { state } from "./store.js";
 import * as t from "./text.js";
+
+const ROWS = 9; // the most rows the news panel makes room for
+const FEW = 6; // fewer stories than this leave room for those of the other stocks
 
 // ------------------------------------------------------------------ header
 export function drawHeader() {
   const now = store.clock.now();
   const session = state.tickers[0]?.session;
-  const known = Boolean(state.health);
+  const next = state.health?.next_session_change;
+  const until = { pre: "opens", regular: "until", post: "until", closed: "until" }[/** @type {string} */ (session)];
   update(
     byId("market"),
-    known
+    state.health
       ? [
-          h("b", {}, t.SESSION[session] ?? ""),
-          h("span", {}, `${t.time(now)} UK`),
-          h("span", { class: "wide" }, `${t.nyTime(now)} New York`),
-          store.isReplay() ? h("span", { class: "tag strong" }, `REPLAY ${t.day(now)}`) : null,
+          h("span", { class: "session" }, h("b", {}, t.SESSION[session] ?? ""),
+            Date.parse(next) > now && until && !store.isReplay() ? [` ${until} `, clock(next)] : null),
+          h("span", { class: "clock", title: `${t.nyTime(now)} in New York` },
+            store.isEarlier(state.tickers[0]) ? `${t.weekday(now)} ` : null, num(t.time(now)), " UK"),
+          store.isReplay() ? h("span", { class: "chip" }, `Replay ${t.day(now)}`) : null,
         ]
       : state.slow
         ? h("span", {}, t.T.starting)
@@ -34,66 +40,59 @@ export function drawHeader() {
 }
 
 // ------------------------------------------------------------------ watchlist
-/** @param {string} sym @param {number | null} ref */
-function spark(sym, ref) {
-  const line = state.prices[sym] ?? [];
-  if (line.length < 2) return h("span", { class: "spark" });
-  const every = Math.max(1, Math.floor(line.length / 90));
-  // Both sides of a hole are always kept, so it shows here as it does on the big chart.
-  const hole = (/** @type {number} */ i) => i > 0 && i < line.length && line[i].t - line[i - 1].t > GAP;
-  const some = line.filter((_, i) => i % every === 0 || i === line.length - 1 || hole(i) || hole(i + 1));
-  const base = ref ?? line[0].p;
-  let lo = base * 0.99;
-  let hi = base * 1.01;
-  for (const { p } of some) {
-    lo = Math.min(lo, p);
-    hi = Math.max(hi, p);
+/** `Microsoft` for `Microsoft Corporation`. @param {string} name */
+const shortName = (name) =>
+  t.tidy(name).replace(/,?\s+(Corporation|Corp\.?|Inc\.?|Ltd\.?|plc)$/i, "").replace(/\.com$/i, "");
+
+/** The alert a stock's reason comes from: the newest one that names it, from the day of the
+ * prices on screen. @param {any} k */
+const alertOf = (k) => store.alertsOfDay(k, k.symbol)[0];
+/** The newest story, but never a listicle, a price comment or an insider form [O-80].
+ * @param {string} sym */
+const companyNews = (sym) => store.newsFor(sym).find((s) => !t.NEVER_QUOTED.includes(s.event_type));
+
+/** One quiet line under a small chart. The sentence of the stock on screen stands beside it
+ * in full, so here only its grade is said. @param {any} k */
+function note(k) {
+  if (k.price === null) return "No price yet";
+  if (k.stale) return ["old, ", clock(k.as_of)];
+  const a = alertOf(k);
+  if (a) {
+    const w = toldWith(a);
+    // Said once: the same sentence under every stock of a group would read as several events.
+    const text = a.kind === "market_wide" ? "" : w.text;
+    if (k.symbol === state.sel) return h("b", {}, w.grade); // its time stands beside it
+    return [h("b", {}, w.grade), ...(text ? [sep(), h("bdi", { class: "told" }, text)] : [" at ", clock(a.created_at)])];
   }
-  const span = Math.max(1, line[line.length - 1].t - line[0].t);
-  const x = (/** @type {number} */ at) => (((at - line[0].t) / span) * 100).toFixed(2);
-  const holes = new Set(line.filter((p, i) => i && p.t - line[i - 1].t > GAP));
-  const y = (/** @type {number} */ p) => (((hi - p) / (hi - lo)) * 24 + 2).toFixed(2);
-  const d = some.map((p, i) => (i && !holes.has(p) ? `H${x(p.t)}V${y(p.p)}` : `M${x(p.t)} ${y(p.p)}`)).join("");
-  return svg(
-    "svg",
-    { class: "spark", viewBox: "0 0 100 28", preserveAspectRatio: "none", "aria-hidden": "true" },
-    svg("line", { class: "close", x1: 0, x2: 100, y1: y(base), y2: y(base) }),
-    svg("path", { d }),
-  );
+  const s = companyNews(k.symbol);
+  if (!s) return store.newsFor(k.symbol).length ? "Only minor news" : "No news in 24 hours";
+  if (k.symbol === state.sel) return ""; // it stands in the list
+  return [clock(s.first_seen), h("bdi", {}, ` ${t.tidy(s.headline)}`)];
 }
 
-/** `Microsoft` for `Microsoft Corporation`. @param {string} name */
-const shortName = (name) => t.tidy(name).replace(/,?\s+(Corporation|Corp\.?|Inc\.?|Ltd\.?|plc)$/i, "");
-
 export function drawWatchlist() {
-  const now = store.clock.now();
   update(
     byId("watchlist"),
-    state.tickers.map((k, i) => {
+    state.tickers.map((k) => {
       const unread = store.unreadFor(k.symbol).length;
-      const old = k.stale && k.price !== null;
+      const on = k.symbol === state.sel;
       return h(
         "li",
         { "data-key": k.symbol },
         h(
           "button",
           {
-            class: `stock${old ? " old" : ""}`,
+            class: `stock${k.stale && k.price !== null ? " old" : ""}`,
             "data-act": "stock",
             "data-sym": k.symbol,
-            "aria-current": k.symbol === state.sel ? "true" : "false",
+            "aria-current": on ? "true" : "false",
           },
-          h("span", { class: "key", "aria-hidden": "true" }, String(i + 1)),
-          h("b", { class: "sym" }, k.symbol, unread ? [dot("unread"), sr(" unread alert")] : null),
+          h("span", { class: "sym" }, h("b", {}, k.symbol), unread ? [dot("unread"), sr(" unread alert")] : null),
           h("span", { class: "px" }, t.price(k.price)),
-          h("span", { class: "dim co" }, shortName(k.company)),
+          h("span", { class: "co" }, shortName(k.company)),
           h("span", { class: "mv" }, move(k.move_day_pct)),
-          spark(k.symbol, k.ref_price),
-          old
-            ? h("span", { class: "dim note" }, `old, ${t.when(k.as_of, now)}`)
-            : k.price === null
-              ? h("span", { class: "dim note" }, "no price yet")
-              : null,
+          spark(k.symbol, "watch"),
+          h("span", { class: "note" }, note(k)),
         ),
       );
     }),
@@ -105,150 +104,220 @@ export function drawStock() {
   const k = store.ticker(state.sel);
   const now = store.clock.now();
   const problem = notice();
-  update(byId("notice"), problem ? [h("b", { "aria-hidden": "true" }, "!"), h("span", {}, problem)] : null);
+  update(byId("notice"), problem ? h("span", {}, problem) : null);
   byId("notice").hidden = !problem;
+  const v = k && !k.stale ? (k.move_day_pct ?? 0) : 0;
+  byId("main").dataset.day = Math.abs(v) < 1 ? "flat" : v > 0 ? "up" : "down";
   if (!k) {
-    update(
-      byId("hero"),
-      h("p", { class: "name" }, h("b", {}, "--")),
-      h("p", { class: "big" }, h("strong", {}, "--")),
-    );
-    update(byId("why"), state.slow ? h("p", { class: "text dim" }, t.T.starting) : null);
+    update(byId("hero"), h("p", { class: "name" }, "\u00a0"), h("p", { class: "price" }, state.slow || state.health ? "--" : "\u00a0"));
+    state.shown = null;
+    update(byId("why"), state.slow ? h("p", { class: "reason soft" }, t.T.starting) : null);
     return;
   }
-  const closed = k.session === "closed";
-  const asOf = !k.as_of
-    ? "no price yet"
-    : closed
-      ? `Market closed · last price ${t.when(k.as_of, now)} UK`
-      : k.stale
-        ? `old price, from ${t.when(k.as_of, now)} UK`
-        : `at ${t.when(k.as_of, now)} UK`;
+  const at = k.as_of ? [clock(k.as_of), " UK"] : null;
+  const today = t.nyDay(k.as_of ?? now) === t.nyDay(now) ? "today" : `on ${t.nyDay(k.as_of)}`;
   update(
     byId("hero"),
-    h("p", { class: "name" }, h("b", {}, k.symbol), h("span", { class: "dim" }, t.tidy(k.company))),
+    h("p", { class: "name" }, h("span", {}, shortName(k.company)), h("b", { class: "sym" }, k.symbol)),
+    h("p", { class: `price${k.stale ? " old" : ""}` }, bigPrice(k.price)),
+    h("p", { class: `day${k.stale ? " old" : ""}` }, move(k.move_day_pct), h("span", {}, today)),
     h(
       "p",
-      { class: `big${k.stale ? " old" : ""}` },
-      h("strong", {}, t.price(k.price)),
-      move(k.move_day_pct),
-      h("span", { class: "dim" }, t.nyDay(k.as_of ?? now) === t.nyDay(now) ? "today" : `on ${t.nyDay(k.as_of)}`),
-      h("span", { class: "dim at" }, asOf),
-      k.confidence === "low" && k.price !== null ? h("span", { class: "tag" }, "low confidence") : null,
-      k.ref_provisional ? h("span", { class: "tag" }, "close not confirmed") : null,
+      { class: "when" },
+      facts([
+        !at ? "no price yet" : k.session === "closed" ? h("span", {}, "Market closed · last price ", at) : k.stale ? h("span", {}, "old price, ", at) : h("span", {}, "at ", at),
+        k.confidence === "low" && k.price !== null ? "low confidence" : "",
+        k.ref_provisional ? "close not confirmed" : "",
+      ]),
     ),
   );
   drawWhy(k, now);
+}
+
+/** A mono point leaves a hole at this size, so it stands closer. @param {number | null} p */
+const bigPrice = (p) => {
+  const [whole, cents] = t.price(p).split(".");
+  return cents ? [whole, h("span", { class: "point" }, "."), cents] : whole;
+};
+
+/** Is the time of this alert written on the chart below? @param {any} a */
+const onChart = (a) => {
+  const line = store.dayLine(state.sel, state.pre);
+  const at = Date.parse(a.created_at);
+  return a.tier === "interrupt" && !state.table && line.length > 0 && at >= line[0].t &&
+    at <= axisEnd(line, store.ticker(state.sel));
+};
+
+/** "All five are under 1%", when that is so. With prices of an earlier day it says which. */
+function calm() {
+  const all = state.tickers;
+  if (all.length < 2 || all.some((k) => k.stale || typeof k.move_day_pct !== "number")) return "";
+  const top = [...all].sort((a, b) => Math.abs(b.move_day_pct) - Math.abs(a.move_day_pct))[0];
+  const then = store.isEarlier(top) ? t.nyWeekday(top.as_of) : "";
+  if (then && all.some((k) => store.priceDay(k) !== store.priceDay(top))) return "";
+  if (Math.abs(top.move_day_pct) >= 1) {
+    return [`The largest move ${then ? `on ${then} was` : "is"} ${top.symbol} `, num(t.pct(top.move_day_pct))];
+  }
+  const who = all.length === 2 ? "Both" : `All ${t.inWords(all.length)}`;
+  return then ? `${who} were under 1% on ${then}` : `${who} are under 1%`;
+}
+
+/** "No alerts today.", or of the day the prices are from. @param {any} k */
+function noAlert(k) {
+  const day = store.isEarlier(k) ? `on ${t.nyWeekday(k.as_of)}` : "today";
+  if (!store.knowsDay(k)) return k.session === "closed" ? "Market closed." : t.T.noAlert;
+  return store.alertsOfDay(k).length ? `No alert for ${shortName(k.company)} ${day}.` : `No alerts ${day}.`;
 }
 
 /** @param {any} k @param {number} now */
 function drawWhy(k, now) {
   const d = state.detail[k.symbol];
   const box = byId("why");
-  if (!d) {
+  // The alert in the list is newer than the copy inside the detail answer.
+  const last = d?.last_alert && (state.alerts.get(d.last_alert.id) ?? d.last_alert);
+  const byAlert = last && (d.why_source === "alert" || last.reason_status === "pending");
+  // The engine names an alert for 24 hours. While its prices still stand here on a Sunday, so
+  // does their reason.
+  const a = store.whyOf(k.symbol, byAlert ? last : store.isEarlier(k) ? alertOf(k) : null);
+  state.shown = a?.id ?? null;
+  if (!d && !a) {
     update(box);
     return;
   }
-  // The alert in the list is newer than the copy inside the detail answer.
-  const a = d.last_alert && (state.alerts.get(d.last_alert.id) ?? d.last_alert);
-  const byAlert = a && (d.why_source === "alert" || a.reason_status === "pending");
-  box.dataset.kind = byAlert ? "alert" : "quiet";
-  if (!byAlert) {
-    // The newest story, but never a listicle, a price comment or an insider form [O-80].
-    const news = store.newsFor(k.symbol);
-    const story = news.find((s) => !t.NEVER_QUOTED.includes(s.event_type));
-    const label = !story ? "QUIET" : story === news[0] ? "LATEST HEADLINE" : "LATEST COMPANY NEWS";
+  box.dataset.kind = a ? "alert" : "quiet";
+  if (!a) {
+    // Its news stands in the list below and is not said twice.
+    const minor = store.newsFor(k.symbol).length > 0 && !companyNews(k.symbol);
     update(
       box,
-      h("p", { class: "label" }, label, story ? h("span", {}, t.when(story.first_seen, now)) : null),
-      h("bdi", { class: "text clamp3" }, story ? t.tidy(story.headline) : news.length ? t.T.onlyMinor : t.T.noNews),
-      story ? h("p", { class: "facts" }, facts(null, story)) : null,
+      h("p", { class: "grade" }, calm()),
+      h("p", { class: "reason soft" }, noAlert(k)),
+      minor ? h("p", { class: "latest" }, t.T.onlyMinor) : null,
     );
     return;
   }
-  const w = t.why(a);
   const story = t.mayName(a) ? store.storyById(a.story_id, t.symbols(a)) : undefined;
+  const w = toldWith(a, story);
   // The number of a group alert is not this stock's: show its own move then, or none.
   const group = a.kind === "market_wide";
   const own = group ? store.ownMoveAt(k.symbol, Date.parse(a.created_at)) : null;
   const m = t.alertMove(a, now);
   const drift = !group && !a.price_stale && typeof a.move_prev_close_pct === "number" && typeof k.move_day_pct === "number";
   const was =
-    drift && !t.otherDay(a.created_at, now) && Math.abs(a.move_prev_close_pct - k.move_day_pct) >= 1
-      ? `was ${t.pct(a.move_prev_close_pct)} at ${t.time(a.created_at)}`
-      : "";
-  const lead = m.value === null ? [m.unit, m.rest].filter(Boolean).join(", ") : "";
+    drift && store.sameDay(a, k) && Math.abs(a.move_prev_close_pct - k.move_day_pct) >= 1
+      ? ["was ", num(t.pct(a.move_prev_close_pct)), " at the alert"]
+      : null;
+  const elsewhere = t.otherDay(a.created_at, now) ? "" : t.company(t.symbols(a), state.tickers);
+  const sources = story?.sources?.length ? story.sources : (a.sources ?? []);
+  const said = w.text || elsewhere;
   update(
     box,
-    h("p", { class: "label" }, w.label, h("span", {}, t.when(a.created_at, now)), a.tier === "interrupt" ? null : h("span", {}, "kept for the digest")),
-    h("bdi", { class: "text clamp3" }, w.text),
+    h(
+      "p",
+      { class: "grade" },
+      h("b", {}, said ? w.grade : "Price move"),
+      facts(
+        [
+          w.basis,
+          w.claude ? "written by Claude" : "",
+          onChart(a) ? null : h("span", {}, "alert ", clock(a.created_at)),
+          a.tier === "interrupt" ? "" : "kept for the digest",
+        ],
+        true,
+      ),
+    ),
+    // Nothing to add to "no clear cause yet": then those words are the sentence.
+    h("bdi", { class: "reason", title: said }, said || `${w.grade}.`),
+    w.latest ? h("p", { class: "latest" }, h("span", {}, "Latest headline"), h("bdi", { class: "cut" }, w.latest)) : null,
     h(
       "p",
       { class: "facts" },
-      own === null ? null : h("span", {}, `${k.symbol} `, move(own), ` at ${t.time(a.created_at)}`),
-      !group && m.value !== null && m.unit !== "today"
-        ? h("span", {}, move(m.value), ` ${[m.unit, m.rest].filter(Boolean).join(" ")}`)
-        : null,
-      lead ? h("span", {}, lead) : null,
-      was ? h("span", {}, was) : null,
-      group ? null : facts(a, story, t.countsOutlets(w.text)),
+      facts([
+        own === null ? null : h("span", {}, h("span", { class: "sym" }, k.symbol), " ", move(own), " at ", clock(a.created_at)),
+        group && t.symbols(a).length && !t.symbols(a).every((s) => said.includes(s)) ? t.list(t.symbols(a)) : null,
+        !group && m.value !== null && m.unit !== "today" && !(m.unit === "that day" && store.sameDay(a, k))
+          ? h("span", {}, move(m.value), ` ${[m.unit, m.rest].filter(Boolean).join(" ")}`)
+          : null,
+        m.value === null ? [m.unit, m.rest].filter(Boolean).join(", ") : null,
+        was && h("span", {}, was),
+        group || !sources.length ? null : h("span", { class: "links" }, outletLinks(sources, story?.outlets).slice(0, 4)),
+        w.basis ? null : w.count,
+        group ? null : t.foundLater(a, story),
+      ]),
     ),
   );
 }
 
-/** Outlets with links, how well confirmed, and when it was found.
- * @param {any} a @param {any} story @param {boolean} [counted] the sentence says how many */
-function facts(a, story, counted = false) {
-  const sources = story?.sources?.length ? story.sources : (a?.sources ?? []);
-  const outlets = story?.outlets ?? [];
-  const count = outlets.length || sources.length;
-  if (!count) return [];
-  const unconfirmed = story ? story.unconfirmed : a?.corroboration === "single_source";
-  const later = a ? t.foundLater(a, story) : "";
-  const named = outletLinks(sources, outlets).slice(0, 4);
-  return [
-    h("span", { class: "links" }, named),
-    counted ? null : h("span", { class: unconfirmed ? "tag" : "" }, t.outletCount(count, unconfirmed)),
-    later ? h("span", {}, later) : null,
-  ];
-}
-
 // ------------------------------------------------------------------ news
+/** @param {any} s @param {boolean} on @param {any} tail @param {any} lead */
+const newsRow = (s, on, lead, tail) => {
+  const names = outletLinks(s.sources, s.outlets, on);
+  const minor = t.NEVER_QUOTED.includes(s.event_type);
+  const weight = minor ? " minor" : s.heavy || s.critical ? " heavy" : "";
+  return h(
+    "li",
+    { "data-key": s.id, "data-id": s.id, "data-sym": s.ticker, "data-act": lead.act, class: `item${on ? " on" : ""}${weight}` },
+    h("span", { class: lead.sym ? "sym" : "key", "aria-hidden": lead.sym ? null : "true" }, lead.text),
+    h("span", { class: "at" }, clock(s.first_seen)),
+    h(
+      "button",
+      { class: "headline", "data-act": lead.act, "data-id": s.id, "data-sym": s.ticker, "aria-current": on ? "true" : "false" },
+      lead.sym ? null : sr(`${lead.text}. `),
+      h("bdi", { class: on ? "" : "cut" }, t.tidy(s.headline)),
+    ),
+    h(
+      "span",
+      { class: "who" },
+      tail
+        ? h("span", {}, tail)
+        : [
+            // On a long list a warning on every row is no warning: only where it counts.
+            s.unconfirmed && (s.heavy || s.critical) ? h("span", {}, "unconfirmed") : null,
+            h("span", { class: "links" }, on ? names : names.slice(0, 3)),
+            !on && names.length > 3 ? num(`+${names.length - 3}`) : null,
+          ],
+      tail && on ? h("span", { class: "links" }, names) : null,
+    ),
+  );
+};
+
 export function drawNews() {
+  const tab = store.inTab() && state.layer === "digest";
   const news = store.newsFor(state.sel);
   const loaded = Boolean(state.stories[state.sel]);
-  const now = store.clock.now();
-  const alerted = new Set(store.interrupts().map((a) => a.story_id));
-  update(byId("news-title"), "News ", h("b", {}, state.sel), h("span", { class: "n" }, loaded ? String(news.length) : ""));
+  const { marks } = store.unread();
+  const count = alertCount();
+  update(
+    byId("tabs"),
+    h("button", { class: "tab", id: "tab-news", "data-act": "news", "aria-pressed": tab ? "false" : "true" },
+      "News", h("span", { class: "n" }, loaded ? String(news.length) : "")),
+    h("button", { class: "tab", id: "tab-alerts", "data-act": "alerts", "aria-pressed": tab ? "true" : "false" },
+      "Alerts", h("span", { class: "n" }, String(count)), marks.length ? [dot("unread"), sr("unread")] : null),
+    tab && count
+      ? h("span", { class: "tail" }, h("span", {}, since()), h("button", { class: "btn", "data-act": "readall" }, "Mark all read"))
+      : null,
+  );
+  // As high as the news of the day needs, and the chart takes the rest. Counted over all stocks,
+  // so nothing moves when he looks at another one.
+  const silent = state.tickers.some((k) => !store.newsFor(k.symbol).length) ? 1 : 0; // "No news" is a row too
+  const rows = state.health ? Math.max(state.recent.length + silent, count) : ROWS;
+  byId("app").style.setProperty("--rows", String(Math.min(ROWS, rows)));
+  byId("news-list").hidden = tab;
+  byId("alerts-list").hidden = !tab;
+  update(byId("alerts-list"), tab ? alertsTab() : null);
+  if (tab) return;
+
+  const lead = state.detail[state.sel]?.last_alert;
+  const a = lead && (state.alerts.get(lead.id) ?? lead);
+  const above = a && t.mayName(a) && ["likely", "possible"].includes(a.cause) ? a.story_id : null;
+  const others = news.length < FEW ? state.recent.filter((s) => s.ticker !== state.sel).slice(0, 30) : [];
   update(
     byId("news-list"),
-    news.map((s, i) => {
-      const on = s.id === state.story;
-      const names = outletLinks(s.sources, s.outlets, on);
-      const extra = names.length - 3;
-      return h(
-        "li",
-        { "data-key": s.id, "data-id": s.id, "data-act": "story", class: on ? "on" : "" },
-        h("span", { class: "key", "aria-hidden": "true" }, String(i + 1)),
-        h(
-          "button",
-          { class: "headline", "data-act": "story", "data-id": s.id, "aria-current": on ? "true" : "false" },
-          sr(`${i + 1}. `),
-          h("bdi", { class: on ? "" : "clamp2" }, t.tidy(s.headline)),
-        ),
-        h(
-          "p",
-          { class: "facts" },
-          h("span", {}, t.when(s.first_seen, now)),
-          h("span", { class: "links" }, on ? names : names.slice(0, 3)),
-          !on && extra > 0 ? h("span", {}, `+${extra}`) : null,
-          s.unconfirmed ? h("span", { class: "tag" }, t.outletCount(1, true)) : null,
-          alerted.has(s.id) ? h("span", { class: "tag strong" }, "alerted") : null,
-        ),
-      );
-    }),
-    loaded && !news.length ? h("li", { class: "empty" }, t.T.noNews) : null,
-    news.length >= 100 ? h("li", { class: "empty" }, t.T.newest) : null,
+    news.map((s, i) => newsRow(s, s.id === state.story, { act: "story", text: String(i + 1) }, s.id === above ? "cause, above" : null)),
+    loaded && !news.length ? h("li", { "data-key": "none", class: "rest" }, t.T.noNews) : null,
+    news.length >= 100 ? h("li", { class: "rest" }, t.T.newest) : null,
+    others.length ? h("li", { "data-key": "others", class: "rest" }, "Other stocks") : null,
+    others.map((s) => newsRow(s, false, { act: "other", text: s.ticker, sym: true }, null)),
   );
 }
 
@@ -258,14 +327,15 @@ const KEYS = [
   ["N", "Go to the news"],
   ["J  K", "Next and previous story"],
   ["O", "Open the story in a new tab"],
-  ["D", "Open or close the digest"],
+  ["D", "Alerts, and back to the news"],
+  ["P", "Show or hide pre-market"],
   ["Esc", "Close, one step at a time"],
 ];
 const LEGEND = [
   ["mk", "News. The number matches the list, 1 is the newest"],
-  ["cl", "Previous close"],
-  ["al", "An alert went out"],
-  ["bd", "Outside market hours"],
+  ["cl", "Last close. The line has one colour for the day: up or down from here"],
+  ["al", "An alert went out. Amber until it is read"],
+  ["bd", "Outside market hours. A flat evening is drawn narrower, after a break"],
 ];
 
 export function drawHelp() {
@@ -282,7 +352,7 @@ export function drawHelp() {
       "header",
       {},
       h("h2", {}, "Keys and sources"),
-      h("button", { class: "x", "data-act": "back", "aria-label": "Close help" }, "esc"),
+      h("button", { class: "x", "data-act": "back", "aria-label": "Close help" }),
     ),
     h("div", { class: "cols" },
       h(
@@ -306,14 +376,14 @@ export function drawHelp() {
             const off = p.enabled === false;
             const bad = !off && ((p.breaker && p.breaker !== "closed") || p.consecutive_failures > 0);
             const kind = p.kind === "price" ? "prices" : p.kind === "enricher" ? "lookups" : "news";
-            const word = off ? "off" : bad ? "trouble" : p.last_ok ? `ok ${t.when(p.last_ok, now)}` : "not used yet";
+            const word = off ? "off" : bad ? "trouble" : p.last_ok ? ["ok ", clock(p.last_ok)] : "not used yet";
             return h(
               "li",
               {},
               dot(off ? "none" : bad ? "off" : "live"),
               h("span", {}, t.outlet(p.name.replace(/_news$/, ""))),
               h("span", { class: "dim" }, kind),
-              h("span", { class: bad ? "tag" : "dim" }, word),
+              h("span", { class: bad ? "bad" : "dim" }, word),
               bad && p.last_error ? h("p", { class: "dim" }, t.tidy(p.last_error)) : null,
             );
           }),

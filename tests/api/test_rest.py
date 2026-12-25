@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,7 @@ from newsengine.models import (
     Direction,
     ReferenceType,
     Session,
+    SourceRef,
     Tier,
 )
 from newsengine.store.memory import InMemoryStore
@@ -122,6 +123,7 @@ async def test_health_reports_degraded_and_quota() -> None:
     assert {t["symbol"] for t in ok["tickers"]} == set(eng.symbols)
     assert ok["store"]["mode"] == "memory" and ok["summariser"]["calls_today"] == 0
     assert ok["supervisor"]["alive"] is True and ok["version"]
+    assert datetime.fromisoformat(ok["next_session_change"]) == et(*D1, 16, 0)
     await eng.stop()
 
     _, _, eng = await _running(down=True, minutes=5)
@@ -284,6 +286,41 @@ async def test_events_endpoint_lists_bus_events(news_engine: Engine) -> None:
     assert "alert" in {e["type"] for e in all_}
     assert len(tail) == 1
     assert gap.status_code == 410
+
+
+@pytest.mark.parametrize(
+    ("reason", "outlets", "text", "count"),
+    [
+        ("Possible cause (2 outlets): X falls", ["bloomberg"], "X falls", 2),
+        (
+            "Likely cause: X files 8-K",
+            ["sec", "reuters", "sec"],
+            "X files 8-K",
+            2,
+        ),
+        ("No clear cause yet. Latest headline: X", ["fool"], None, 1),
+        ("No clear news yet.", [], None, None),
+        ("Tariffs: possible cause (1 outlet): X", ["ft"], None, 1),
+    ],
+)
+async def test_the_reason_also_comes_in_two_parts(
+    news_engine: Engine, reason: str, outlets: list[str], text: str | None, count: int | None
+) -> None:
+    row = _alert(1, Tier.INTERRUPT, None).model_copy(
+        update={
+            "reason": reason,
+            "sources": [
+                SourceRef(url=f"https://n.test/{i}", headline="X", outlet=o)
+                for i, o in enumerate(outlets)
+            ],
+        }
+    )
+    await news_engine.store.add_alert(row)
+    async with _client(news_engine) as c:
+        rows = (await c.get("/alerts", params={"symbol": "AMZN"})).json()["items"]
+    found = next(r for r in rows if r["id"] == row.id)
+    assert found["reason"] == reason, "the full sentence stays"
+    assert found["reason_text"] == (text or reason) and found["outlet_count"] == count
 
 
 ALERT_TYPES = ("alert", "alert_deferred", "alert_updated")

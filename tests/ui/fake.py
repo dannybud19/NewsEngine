@@ -8,6 +8,7 @@ import contextlib
 import json
 import mimetypes
 import queue
+import random
 import socket
 import threading
 import time
@@ -17,8 +18,15 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from newsengine.api.app import UI_DIR, UI_POLICY
-from newsengine.api.schemas import PriceHistory, SessionPrice, StoryView, TickerDetail, TickerView
-from newsengine.models import Alert, DigestItem, PairedDigestItem
+from newsengine.api.schemas import (
+    AlertView,
+    PriceHistory,
+    SessionPrice,
+    StoryView,
+    TickerDetail,
+    TickerView,
+)
+from newsengine.models import Alert, DigestItem, PairedDigestItem, Session
 
 NAMES = {
     "NVDA": "NVIDIA Corporation",
@@ -43,6 +51,7 @@ class FakeEngine:
         self.item_changes: dict[str, Any] = {}
         self.health_changes: dict[str, Any] = {}
         self.alive = True
+        self.full_day = False  # 441 prices from 09:00, as on a real afternoon
         self.frozen = False  # connected, but the engine behind it does not answer /healthz
         self.slow_once: dict[str, float] = {}  # path: seconds to hold the next answer back
         self.streams: list[queue.Queue[str | None]] = []
@@ -172,7 +181,8 @@ class FakeEngine:
         return TickerView.model_validate({**base, **self.ticker_changes.get(sym, {})})
 
     def detail(self, sym: str) -> TickerDetail:
-        mine = [a for a in self.alerts.values() if sym in a.tickers]
+        day = self.now - timedelta(hours=24)  # as in ``views.py``
+        mine = [a for a in self.alerts.values() if sym in a.tickers and a.created_at >= day]
         last = max(mine, key=lambda a: a.updated_at, default=None)
         top = sorted(self.stories[sym], key=lambda s: -(s.score or 0))[:3]
         why, source = (last.reason, "alert") if last else (None, None)
@@ -183,13 +193,15 @@ class FakeEngine:
             why=why,
             why_source=source,
             top_stories=top,
-            last_alert=last,
+            last_alert=None if last is None else AlertView.of(last),
         )
 
     def prices(self, sym: str) -> PriceHistory:
         """From 13:00: pre-market, the open at 14:30, and the day's move from 16:01."""
         if self.ticker(sym).price is None:
             return PriceHistory(symbol=sym, points=[])
+        if self.full_day:
+            return PriceHistory(symbol=sym, points=self._walk(sym))
         points = []
         for i in range(200):
             t = self.at(i - 200)
@@ -201,11 +213,145 @@ class FakeEngine:
             points.append(SessionPrice(t=t, p=round(CLOSES[sym] * (1 + pct / 100), 2), s=session))
         return PriceHistory(symbol=sym, points=points)
 
+    def _walk(self, sym: str) -> list[SessionPrice]:
+        """A made-up day that looks like one: small noise all the time, wider after the open,
+        and for a stock that moved a lot a fall from 16:01 that slows down."""
+        rng, end, n = random.Random(f"{sym} {self.moves[sym]}"), self.moves[sym], 441
+        cliff = abs(end) >= 3
+        walk, level = [], 0.0
+        for i in range(n):
+            level = level * 0.985 + rng.gauss(0, 0.012 if i < 330 else 0.032)
+            drift = 0.0 if cliff else end * max(0.0, (i - 120) / (n - 121)) ** 1.4
+            if cliff and i >= n - 21:
+                drift = (end - 0.1) * (1 - 0.82 ** (i - n + 22))
+            walk.append(drift + level)
+        off = end - walk[-1]
+        points = []
+        for i, pct in enumerate(walk):
+            pct += off * (max(0, i - n + 40) / 39)
+            price = round(CLOSES[sym] * (1 + pct / 100), 2)
+            session = "pre" if i < 330 else "regular"
+            points.append(SessionPrice(t=self.at(i - n), p=price, s=session))
+        return points
+
+    # ------------------------------------------------------------ whole days, all invented
+    def busy_day(self) -> None:
+        self.full_day = True
+        self.moves = {"NVDA": -2.6, "AAPL": 0.2, "MSFT": 1.4, "GOOGL": -0.1, "AMZN": -4.5}
+        outage = "Amazon Web Services outage disrupts major websites and payment providers"
+        news: list[tuple[float, str, list[str], dict[str, Any]]] = [
+            (18, outage, ["bloomberg"], {"heavy": True}),
+            (24, "AWS says error rates are elevated in US-EAST-1, engineers engaged",
+             ["cnbc", "reuters"], {"heavy": True}),
+            (61, "Amazon signs multi-year cloud agreement with a European carmaker",
+             ["reuters", "cnbc", "wsj"], {"event_type": "big_deal", "heavy": True}),
+            (75, "Why Amazon stock could double, according to one analyst", ["fool"],
+             {"event_type": "opinion"}),
+            (108, "Amazon to add 2,000 warehouse robots in Germany", ["reuters"], {}),
+            (112, "Jefferies raises Amazon price target to 275 dollars", ["benzinga"], {}),
+            (155, "Amazon pharmacy expands same-day delivery to 20 cities", ["cnbc"], {}),
+            (171, "EU regulators ask rivals about Amazon marketplace terms", ["ft", "reuters"], {}),
+            (190, "Amazon Prime Video ad load to rise in 2027, memo says", ["wsj"], {}),
+            (201, "Amazon director sells 4,100 shares under a planned program", ["sec"],
+             {"event_type": "insider"}),
+            (222, "Amazon opens second quantum computing centre in Pasadena", ["techcrunch"], {}),
+            (246, "Kuiper launch moved to Friday because of high winds", ["theverge"], {}),
+            (268, "Amazon grocery unit names new head of supply chain", ["reuters"], {}),
+            (290, "Three big tech stocks to hold for a decade", ["fool"],
+             {"event_type": "opinion"}),
+            (313, "Amazon in talks to lease more office space in Dublin", ["bloomberg"], {}),
+            (344, "Amazon Music raises family plan price in Britain", ["businessinsider"], {}),
+            (371, "Union calls one-day strike at Amazon site in Coventry", ["ft"], {}),
+            (402, "Amazon to report holiday sales figures next week", ["marketwatch"], {}),
+        ]  # fmt: skip
+        made = [
+            self.story("AMZN", text, ago, outlets=outlets, **{"event_type": "other", **more})
+            for ago, text, outlets, more in news
+        ]
+        wins = "Microsoft wins 9 billion dollar Pentagon cloud contract"
+        both = ["reuters", "bloomberg"]
+        deal = self.story("MSFT", wins, 57, outlets=both, event_type="big_deal", heavy=True)
+        chips = self.story("NVDA", "Nvidia supplier warns of slower chip orders into the spring",
+                           82, outlets=["wsj"], event_type="guidance", heavy=True)  # fmt: skip
+        self.story("AAPL", "Apple said to test a thinner MacBook Air for 2027", 96)
+        self.item(
+            self.alert("NVDA", -2.6, 79, story=chips, tier="digest", cause="possible",
+                       reason=f"Possible cause (1 outlet): {chips.headline}")
+        )  # fmt: skip
+        self.item(
+            self.alert("MSFT", 1.4, 55, story=deal, tier="digest_priority", kind="news_and_move",
+                       cause="likely", reason=f"Likely cause: {deal.headline}")
+        )  # fmt: skip
+        self.alert("AMZN", -4.5, 17, story=made[0], cause="possible",
+                   reason=f"Possible cause (1 outlet): {outage}")  # fmt: skip
+
+    def quiet_day(self) -> None:
+        self.full_day = True
+        self.moves = {"NVDA": 0.6, "AAPL": 0.2, "MSFT": -0.3, "GOOGL": -0.1, "AMZN": 0.4}
+        self.story("NVDA", "Nvidia opens a research lab in Taipei", 250, outlets=["reuters"],
+                   event_type="other")  # fmt: skip
+        self.story("AAPL", "Apple said to test a thinner MacBook Air for 2027", 96,
+                   event_type="product")  # fmt: skip
+        self.story("AAPL", "Why Apple stock could double, according to one analyst", 210,
+                   outlets=["fool"], event_type="opinion")  # fmt: skip
+
+    def weekend(self) -> None:
+        """Turn the day into last Friday, whole and with after-hours, and look at it on Saturday
+        at 11:20. Call it on a new engine, before ``busy_day`` or ``quiet_day``."""
+        while self.now.weekday() != 4:
+            self.now -= timedelta(days=1)
+
+    def to_saturday(self) -> None:
+        friday, lines = self.now, {s: self.prices(s) for s in NAMES}
+        for sym, line in lines.items():
+            rng, last, off = random.Random(sym), line.points[-1], 0.0
+            for i in range(1, 280):
+                off = off * 0.97 + rng.gauss(0, 0.0004)
+                p = round(last.p * (1 + off * (1 - i / 279)), 2)
+                line.points.append(SessionPrice(t=self.at(i - 1), p=p, s=Session.REGULAR))
+            for i in range(280, 516, 5):  # 21:00 to 00:55, sparser
+                line.points.append(SessionPrice(t=self.at(i - 1), p=last.p, s=Session.POST))
+        self.prices = lines.__getitem__  # type: ignore[method-assign]
+        thursday = (friday - timedelta(days=1)).replace(hour=21, minute=0)
+        self.now = (friday + timedelta(days=1)).replace(hour=11, minute=20)
+        closed = {"session": "closed", "session_label": "closed", "ref_time": thursday,
+                  "as_of": lines["AMZN"].points[-1].t}  # fmt: skip
+        self.ticker_changes = {s: closed for s in NAMES}
+        monday = (self.now + timedelta(days=2)).replace(hour=9, minute=0)
+        self.health_changes = {"next_session_change": monday.isoformat()}
+
+    def next_week(self, days: int, hour: int, minute: int) -> None:
+        """After ``to_saturday``: ``days`` later, with an hour and a half of new prices, or with
+        Friday's until 09:00."""
+        self.now = (self.now + timedelta(days=days)).replace(hour=hour, minute=minute)
+        opens = self.now.replace(hour=14, minute=30)
+        self.health_changes["next_session_change"] = opens.isoformat()
+        if hour < 9:
+            old = {"session": "pre", "session_label": "pre", "stale": True, "freshness": "dead"}
+            self.ticker_changes = {s: {**c, **old} for s, c in self.ticker_changes.items()}
+            return
+        friday = {s: self.prices(s).points[-1].p for s in NAMES}
+        lines = {}
+        for sym, close in friday.items():
+            rng, off, points = random.Random(f"{sym}{days}"), 0.0, []
+            for i in range(90):
+                off = off * 0.98 + rng.gauss(0, 0.0004)
+                p = round(close * (1 + off), 2)
+                points.append(SessionPrice(t=self.at(i - 90), p=p, s=Session.PRE))
+            lines[sym] = PriceHistory(symbol=sym, points=points)
+            self.ticker_changes[sym] = {
+                "session": "pre", "session_label": "pre", "as_of": self.at(-1), "ref_price": close,
+                "price": points[-1].p, "move_day_pct": (points[-1].p / close - 1) * 100,
+                "ref_time": self.now.replace(hour=21, minute=0) - timedelta(days=days + 1),
+            }  # fmt: skip
+        self.prices = lines.__getitem__  # type: ignore[method-assign]
+
     def health(self) -> dict[str, Any]:
         base = {
             "version": "0.1.0",
             "now": self.now.isoformat(),
             "started_at": self.at(-300).isoformat(),
+            "next_session_change": self.now.replace(hour=21, minute=0).isoformat(),
             "degraded": False,
             "network": {"offline": False, "offline_since": None},
             "providers": [
@@ -251,15 +397,18 @@ class FakeEngine:
             line = self.prices(parts[1])
             if since := query.get("since"):
                 start = datetime.fromisoformat(since[0])
-                line.points = [p for p in line.points if p.t >= start]
+                line = line.model_copy(update={"points": [p for p in line.points if p.t >= start]})
             return line.model_dump(mode="json")
         if parts[0] == "tickers":
             return self.detail(parts[1]).model_dump(mode="json")
         if path == "/stories":
-            items = self.stories[query["ticker"][0]][: int(query["limit"][0])]
+            asked = query.get("ticker", list(NAMES))
+            day = self.now - timedelta(hours=24)
+            items = [s for sym in asked for s in self.stories[sym] if s.last_seen >= day]
+            items = items[: int(query["limit"][0])]
             return {"items": [s.model_dump(mode="json") for s in items], "count": len(items)}
         if path == "/alerts":
-            rows = [a.model_dump(mode="json") for a in self.alerts.values()]
+            rows = [AlertView.of(a).model_dump(mode="json") for a in self.alerts.values()]
             return {"items": rows, "count": len(rows), "next_after_seq": None}
         if path == "/digest":
             assert query.get("since"), "without since the digest is all of history"
