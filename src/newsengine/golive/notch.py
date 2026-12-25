@@ -125,6 +125,7 @@ async def install(settings: Settings, mac: Mac, root: Path, run: Run = _run) -> 
         if not await _until(mac, 10, lambda: mac.loaded() is None):
             print("The old copy did not stop. Wait a minute, then run `make notch` again.")
             return 1
+        run(["pkill", "-x", NAME])  # one he opened by hand: macOS did not start that one
         shutil.rmtree(app, ignore_errors=True)
         app.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(new, app)
@@ -132,7 +133,7 @@ async def install(settings: Settings, mac: Mac, root: Path, run: Run = _run) -> 
     notes = mac.log.with_name("notch.log")
     notes.unlink(missing_ok=True)  # macOS only ever adds to it
     if not await bootstrap(mac):
-        print(f"macOS did not accept it as a login item. Start it by hand: open {app}")
+        print(f"macOS did not accept it as a login item. Start it by hand: open '{app}'")
         return 1
 
     def said() -> str:
@@ -156,13 +157,14 @@ async def install(settings: Settings, mac: Mac, root: Path, run: Run = _run) -> 
     return 0
 
 
-async def uninstall(mac: Mac) -> int:
+async def uninstall(mac: Mac, run: Run = _run) -> int:
     if not_a_mac(mac):
         return 1
     was = mac.plist.exists() or app_path(mac).exists() or mac.loaded() is not None
     mac.launchctl(["bootout", mac.target])
     mac.plist.unlink(missing_ok=True)
     stopped = await _until(mac, 10, lambda: mac.loaded() is None)
+    run(["pkill", "-x", NAME])  # also one he opened by hand
     shutil.rmtree(app_path(mac), ignore_errors=True)
     if not stopped:
         print("macOS did not stop it. Log out and in again: it will not come back.")

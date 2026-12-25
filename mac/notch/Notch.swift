@@ -87,7 +87,8 @@ final class Notch: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
         panel.hasShadow = false
         panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = true
-        panel.level = .statusBar  // above the menu bar
+        // The menu bar's icons are on the .statusBar level: one above, or they could cover the pill.
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         panel.collectionBehavior = [
             .canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle,
         ]

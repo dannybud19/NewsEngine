@@ -29,7 +29,7 @@ REFUSED = """\
 
 @pytest.fixture
 def tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Four small programs first in PATH. Each writes down how it was called."""
+    """Five small programs first in PATH. Each writes down how it was called."""
     folder = tmp_path / "tools"
     folder.mkdir()
     job = tmp_path / "job"
@@ -38,6 +38,7 @@ def tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         # -o is the last argument but one
         "swiftc": 'while [ $# -gt 1 ]; do shift; done\nprintf app > "$1"\n',
         "codesign": "",
+        "pkill": "",
         "launchctl": f"""case "$1" in
 print) [ -e {job} ] && echo "	pid = 77" || exit 113 ;;
 bootout) rm {job} 2>/dev/null || exit 3 ;;
@@ -92,6 +93,9 @@ async def test_install_then_remove(
     assert await notch.install(cfg, m, REPO_ROOT) == 0  # again: replaced and restarted
     assert calls(tmp_path).count("launchctl bootstrap") == 2
     assert await notch.uninstall(m) == 0
+    assert f"pkill -x {notch.NAME}" in (tmp_path / "calls").read_text().splitlines()[-1], (
+        "one he opened by hand goes too"
+    )
     assert not app.exists() and not m.plist.exists()
     assert "gone" in capsys.readouterr().out
     assert await notch.uninstall(m) == 0
