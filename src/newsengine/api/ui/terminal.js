@@ -4,7 +4,7 @@
 
 import { alertCount, alertsTab, notice, since } from "./digest.js";
 import { byId, h, update } from "./dom.js";
-import { spark } from "./line.js";
+import { axisEnd, spark } from "./line.js";
 import { clock, dot, facts, move, num, outletLinks, sep, sr, toldWith } from "./parts.js";
 import * as store from "./store.js";
 import { state } from "./store.js";
@@ -24,7 +24,7 @@ export function drawHeader() {
     state.health
       ? [
           h("span", { class: "session" }, h("b", {}, t.SESSION[session] ?? ""),
-            next && until && !store.isReplay() ? [` ${until} `, clock(next)] : null),
+            Date.parse(next) > now && until && !store.isReplay() ? [` ${until} `, clock(next)] : null),
           h("span", { class: "now", title: `${t.nyTime(now)} in New York` }, num(t.time(now)), " UK"),
           store.isReplay() ? h("span", { class: "chip" }, `Replay ${t.day(now)}`) : null,
         ]
@@ -145,7 +145,9 @@ const bigPrice = (p) => {
 /** Is the time of this alert written on the chart below? @param {any} a */
 const onChart = (a) => {
   const line = store.dayLine(state.sel, state.pre);
-  return a.tier === "interrupt" && !state.table && line.length > 0 && Date.parse(a.created_at) >= line[0].t;
+  const at = Date.parse(a.created_at);
+  return a.tier === "interrupt" && !state.table && line.length > 0 && at >= line[0].t &&
+    at <= axisEnd(line, store.ticker(state.sel));
 };
 
 /** "All five are under 1%", when that is so. */

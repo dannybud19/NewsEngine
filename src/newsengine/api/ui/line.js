@@ -4,10 +4,10 @@
 
 import { h, svg } from "./dom.js";
 import * as store from "./store.js";
-import { arrow } from "./text.js";
+import { arrow, nyDay } from "./text.js";
 
 const MIN = 60_000;
-export const GAP = 10 * MIN; // no price for longer than this is a hole in the line
+const GAP = 10 * MIN; // no price for longer than this is a hole in the line
 const CLOSE = 2.5 * MIN; // a price every minute may be joined. Sparser ones stay steps
 
 /** @typedef {{t: number, p: number, s: string}} Point */
@@ -50,6 +50,16 @@ export function paint(id, side, top, base, bottom) {
   return svg("defs", {}, svg("linearGradient",
     { id, gradientUnits: "userSpaceOnUse", x1: 0, x2: 0, y1: top, y2: bottom },
     stop(0, 0.3), stop(at, 0.02), stop(1, 0.3)));
+}
+
+/** Where the time axis ends. While the market runs that is now, so an old price shows as an empty
+ * end. A line of an earlier day, or of a closed market, ends at its last price.
+ * @param {Point[]} line @param {any} tick */
+export function axisEnd(line, tick) {
+  const last = line[line.length - 1].t;
+  const now = store.clock.now();
+  const over = tick?.session === "closed" || nyDay(last) !== nyDay(now);
+  return Math.max(last, over ? 0 : Math.min(now, last + 6 * 60 * MIN), line[0].t + 60 * MIN);
 }
 
 /** What the box shows: the line and the last close in the middle, and never less than 2% from

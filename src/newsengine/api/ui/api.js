@@ -105,17 +105,22 @@ async function readStock(sym) {
  * hour, and asking only for newer prices would keep the old line. @type {Set<string>} */
 const reread = new Set();
 
+/** The last price of each line that came from the prices themselves. The stream sends only larger
+ * changes, so what it added does not say how far the line was read. @type {Record<string, number>} */
+const readTo = {};
+
 /** The latest trading day only, and after the first time only what is new. @param {string} sym */
 async function readPrices(sym) {
   const current = turn(`prices ${sym}`);
   const have = reread.has(sym) ? [] : (state.prices[sym] ?? []);
-  const last = have.at(-1);
-  const query = last ? `?since=${encodeURIComponent(new Date(last.t).toISOString())}` : "";
+  const query = have.length && readTo[sym] ? `?since=${encodeURIComponent(new Date(readTo[sym]).toISOString())}` : "";
   const answer = await get(`/tickers/${encodeURIComponent(sym)}/prices${query}`);
   if (!current()) return;
   reread.delete(sym);
   const points = answer.points.map((/** @type {any} */ p) => ({ t: Date.parse(p.t), p: p.p, s: p.s }));
-  const all = [...have.filter((p) => !points.length || p.t < points[0].t), ...points];
+  const end = points.at(-1)?.t;
+  if (end) readTo[sym] = end;
+  const all = end ? [...have.filter((p) => p.t < points[0].t), ...points, ...have.filter((p) => p.t > end)] : have;
   const today = all.length ? NY_DAY.format(all[all.length - 1].t) : "";
   state.prices[sym] = all.filter((p) => NY_DAY.format(p.t) === today);
   changed();
@@ -214,7 +219,9 @@ function connect() {
     set({ tickers: state.tickers.map((old) => (old.symbol === t.symbol ? t : old)) });
     const line = state.prices[t.symbol];
     const at = Date.parse(t.as_of);
-    if (line?.length && at > line[line.length - 1].t) line.push({ t: at, p: t.price, s: t.session });
+    if (!line?.length || !(at > line[line.length - 1].t)) return;
+    if (NY_DAY.format(at) !== NY_DAY.format(line[line.length - 1].t)) line.length = 0; // a new day
+    line.push({ t: at, p: t.price, s: t.session });
   });
   on("alert", (a) => void alertCame(a, true));
   on("alert_updated", (a) => void alertCame(a, false));

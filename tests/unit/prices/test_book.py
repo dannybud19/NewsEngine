@@ -441,9 +441,7 @@ def test_a_price_of_an_earlier_day_keeps_the_move_of_that_day(book: PriceBook) -
 
 def test_first_start_on_a_weekend_shows_the_move_of_friday(book: PriceBook) -> None:
     now = et(2026, 12, 19, 12, 0)
-    seen = quote(
-        96.0, now, src="alpaca", pc=100.0, pc_date=D17, observed=et(2026, 12, 18, 19, 55)
-    )
+    seen = quote(96.0, now, src="alpaca", pc=100.0, pc_date=D17, observed=et(2026, 12, 18, 19, 55))
     seen = seen.model_copy(update={"day_close": 95.5, "day_close_date": date(2026, 12, 18)})
     book.offer_stale(seen)
     view = book.latest_view("NVDA", now)

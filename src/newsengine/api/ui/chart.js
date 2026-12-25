@@ -3,7 +3,7 @@
 // numbered buttons in a lane of their own below.
 
 import { byId, h, svg, update } from "./dom.js";
-import { paint, range, side, trace } from "./line.js";
+import { axisEnd, paint, range, side, trace } from "./line.js";
 import * as store from "./store.js";
 import { state } from "./store.js";
 import * as t from "./text.js";
@@ -46,9 +46,7 @@ function layout(line, /** @type {any} */ tick, /** @type {number} */ width, /** 
   const bottom = height - LANE - TIMES;
   const first = line[0].t;
   const lastT = line[line.length - 1].t;
-  // While the market runs the axis reaches "now", so an old price shows as an empty end.
-  const now = tick?.session === "closed" ? lastT : Math.max(lastT, Math.min(store.clock.now(), lastT + 6 * 60 * MIN));
-  const end = Math.max(now, first + 60 * MIN);
+  const end = axisEnd(line, tick);
   const ref = tick?.ref_price ?? line[0].p;
   let [lo, hi] = range(line, ref);
   const room = (hi - lo) * 0.08;
@@ -108,7 +106,9 @@ function drawing(m, /** @type {any} */ tick) {
 
   // Prices of another day say which one.
   const lineDay = t.nyDay(m.lastT);
-  if (lineDay !== t.nyDay(store.clock.now())) {
+  const earlier = lineDay !== t.nyDay(store.clock.now());
+  const refName = earlier ? "close before" : "last close"; // there has been another one since
+  if (earlier) {
     parts.push(svg("text", { class: "day", x: m.edge, y: TOP - 10 }, `Prices from ${lineDay}`));
   }
 
@@ -121,10 +121,10 @@ function drawing(m, /** @type {any} */ tick) {
     if (near) {
       const above = ys[0] >= refY; // on the side the line does not start on
       parts.push(svg("text", { class: "ref-in", x: m.edge, y: refY + (above ? -9 : 18) },
-        svg("tspan", {}, "last close "), svg("tspan", { class: "num" }, t.price(m.ref))));
+        svg("tspan", {}, `${refName} `), svg("tspan", { class: "num" }, t.price(m.ref))));
     } else {
       parts.push(svg("text", { class: "axis ref", x: w + 12, y: refY + 4 }, t.price(m.ref)));
-      parts.push(svg("text", { class: "ref-name", x: w + 12, y: refY + 19 }, "last close"));
+      parts.push(svg("text", { class: "ref-name", x: w + 12, y: refY + 19 }, refName));
     }
   }
   // Colour belongs to market hours. Other hours are grey, unless there is nothing else yet.

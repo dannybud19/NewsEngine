@@ -6,6 +6,8 @@ from datetime import timedelta
 
 import pytest
 
+from newsengine.api.schemas import PriceHistory
+from newsengine.models import Session
 from tests.ui.conftest import Open, expect_state, pill_state
 from tests.ui.fake import FakeEngine
 
@@ -144,3 +146,102 @@ def test_page_opened_before_the_engine_answers(engine: FakeEngine, open_page: Op
     page.goto(engine.url + "/ui/")
     page.wait_for_selector("text=Starting. Waiting for the engine.", timeout=5000)
     assert "--" in page.inner_text("#hero")
+
+
+def test_the_small_lines_have_no_hole_when_the_digest_opens_again(
+    engine: FakeEngine, open_page: Open
+) -> None:
+    """The pill reads whole lines only when it opens. The few prices the stream brought in
+    between must not stand in for the hours it did not read."""
+    engine.quiet_day()
+    whole = engine.prices("AMZN").points
+    seen = 120
+    engine.prices = lambda sym: PriceHistory(symbol=sym, points=whole[:seen])  # type: ignore[method-assign]
+    page = open_page(engine, "/ui/pill.html")
+    count = "import('/ui/store.js').then(s => s.state.prices.AMZN.length)"
+    page.click("#pill button")
+    page.wait_for_selector(".calm .spark .line >> nth=4", state="attached")
+    assert page.evaluate(count) == 120
+    page.keyboard.press("Escape")
+    seen = len(whole)
+    last = whole[-1]
+    tick = engine.ticker("AMZN").model_copy(update={"as_of": last.t, "price": last.p})
+    engine.push("ticker", tick)
+    page.wait_for_timeout(300)
+    page.click("#pill button")
+    page.wait_for_timeout(500)
+    assert page.evaluate(count) == len(whole)
+
+
+def test_the_first_price_of_a_day_starts_a_new_line(engine: FakeEngine, open_page: Open) -> None:
+    page = open_page(engine, "/ui/?s=AMZN")
+    page.wait_for_selector("#plot .line")
+    tick = engine.ticker("AMZN").model_copy(
+        update={"as_of": engine.at(17 * 60), "session": Session.PRE}
+    )
+    engine.push("ticker", tick)
+    page.wait_for_timeout(300)
+    count = "import('/ui/store.js').then(s => s.state.prices.AMZN.length)"
+    assert page.evaluate(count) == 1, "never two days in one line"
+
+
+def test_an_alert_after_the_last_price_keeps_its_time(engine: FakeEngine, open_page: Open) -> None:
+    """The chart of a closed market ends at the last price, so its time cannot stand there."""
+    closed = {"session": "closed", "as_of": engine.at(-60)}
+    engine.ticker_changes = {s: closed for s in engine.moves}
+    line = {s: engine.prices(s) for s in engine.moves}
+    for one in line.values():
+        one.points = one.points[:140]
+    engine.prices = line.__getitem__  # type: ignore[method-assign]
+    story = engine.story("AMZN", "Amazon to buy a chip maker", 6)
+    engine.alert("AMZN", -4.5, 5, story=story, kind="critical_news")
+    page = open_page(engine, "/ui/?s=AMZN")
+    page.wait_for_selector("#why .grade")
+    assert page.locator("#plot .alert-line").count() == 0
+    assert "alert 16:16" in " ".join(page.inner_text("#why .grade").split())
+
+
+def test_a_stopped_engine_has_no_move_of_now(engine: FakeEngine, open_page: Open) -> None:
+    engine.busy_day()
+    engine.moves["AMZN"] = -1.0
+    page = open_page(engine, "/ui/pill.html", errors_expected=True)
+    assert "-1.0%" in page.inner_text("#pill")
+    engine.stop()
+    page.wait_for_selector("#pill .bang", timeout=20000)
+    bar = " ".join(page.inner_text("#pill").split())
+    assert "-4.5% 16:04" in bar and "-1.0%" not in bar
+
+
+def test_a_page_left_open_for_days(engine: FakeEngine, open_page: Open) -> None:
+    """The engine stopped on Friday, the page is still there on Monday."""
+    page = open_page(engine, "/ui/", errors_expected=True)
+    assert "until 21:00" in page.inner_text("#market")
+    engine.stop()
+    page.wait_for_selector("body[data-conn=offline]", timeout=20000)
+    page.evaluate(
+        """async () => { const now = Date.now, real = performance.now.bind(performance);
+        Date.now = () => now() + 3 * 864e5; performance.now = () => real() + 3 * 864e5;
+        (await import('/ui/store.js')).changed(); }"""
+    )
+    page.wait_for_timeout(200)
+    head = page.inner_text("#market")
+    assert "Replay" not in head and "until" not in head
+
+
+def test_the_chart_of_an_earlier_day_ends_with_it(engine: FakeEngine, open_page: Open) -> None:
+    """09:20 in London, before the first trade: the axis does not run on into the night, and the
+    close it is measured from is not called the last one."""
+    line = {s: engine.prices(s) for s in engine.moves}
+    old = {"session": "pre", "stale": True, "freshness": "dead", "as_of": engine.at(-1)}
+    engine.ticker_changes = {s: old for s in engine.moves}
+    engine.now += timedelta(hours=17)
+    engine.prices = line.__getitem__  # type: ignore[method-assign]
+    page = open_page(engine, "/ui/?s=AMZN")
+    page.wait_for_selector("#plot >> text=Prices from")
+    gap = page.evaluate(
+        """() => document.querySelector('#plot .floor').getBoundingClientRect().right -
+        document.querySelector('#plot .last-dot').getBoundingClientRect().right"""
+    )
+    assert gap < 10
+    text = str(page.text_content("#plot"))
+    assert "last close" not in text and "close before" in text

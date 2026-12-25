@@ -89,6 +89,7 @@ export const clock = {
   at: NaN,
   perf: 0,
   rate: 1,
+  off: 0, // how far from this computer's clock, when the engine last answered
   /** @param {string} iso */
   sample(iso) {
     const at = Date.parse(iso);
@@ -99,6 +100,7 @@ export const clock = {
       if (rate > 0 && rate < 200) this.rate = rate < 2 ? 1 : rate;
     }
     this.at = at;
+    this.off = Math.abs(at - Date.now());
     this.perf = perf;
   },
   now() {
@@ -106,9 +108,9 @@ export const clock = {
   },
 };
 
-/** Replaying a recorded day, so nothing on screen may be mistaken for today. */
-export const isReplay = () =>
-  Boolean(state.health) && Math.abs(Date.parse(state.health.now) - Date.now()) > DAY;
+/** Replaying a recorded day, so nothing on screen may be mistaken for today. An engine that
+ * stopped days ago is no replay. */
+export const isReplay = () => clock.off > DAY;
 
 // ------------------------------------------------------------------ read and unread
 /** `at`: everything before it was marked read. `look`: when he last read anything.
@@ -327,10 +329,11 @@ export const lastPriceAt = () =>
 export const ticker = (/** @type {string} */ sym) => state.tickers.find((t) => t.symbol === sym);
 
 /** The day's move of an alert's stock right now. Null for a group, for an alert of another day,
- * and without a live price: then only the alert's own number is known. @param {Alert} a */
+ * and without a live price or a running engine: then only the alert's own number is known.
+ * @param {Alert} a */
 export function liveMove(a) {
   const k = symbols(a).length === 1 ? ticker(symbols(a)[0]) : null;
-  if (!k || k.stale || a.price_stale || typeof k.move_day_pct !== "number") return null;
+  if (!k || k.stale || state.conn === "offline" || a.price_stale || typeof k.move_day_pct !== "number") return null;
   return otherDay(a.created_at, clock.now()) ? null : k.move_day_pct;
 }
 /** The same, when it is a point or more away from what the alert said. @param {Alert} a */
