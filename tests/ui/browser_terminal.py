@@ -999,6 +999,7 @@ def test_the_mark_of_friday_says_friday(engine: FakeEngine, open_page: Open) -> 
     page.wait_for_selector(".row .now")
     row = " ".join(page.inner_text(".row >> nth=0").split())
     assert "-4.5%" in row and "Fri 16:04" in row and "last down -1.0%" in row
+    page.wait_for_selector(".row .spark .line >> nth=2", state="attached")  # read after opening
     assert page.locator(".row .spark .line").count() == 3
 
 
