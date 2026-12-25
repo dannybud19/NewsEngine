@@ -226,6 +226,12 @@ export function notice() {
 // ------------------------------------------------------------------ read only what was seen
 /** @type {Set<string>} */
 const seen = new Set();
+/** On screen now, in front of him or not. @type {Set<string>} */
+const visible = new Set();
+const look = () => {
+  if (store.isHere()) for (const id of visible) seen.add(id);
+};
+store.whenTouched(look);
 /** @type {IntersectionObserver | null} */
 let watcher = null;
 
@@ -239,6 +245,7 @@ export function watchRows() {
       watcher = null;
       store.markRead([...seen].map((id) => state.alerts.get(id)));
       seen.clear();
+      visible.clear();
     }
     return;
   }
@@ -246,8 +253,9 @@ export function watchRows() {
     (entries) => {
       for (const e of entries) {
         const id = /** @type {HTMLElement} */ (e.target).dataset.id;
-        if (e.isIntersecting && id) seen.add(id);
+        if (id) visible[e.isIntersecting ? "add" : "delete"](id);
       }
+      look();
     },
     { root: scroll, threshold: 0.6 },
   );

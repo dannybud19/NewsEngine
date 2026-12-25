@@ -34,13 +34,14 @@ function remember() {
   history.replaceState(null, "", `?${q}`);
 }
 
-/** @param {string} sym @param {string | null} [story] */
-export function pick(sym, story = null) {
+/** @param {string} sym @param {string | null} [story] @param {string | null} [alert] the one to show */
+export function pick(sym, story = null, alert = null) {
   if (!store.ticker(sym)) return;
+  // Its first unread alert, shown by name. It is read once it stands there, and not before.
+  const next = alert ?? store.unreadFor(sym)[0]?.id;
+  if (next || sym !== state.sel) store.showWhy(next);
   store.set({ sel: sym, story });
   remember();
-  // He asked for it, so its alert is read.
-  store.markRead(store.unreadFor(sym));
   void loadStock(sym).then(() => reveal(false));
   reveal(false);
 }
@@ -163,19 +164,19 @@ function keep(key, on) {
   }
 }
 
-/** The stock and the story of a digest row. @param {HTMLElement} el @returns {[string, string | null]} */
+/** The stock and the story of a digest row. @param {HTMLElement} el @returns {[string, string | null, string | null]} */
 function rowOf(el) {
   const id = el.dataset.id ?? "";
   const a = state.alerts.get(id);
   const item = state.digest.find((i) => i.alert_id === id || i.story_id === id);
-  return [a ? symbols(a)[0] : (item?.ticker ?? "").split(/[^A-Z.]+/)[0], a?.story_id ?? item?.story_id ?? null];
+  return [a ? symbols(a)[0] : (item?.ticker ?? "").split(/[^A-Z.]+/)[0], a?.story_id ?? item?.story_id ?? null, a?.id ?? null];
 }
 
 /** Show a stock and a story. The pill page replaces this: there it opens the terminal.
- * @type {(sym: string, story: string | null) => void} */
-let goTo = (sym, story) => {
+ * @type {(sym: string, story: string | null, alert?: string | null) => void} */
+let goTo = (sym, story, alert) => {
   if (state.layer) back();
-  pick(sym, story);
+  pick(sym, story, alert);
 };
 
 /** @param {{ press: () => void, goTo?: typeof goTo }} options */

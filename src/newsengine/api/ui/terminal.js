@@ -60,7 +60,8 @@ function note(k) {
   if (a) {
     const w = toldWith(a);
     // Said once: the same sentence under every stock of a group would read as several events.
-    const text = k.symbol === state.sel || a.kind === "market_wide" ? "" : w.text;
+    const text = a.kind === "market_wide" ? "" : w.text;
+    if (k.symbol === state.sel) return h("b", {}, w.grade); // its time stands beside it
     return [h("b", {}, w.grade), ...(text ? [sep(), h("bdi", { class: "told" }, text)] : [" at ", clock(a.created_at)])];
   }
   const s = companyNews(k.symbol);
@@ -109,6 +110,7 @@ export function drawStock() {
   byId("main").dataset.day = Math.abs(v) < 1 ? "flat" : v > 0 ? "up" : "down";
   if (!k) {
     update(byId("hero"), h("p", { class: "name" }, "\u00a0"), h("p", { class: "price" }, state.slow || state.health ? "--" : "\u00a0"));
+    state.shown = null;
     update(byId("why"), state.slow ? h("p", { class: "reason soft" }, t.T.starting) : null);
     return;
   }
@@ -171,16 +173,17 @@ function noAlert(k) {
 function drawWhy(k, now) {
   const d = state.detail[k.symbol];
   const box = byId("why");
-  if (!d) {
-    update(box);
-    return;
-  }
   // The alert in the list is newer than the copy inside the detail answer.
-  const last = d.last_alert && (state.alerts.get(d.last_alert.id) ?? d.last_alert);
+  const last = d?.last_alert && (state.alerts.get(d.last_alert.id) ?? d.last_alert);
   const byAlert = last && (d.why_source === "alert" || last.reason_status === "pending");
   // The engine names an alert for 24 hours. While its prices still stand here on a Sunday, so
   // does their reason.
-  const a = byAlert ? last : store.isEarlier(k) ? alertOf(k) : null;
+  const a = store.whyOf(k.symbol, byAlert ? last : store.isEarlier(k) ? alertOf(k) : null);
+  state.shown = a?.id ?? null;
+  if (!d && !a) {
+    update(box);
+    return;
+  }
   box.dataset.kind = a ? "alert" : "quiet";
   if (!a) {
     // Its news stands in the list below and is not said twice.
@@ -202,7 +205,7 @@ function drawWhy(k, now) {
   const drift = !group && !a.price_stale && typeof a.move_prev_close_pct === "number" && typeof k.move_day_pct === "number";
   const was =
     drift && store.sameDay(a, k) && Math.abs(a.move_prev_close_pct - k.move_day_pct) >= 1
-      ? ["was ", num(t.pct(a.move_prev_close_pct)), " at ", num(t.time(a.created_at))]
+      ? ["was ", num(t.pct(a.move_prev_close_pct)), " at the alert"]
       : null;
   const elsewhere = t.otherDay(a.created_at, now) ? "" : t.company(t.symbols(a), state.tickers);
   const sources = story?.sources?.length ? story.sources : (a.sources ?? []);
@@ -217,7 +220,7 @@ function drawWhy(k, now) {
         [
           w.basis,
           w.claude ? "written by Claude" : "",
-          onChart(a) && !t.otherDay(a.created_at, now) ? null : h("span", {}, "alert ", clock(a.created_at)),
+          onChart(a) ? null : h("span", {}, "alert ", clock(a.created_at)),
           a.tier === "interrupt" ? "" : "kept for the digest",
         ],
         true,
@@ -332,7 +335,7 @@ const LEGEND = [
   ["mk", "News. The number matches the list, 1 is the newest"],
   ["cl", "Last close. The line has one colour for the day: up or down from here"],
   ["al", "An alert went out. Amber until it is read"],
-  ["bd", "Outside market hours"],
+  ["bd", "Outside market hours. A flat evening is drawn narrower, after a break"],
 ];
 
 export function drawHelp() {

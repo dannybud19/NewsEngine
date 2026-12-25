@@ -271,7 +271,7 @@ def test_story_later_than_the_move_and_a_changed_move(engine: FakeEngine, open_p
     why = page.inner_text("#why")
     assert "No clear cause yet" in why
     assert "Latest headline Amazon Web Services outage" in " ".join(why.split())
-    assert "found 17 min after the move" in why and "was -4.5% at 16:03" in why
+    assert "found 17 min after the move" in why and "was -4.5% at the alert" in why
     assert "1 outlet, unconfirmed" in why
 
 
@@ -967,7 +967,9 @@ def test_on_saturday_fridays_prices_keep_their_reason(
     page = open_page(engine, "/ui/?s=AMZN", size)
     page.wait_for_selector("#why .reason >> text=Amazon Web Services outage")
     why = " ".join(page.inner_text("#why").split())
-    assert "Possible cause" in why and "alert Fri 16:04" in why
+    assert "Possible cause" in why
+    once = " ".join(str(page.text_content("#main")).split())
+    assert once.count("16:04") == 1 and "alert Fri 16:04" in once, "said once"
     assert "Sun 11:20" in " ".join(page.inner_text("#market").split())
     assert str(page.text_content("#plot .day")).startswith("Fri ")
     assert "Thu close" in str(page.text_content("#plot"))
@@ -1059,3 +1061,134 @@ def test_the_sources_can_be_reached_on_a_phone(engine: FakeEngine, open_page: Op
     page = open_page(engine, "/ui/", (390, 844))
     page.click("#keys")
     page.wait_for_selector("#help[open] >> text=Finnhub")
+
+
+# ------------------------------------------------------------------ read only what was shown
+RUN = {"started_at": "2026-12-17T08:00:00Z"}  # the marks belong to one run of the engine
+
+
+@pytest.mark.parametrize(
+    ("days", "hour", "minute"),
+    [(2, 8, 20), (2, 10, 30), (3, 10, 30)],
+    ids=["monday-early", "monday", "tuesday"],
+)
+def test_fridays_alert_is_shown_before_it_is_read(
+    engine: FakeEngine, open_page: Open, days: int, hour: int, minute: int
+) -> None:
+    engine.now -= timedelta(days=14)  # always the same replay for the page
+    saturday(engine, "busy")
+    engine.health_changes.update(RUN)
+    notch = open_page(engine, "/ui/pill.html")
+    assert "AMZN" in notch.inner_text("#pill")  # seen on Saturday as a mark, and never opened
+    engine.next_week(days, hour, minute)
+    notch.reload()
+    expect_state(notch, "missed")
+    bar = " ".join(notch.inner_text("#pill").split())
+    assert "AMZN" in bar and "-4.5% Fri 16:04 +1" in bar
+
+    page = notch.context.new_page()  # the same browser, so the same marks
+    page.route("**/tickers/AMZN", lambda r: None)  # its answer is still on the way
+    page.goto(f"{engine.url}/ui/?s=GOOGL")
+    page.wait_for_selector("#why .reason")
+    page.mouse.move(300, 300)
+    page.wait_for_timeout(300)
+    assert "AMZN" in notch.inner_text("#pill"), "another stock is on screen"
+    page.keyboard.press("?")
+    page.keyboard.press("Escape")
+    page.goto(f"{engine.url}/ui/")
+    page.wait_for_selector("#why .reason >> text=Amazon Web Services outage")
+    page.mouse.move(310, 300)
+    page.wait_for_timeout(300)
+    hero = " ".join((page.inner_text("#why") + str(page.text_content("#plot"))).split())
+    assert "Possible cause" in hero and "alert Fri 16:04" in hero and "No alert" not in hero
+    if hour > 9:
+        assert "-4.5% that day" in hero
+    # Read now, and it stays until he picks another stock.
+    page.wait_for_function("() => !document.querySelector('.stock[data-sym=AMZN] .dot.unread')")
+    notch.wait_for_selector("#pill >> text=MSFT", state="attached")
+    assert "AMZN" not in notch.inner_text("#pill")
+    page.wait_for_timeout(300)
+    assert "Amazon Web Services outage" in page.inner_text("#why")
+    page.keyboard.press("4")
+    page.wait_for_selector("#hero >> text=GOOGL")
+    assert "Amazon Web Services outage" not in page.inner_text("#why")
+
+
+def test_two_unread_alerts_of_one_stock_are_shown_one_by_one(
+    engine: FakeEngine, open_page: Open
+) -> None:
+    engine.alert("AMZN", -4.5, 90, id="four", cause="likely", reason="Likely cause: Outage")
+    engine.alert("AMZN", -7.5, 30, id="seven", cause="likely", reason="Likely cause: Lawsuit")
+    page = open_page(engine)
+    page.wait_for_selector("#why >> text=Lawsuit")  # the larger one, which the pill leads with
+    page.wait_for_timeout(300)
+    assert page.locator(".stock[data-sym=AMZN] .dot.unread").count() == 1, "one still waits"
+    page.click("#pill button")
+    page.wait_for_selector("#why >> text=Outage")
+    page.wait_for_function("() => !document.querySelector('.dot.unread')")
+    fresh = engine.alert("AMZN", -9, 0, id="nine", cause="likely", reason="Likely cause: Recall")
+    engine.push("alert", fresh)
+    page.wait_for_selector("#why >> text=Recall")  # newer than the one he came for
+
+
+def test_a_covered_or_unattended_page_reads_nothing(engine: FakeEngine, open_page: Open) -> None:
+    page = open_page(engine, "/ui/?s=AMZN")
+    page.keyboard.press("?")
+    page.wait_for_selector("#help[open]")
+    engine.push("alert", engine.alert("AMZN", -4.5, 0.1, id="covered"))
+    page.wait_for_selector(".stock[data-sym=AMZN] .dot.unread")
+    page.wait_for_timeout(300)
+    assert page.locator(".stock[data-sym=AMZN] .dot.unread").count() == 1
+    page.keyboard.press("Escape")
+    page.wait_for_function("() => !document.querySelector('.dot.unread')")
+
+    open_alerts(page)
+    page.evaluate("document.hasFocus = () => false")
+    engine.push("alert", engine.alert("NVDA", -4.5, 0.1, id="away"))
+    page.wait_for_selector("#alerts-list .row.unread")
+    page.wait_for_timeout(300)
+    page.evaluate("document.querySelector('#tab-news').click()")
+    page.wait_for_timeout(300)
+    assert page.locator(".stock[data-sym=NVDA] .dot.unread").count() == 1, "nobody was there"
+
+
+def test_a_first_visit_on_sunday_reaches_friday(engine: FakeEngine, open_page: Open) -> None:
+    saturday(engine, "busy")
+    engine.now += timedelta(days=1)
+    page = open_page(engine, "/ui/pill.html")
+    assert "AMZN" in page.inner_text("#pill")
+
+
+def test_a_flat_evening_is_narrow_and_true(engine: FakeEngine, open_page: Open) -> None:
+    saturday(engine, "busy")
+    page = open_page(engine, "/ui/?s=AMZN")
+    page.wait_for_selector("#plot .break", state="attached")
+    places = """() => { const p = document.querySelector('#plot').getBoundingClientRect();
+      const mid = e => { const r = e.getBoundingClientRect(); return r.x + r.width / 2 - p.x };
+      return { w: document.querySelector('#plot .floor').getBoundingClientRect().width,
+        band: document.querySelector('#plot .band').getBoundingClientRect().width,
+        cut: mid(document.querySelector('#plot .break')), times: Object.fromEntries(
+          [...document.querySelectorAll('#plot .axis')].filter(e => /^\\d\\d:/.test(e.textContent))
+          .map(e => [e.textContent, mid(e)])) } }"""
+    at = page.evaluate(places)
+    assert 0.13 < at["band"] / at["w"] < 0.16
+    t = at["times"]
+    assert abs(t["21:00"] - at["cut"]) < 2, "the break stands at the close"
+    assert abs((t["18:00"] - t["17:00"]) - (t["20:00"] - t["19:00"])) < 1.5
+    late = next(x for x in t if x > "21:00")
+    want = at["cut"] + at["band"] * (int(late[:2]) - 21) * 60 / 235  # 21:00 to 00:55
+    assert abs(t[late] - want) < 2
+    page.mouse.move(*[page.locator("#chart").bounding_box()[k] for k in ("x", "y")])  # type: ignore[index]
+    page.hover("#chart", position={"x": t["18:00"], "y": 150})
+    assert page.inner_text("#cross-text").startswith(("17:59", "18:0"))
+    page.hover("#chart", position={"x": t[late], "y": 150})
+    assert page.inner_text("#cross-text")[:2] in (late[:2], f"{int(late[:2]) - 1}")
+
+    # Results after the bell: then the evening is the news, at its full width.
+    line = engine.prices("AMZN")
+    for p in line.points[-30:]:
+        p.p = round(p.p * 1.03, 2)
+    page = open_page(engine, "/ui/?s=AMZN")
+    page.wait_for_selector("#plot .band", state="attached")
+    at = page.evaluate(places.replace("mid(document.querySelector('#plot .break'))", "0"))
+    assert at["band"] / at["w"] > 0.3 and page.locator("#plot .break").count() == 0

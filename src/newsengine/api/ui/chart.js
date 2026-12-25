@@ -3,7 +3,7 @@
 // numbered buttons in a lane of their own below.
 
 import { byId, h, svg, update } from "./dom.js";
-import { axisEnd, paint, range, side, trace } from "./line.js";
+import { axisEnd, paint, range, scale, side, trace } from "./line.js";
 import * as store from "./store.js";
 import { state } from "./store.js";
 import * as t from "./text.js";
@@ -52,9 +52,10 @@ function layout(line, /** @type {any} */ tick, /** @type {number} */ width, /** 
   const room = (hi - lo) * 0.08;
   lo -= room;
   hi += room;
-  const x = (/** @type {number} */ at) => ((at - first) / (end - first)) * w;
+  const to = scale(line, end);
+  const x = (/** @type {number} */ at) => to.x(at) * w;
   const y = (/** @type {number} */ p) => TOP + ((hi - p) / (hi - lo)) * (bottom - TOP);
-  return { w, edge, bottom, first, end, lastT, ref, lo, hi, x, y, line, width, height };
+  return { w, edge, to, bottom, first, end, lastT, ref, lo, hi, x, y, line, width, height };
 }
 
 /** @param {ReturnType<typeof layout>} m */
@@ -97,16 +98,24 @@ function drawing(m, /** @type {any} */ tick) {
   }
 
   // Times: whole quarters and hours.
-  const every = step(m.end - m.first, Math.max(2, Math.min(8, w / 110)), TIME_STEPS);
+  const every = step((m.to.close || m.end) - m.first, Math.max(2, Math.min(8, w / 110)), TIME_STEPS);
   const older = beforeOpen(m).length > 0;
   const start = older ? 190 : m.edge + 72;
   if (!older) parts.push(svg("text", { class: "axis", x: m.edge, y: bottom + LANE + 20 }, t.time(m.first)));
+  let before = 0; // in the narrower evening only the hours that have room
   for (let at = Math.ceil(m.first / every) * every; at <= m.end; at += every) {
     const px = x(at);
-    if (px < start || px > w - 18) continue;
+    if (px < start || px > w - 18 || px - before < 60) continue;
+    before = px;
     parts.push(svg("text", { class: "axis", x: px, y: bottom + LANE + 20, "text-anchor": "middle" }, t.time(at)));
   }
   parts.push(svg("line", { class: "floor", x1: 0, x2: w, y1: bottom, y2: bottom }));
+  if (m.to.close) {
+    // The scale changes here, so the axis is broken.
+    const at = x(m.to.close);
+    parts.push(svg("line", { class: "gap", x1: at - 3, x2: at + 3, y1: bottom, y2: bottom }));
+    parts.push(svg("path", { class: "break", d: `M${at - 6} ${bottom + 5}l6 -10M${at} ${bottom + 5}l6 -10` }));
+  }
 
   // Prices of another day say which one.
   const lineDay = t.nyDay(m.lastT);
@@ -148,16 +157,17 @@ function drawing(m, /** @type {any} */ tick) {
     const at = Date.parse(a.created_at);
     if (!t.symbols(a).includes(state.sel) || at < m.first || at > m.end) continue;
     const px = x(at);
-    const flip = px > w - 90;
-    const from = flip ? px - 90 : px;
-    let row = rows.findIndex((r) => r.every((x0) => Math.abs(x0 - from) > 96));
+    const wide = earlier ? 116 : 90;
+    const flip = px > w - wide;
+    const from = flip ? px - wide : px;
+    let row = rows.findIndex((r) => r.every((x0) => Math.abs(x0 - from) > wide + 6));
     if (row < 0) row = rows.push([]) - 1;
     rows[row].push(from);
     const unread = store.isUnread(a) ? " unread" : "";
     parts.push(svg("line", { class: `alert-line${unread}`, x1: px, x2: px, y1: TOP - 14 + row * 18, y2: bottom }));
     parts.push(
       svg("text", { class: "alert-name", x: px + (flip ? -8 : 8), y: TOP - 5 + row * 18, "text-anchor": flip ? "end" : "start" },
-        svg("tspan", {}, "alert "), svg("tspan", { class: "num" }, t.time(at))),
+        svg("tspan", {}, earlier ? `alert ${t.weekday(at)} ` : "alert "), svg("tspan", { class: "num" }, t.time(at))),
     );
   }
 
@@ -342,7 +352,7 @@ export function mountChart(box) {
     const px = e.clientX - left;
     byKey = false;
     if (px > model.w || e.clientY - top > model.bottom) return point(-1);
-    const at = model.first + (px / model.w) * (model.end - model.first);
+    const at = model.to.t(px / model.w);
     let best = 0;
     for (let i = 0; i < model.line.length && model.line[i].t <= at; i++) best = i;
     point(best);

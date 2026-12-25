@@ -181,7 +181,8 @@ class FakeEngine:
         return TickerView.model_validate({**base, **self.ticker_changes.get(sym, {})})
 
     def detail(self, sym: str) -> TickerDetail:
-        mine = [a for a in self.alerts.values() if sym in a.tickers]
+        day = self.now - timedelta(hours=24)  # as in ``views.py``
+        mine = [a for a in self.alerts.values() if sym in a.tickers and a.created_at >= day]
         last = max(mine, key=lambda a: a.updated_at, default=None)
         top = sorted(self.stories[sym], key=lambda s: -(s.score or 0))[:3]
         why, source = (last.reason, "alert") if last else (None, None)
@@ -319,6 +320,32 @@ class FakeEngine:
         monday = (self.now + timedelta(days=2)).replace(hour=9, minute=0)
         self.health_changes = {"next_session_change": monday.isoformat()}
 
+    def next_week(self, days: int, hour: int, minute: int) -> None:
+        """After ``to_saturday``: ``days`` later, with an hour and a half of new prices, or with
+        Friday's until 09:00."""
+        self.now = (self.now + timedelta(days=days)).replace(hour=hour, minute=minute)
+        opens = self.now.replace(hour=14, minute=30)
+        self.health_changes["next_session_change"] = opens.isoformat()
+        if hour < 9:
+            old = {"session": "pre", "session_label": "pre", "stale": True, "freshness": "dead"}
+            self.ticker_changes = {s: {**c, **old} for s, c in self.ticker_changes.items()}
+            return
+        friday = {s: self.prices(s).points[-1].p for s in NAMES}
+        lines = {}
+        for sym, close in friday.items():
+            rng, off, points = random.Random(f"{sym}{days}"), 0.0, []
+            for i in range(90):
+                off = off * 0.98 + rng.gauss(0, 0.0004)
+                p = round(close * (1 + off), 2)
+                points.append(SessionPrice(t=self.at(i - 90), p=p, s=Session.PRE))
+            lines[sym] = PriceHistory(symbol=sym, points=points)
+            self.ticker_changes[sym] = {
+                "session": "pre", "session_label": "pre", "as_of": self.at(-1), "ref_price": close,
+                "price": points[-1].p, "move_day_pct": (points[-1].p / close - 1) * 100,
+                "ref_time": self.now.replace(hour=21, minute=0) - timedelta(days=days + 1),
+            }  # fmt: skip
+        self.prices = lines.__getitem__  # type: ignore[method-assign]
+
     def health(self) -> dict[str, Any]:
         base = {
             "version": "0.1.0",
@@ -370,13 +397,15 @@ class FakeEngine:
             line = self.prices(parts[1])
             if since := query.get("since"):
                 start = datetime.fromisoformat(since[0])
-                line.points = [p for p in line.points if p.t >= start]
+                line = line.model_copy(update={"points": [p for p in line.points if p.t >= start]})
             return line.model_dump(mode="json")
         if parts[0] == "tickers":
             return self.detail(parts[1]).model_dump(mode="json")
         if path == "/stories":
             asked = query.get("ticker", list(NAMES))
-            items = [s for sym in asked for s in self.stories[sym]][: int(query["limit"][0])]
+            day = self.now - timedelta(hours=24)
+            items = [s for sym in asked for s in self.stories[sym] if s.last_seen >= day]
+            items = items[: int(query["limit"][0])]
             return {"items": [s.model_dump(mode="json") for s in items], "count": len(items)}
         if path == "/alerts":
             rows = [AlertView.of(a).model_dump(mode="json") for a in self.alerts.values()]

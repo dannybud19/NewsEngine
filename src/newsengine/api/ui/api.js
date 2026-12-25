@@ -3,7 +3,7 @@
 // the engine is really alive. The stream alone is not enough: after a restart it says nothing
 // about what was missed, so every (re)connect reads everything again.
 
-import { askFrom, changed, clock, firstStock, grow, seeSelected, set, state, useMarksFor } from "./store.js";
+import { askFrom, changed, clock, firstStock, grow, keepOpen, set, state, useMarksFor } from "./store.js";
 import { symbols } from "./text.js";
 
 const EVENTS = "snapshot,ticker,alert,alert_updated,alert_deferred,digest,status";
@@ -72,7 +72,7 @@ async function readAlerts() {
     else recent.delete(id);
   }
   set({ alerts, digest: digest.items });
-  seeSelected();
+  keepOpen();
 }
 
 const newest = (/** @type {any} */ a, /** @type {any} */ b) =>
@@ -137,7 +137,6 @@ async function readSlow() {
   if (!state.sel) {
     await alerts; // they decide which stock to open with
     set({ sel: firstStock() });
-    seeSelected();
   }
   await all(readStock(state.sel), ...symbolsNow().map((s) => readPrices(s)));
   await alerts;

@@ -257,7 +257,10 @@ export function mountPill(root, { notch, open }) {
     const only = store.inTab() && !state.layer && marks.length === 1 ? marks[0] : null;
     const a = (state.popup && state.alerts.get(state.popup.id)) || only;
     if (a) {
-      store.markRead([a]);
+      // At the notch its sentence stood in the open pill. In the terminal it is read once it stands
+      // on the page that opens now.
+      if (state.host === "pill") store.markRead([a]);
+      else store.set({ popup: null });
       open(a);
     } else store.set({ layer: "digest" });
   }

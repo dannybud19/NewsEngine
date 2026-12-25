@@ -23,6 +23,8 @@ export const state = {
   /** @type {Record<string, {t: number, p: number, s: string}[]>} */ prices: {},
   sel: "",
   /** @type {string | null} */ story: null,
+  /** @type {string | null} */ why: null, // the alert he came for: it stays until he picks another stock
+  /** @type {string | null} */ shown: null, // the alert whose sentence stands on the page now
   /** @type {null | "digest" | "help"} */ layer: null,
   /** @type {{ id: string, more: number } | null} */ popup: null, // the alert the pill is open for
   since: 0, // "While you were away since", fixed when the digest opens
@@ -69,18 +71,56 @@ let touched = 0; // the last key or pointer, since the page opened
 /** The page is on screen, has the focus, and he used it in the last minute. An open window on
  * an empty chair is not "read". */
 export const isHere = () =>
-  state.host === "terminal" &&
   !document.hidden &&
-  document.hasFocus() &&
+  (state.host === "pill" || document.hasFocus()) && // the window at the notch never has the focus
   performance.now() - touched < MIN;
 
-/** Its reason stands on screen in front of him, so the mark has done its job. */
-export function seeSelected() {
-  if (state.sel && isHere()) markRead(unreadFor(state.sel));
+/** Nothing lies over the reason. */
+const uncovered = () => !state.layer || (state.layer === "digest" && inTab());
+
+/** An alert is read only once its sentence stood on screen in front of him. Choosing its stock
+ * is not enough: the page may be showing something else there. */
+export function seeShown() {
+  if (!state.shown || !isHere() || !uncovered()) return;
+  const box = document.querySelector("#why .reason")?.getBoundingClientRect();
+  if (!box?.height || box.bottom < 48 || box.top > innerHeight) return;
+  markRead(unread().marks.filter((a) => a.id === state.shown));
 }
+/** @type {(() => void)[]} */
+const onTouch = [];
+/** @param {() => void} fn */
+export const whenTouched = (fn) => onTouch.push(fn);
 export function touch() {
   touched = performance.now();
-  seeSelected();
+  seeShown();
+  for (const fn of onTouch) fn();
+}
+
+/** The alerts there were when he came for that one. @type {Set<string> | null} */
+let known = null;
+/** Show this alert as the reason of its stock. @param {string | null | undefined} id */
+export function showWhy(id) {
+  state.why = id ?? null;
+  known = null;
+}
+
+/** The alert that stands as the reason of a stock. One he has not read comes first and then stays,
+ * whatever its day, until he picks another stock or a newer one arrives.
+ * @param {string} sym @param {Alert | null | undefined} usual what the engine names for it */
+export function whyOf(sym, usual) {
+  const mine = state.alerts.get(state.why ?? "");
+  if (mine && symbols(mine).includes(sym)) {
+    known ??= new Set(state.alerts.keys());
+    const fresh = [...unreadFor(sym), usual].find(
+      (a) => a && !known?.has(a.id) && Date.parse(a.created_at) >= Date.parse(mine.created_at),
+    );
+    if (!fresh) return mine;
+    showWhy(fresh.id);
+    return fresh;
+  }
+  const waiting = unreadFor(sym)[0];
+  showWhy(waiting?.id);
+  return waiting ?? usual ?? null;
 }
 
 // ------------------------------------------------------------------ the engine's clock
@@ -115,7 +155,9 @@ export const isReplay = () => clock.off > DAY;
 // ------------------------------------------------------------------ read and unread
 /** `at`: everything before it was marked read. `look`: when he last read anything.
  * `ids`: single alerts, `t` when the alert was made and `on` when he read it.
- * @type {{ at: number, look?: number, ids: Record<string, { r: number, u: boolean, t: number, on?: number }> }} */
+ * `open`: alerts that were waiting for him, and when they were made, so that the
+ * page goes on asking for them.
+ * @type {{ at: number, look?: number, open?: Record<string, number>, ids: Record<string, { r: number, u: boolean, t: number, on?: number }> }} */
 let read = { at: 0, ids: {} };
 let readKey = "";
 
@@ -130,12 +172,21 @@ function loadRead() {
 
 function saveRead() {
   const old = clock.now() - 8 * DAY;
+  for (const [id, at] of Object.entries(read.open ?? {})) if (read.ids[id] || at < old || at < read.at) delete read.open?.[id];
   for (const [id, mark] of Object.entries(read.ids)) if (mark.t < old) delete read.ids[id];
   try {
     localStorage.setItem(readKey, JSON.stringify(read));
   } catch {
     // Storage is blocked or full: marks last until the page closes.
   }
+}
+
+/** Remember what still waits. */
+export function keepOpen() {
+  const more = unread().marks.filter((a) => !read.ids[a.id] && !read.open?.[a.id]);
+  if (!more.length) return;
+  read.open = { ...read.open, ...Object.fromEntries(more.map((a) => [a.id, Date.parse(a.created_at)])) };
+  saveRead();
 }
 
 /** A replayed day repeats the same alert ids, so its marks belong to one run of the engine. */
@@ -206,8 +257,9 @@ export function grow(a) {
   grown.add(a.id);
   if (grown.size > 500) grown.delete(/** @type {string} */ (grown.values().next().value));
   if (state.layer === "digest") return false; // he is already looking at the list
-  if (symbols(a).includes(state.sel) && isHere()) {
-    markRead([a]); // it changes in place, right in front of him
+  if (symbols(a).includes(state.sel) && isHere() && uncovered()) {
+    showWhy(a.id); // it changes in place, right in front of him
+    changed();
     return false;
   }
   const open = state.popup;
@@ -221,11 +273,16 @@ export function grow(a) {
 const REACH = 72 * HOUR - 5 * MIN;
 
 /** Where "while you were away" starts: when he last read, and at least as far back as the engine
- * catches up. The first time there is nothing to go by: a day, or the weekend on a Monday. */
+ * catches up. The first time there is nothing to go by: a day, or since Friday on a Sunday and a
+ * Monday. An alert he has never seen stays in reach for a week. */
 export function awayFrom() {
   const now = clock.now();
-  if (!read.at && !Object.keys(read.ids).length) return now - (weekday(now) === "Mon" ? 72 : 24) * HOUR;
-  return Math.max(read.at, now - 7 * DAY, Math.min(read.look ?? now, now - REACH));
+  const open = Math.min(...Object.values(read.open ?? {}));
+  const usual =
+    !read.at && !Object.keys(read.ids).length
+      ? now - (["Sun", "Mon"].includes(weekday(now)) ? 72 : 24) * HOUR
+      : Math.min(read.look ?? now, now - REACH);
+  return Math.max(read.at, now - 7 * DAY, Math.min(usual, open));
 }
 /** What the opened digest says: since he last read, or since the oldest row he has not read.
  * `awayFrom` reaches back for days to find late rows, which is not how long he was away. */

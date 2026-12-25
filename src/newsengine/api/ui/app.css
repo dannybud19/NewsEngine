@@ -204,6 +204,8 @@ stop.down { stop-color: var(--down); }
 #plot .ref-in { font-family: var(--sans); }
 #plot :is(.alert-name, .ref-in) { fill: var(--ink2); paint-order: stroke; stroke: var(--s1); stroke-width: 5px; stroke-linejoin: round; }
 #plot .grid, #plot .floor { stroke: var(--hair); shape-rendering: crispEdges; }
+#plot .gap { stroke: var(--s1); stroke-width: 3; }
+#plot .break { fill: none; stroke: var(--ink3); stroke-width: 1.25; stroke-linecap: round; }
 #plot .day { fill: var(--ink2); margin: 0; }
 #plot .close { stroke: var(--ink3); stroke-dasharray: 2 5; stroke-linecap: round; opacity: .75; }
 #plot .ref { fill: var(--ink2); }

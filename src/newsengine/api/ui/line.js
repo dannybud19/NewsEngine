@@ -62,6 +62,30 @@ export function axisEnd(line, tick) {
   return Math.max(last, over ? 0 : Math.min(now, last + 6 * 60 * MIN), line[0].t + 60 * MIN);
 }
 
+const EVENING = 0.15; // the most a flat evening may take of the width
+const MOVED = 0.005;
+
+/** Time to width, from 0 to 1, and back. After the close hardly anything trades, so while the
+ * price stays within half a percent those hours share a smaller part, and the scale breaks at
+ * the close. Within each part it is true. @param {Point[]} line @param {number} end */
+export function scale(line, end) {
+  const first = line[0].t;
+  const whole = end - first;
+  const plain = { x: (/** @type {number} */ t) => (t - first) / whole, t: (/** @type {number} */ x) => first + x * whole, close: 0 };
+  const last = line.findLastIndex((p) => p.s === "regular");
+  if (last < 0 || last === line.length - 1) return plain;
+  const after = line.slice(last + 1);
+  const close = after[0].t;
+  const part = (end - close) / whole;
+  if (part <= EVENING || after.some((p) => Math.abs(p.p / line[last].p - 1) >= MOVED)) return plain;
+  const cut = 1 - EVENING;
+  return {
+    x: (/** @type {number} */ t) => t <= close ? ((t - first) / (close - first)) * cut : cut + ((t - close) / (end - close)) * EVENING,
+    t: (/** @type {number} */ x) => x <= cut ? first + (x / cut) * (close - first) : close + ((x - cut) / EVENING) * (end - close),
+    close,
+  };
+}
+
 /** What the box shows: the line and the last close in the middle, and never less than 2% from
  * top to bottom, so a quiet day looks quiet.
  * @param {Point[]} line @param {number} ref @returns {[number, number]} */
@@ -84,8 +108,8 @@ export function spark(sym, place) {
   const ref = store.ticker(sym)?.ref_price ?? all[0].p;
   const [lo, hi] = range(all, ref);
   const from = all[0].t;
-  const span = Math.max(60 * MIN, all[all.length - 1].t - from);
-  const x = (/** @type {number} */ t) => ((t - from) / span) * 100;
+  const to = scale(all, Math.max(from + 60 * MIN, all[all.length - 1].t));
+  const x = (/** @type {number} */ t) => to.x(t) * 100;
   const y = (/** @type {number} */ p) => ((hi - p) / (hi - lo)) * 36 + 2;
   const base = y(ref);
   const d = trace(all, x, y, base);
