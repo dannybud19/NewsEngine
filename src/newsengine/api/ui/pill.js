@@ -140,6 +140,7 @@ export function mountPill(root, { notch, open }) {
   let since = 0; // when it started running, 0 while paused
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let timer;
+  let over = false; // the pointer is on it. Not `:hover`: in the notch window that can stay stuck
   let held = false; // the pointer or the focus is on it
 
   const run = () => {
@@ -155,10 +156,13 @@ export function mountPill(root, { notch, open }) {
     if (on && since) left = Math.max(1500, left - (performance.now() - since));
     run();
   };
-  shape.addEventListener("pointerenter", () => pause(true));
-  shape.addEventListener("pointerleave", () => pause(shape.matches(":focus-within")));
+  shape.addEventListener("pointerenter", () => pause((over = true)));
+  shape.addEventListener("pointerleave", () => {
+    over = false;
+    pause(shape.matches(":focus-within"));
+  });
   shape.addEventListener("focusin", () => pause(true));
-  shape.addEventListener("focusout", () => pause(shape.matches(":hover")));
+  shape.addEventListener("focusout", () => pause(over));
 
   let shown = "";
   function draw() {
@@ -168,7 +172,7 @@ export function mountPill(root, { notch, open }) {
       shown = popupKey;
       left = still.matches ? OPEN_MS_STILL : OPEN_MS;
       // Focus left on the closed pill must not hold a new alert open for ever.
-      held = shape.matches(":hover");
+      held = over;
       run();
     }
     const grows = kind !== "" && next !== kind;
