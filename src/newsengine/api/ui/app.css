@@ -295,7 +295,6 @@ stop.down { stop-color: var(--down); }
 .pill.float { top: 8px; }
 .frame { position: relative; flex: none; max-width: calc(100vw - 16px); }
 .shape { position: relative; background: #000; overflow: hidden; font-size: 12px; line-height: 16px; max-width: 100%; display: flex; justify-content: center; }
-.shape { transition: border-radius 220ms; }
 .notch .shape { border-radius: 0 0 12px 12px; }
 .float .shape { border-radius: 16px; }
 .inner { flex: none; width: 100%; }
@@ -354,6 +353,7 @@ stop.down { stop-color: var(--down); }
 .bar :is(.shade, .rim) { display: none; }
 .alert.line { height: 32px; display: flex; align-items: center; gap: 12px; padding: 0 16px; white-space: nowrap; }
 .alert.line .end .move { font-size: 12px; }
+.alert.line .unit .sep { margin-right: 0; }
 .alert.line .grade { flex: none; min-height: 0; }
 .alert.line .grade b { font-weight: 400; color: var(--ink2); }
 .alert.line .say { margin: 0; flex: 1; min-width: 0; font-size: 12px; line-height: 16px; font-weight: 400; letter-spacing: 0; }

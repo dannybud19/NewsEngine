@@ -5,7 +5,7 @@
 
 import { digest } from "./digest.js";
 import { h, update } from "./dom.js";
-import { clock, dot, facts, move, num, sr, toldWith } from "./parts.js";
+import { clock, dot, facts, move, num, sep, sr, toldWith } from "./parts.js";
 import * as store from "./store.js";
 import * as t from "./text.js";
 import { state } from "./store.js";
@@ -98,7 +98,7 @@ function alertBody(notch, line) {
   const sentence = said || `${w.grade}.`;
   if (line) {
     return h("button", { class: "face alert line", "data-act": "pill", "data-key": "alert" },
-      h("span", { class: "end" }, dot("unread"), symbol, amount, unit ? h("span", { class: "unit" }, unit) : null),
+      h("span", { class: "end" }, dot("unread"), symbol, amount, unit ? h("span", { class: "unit" }, unit, sep()) : null),
       h("span", { class: "grade" }, grade), h("bdi", { class: "say cut" }, sentence), more);
   }
   return h(
@@ -172,7 +172,7 @@ export function mountPill(root, { notch, open }) {
       run();
     }
     const grows = kind !== "" && next !== kind;
-    const from = grows ? shape.getBoundingClientRect() : null;
+    const from = grows ? look() : null;
     const line = !notch && store.inTab();
     root.dataset.state = next;
     root.classList.toggle("bar", line);
@@ -199,9 +199,15 @@ export function mountPill(root, { notch, open }) {
     if (from) animate(from);
   }
 
+  /** Its size and its corners, now. */
+  function look() {
+    const { width, height } = shape.getBoundingClientRect();
+    return { width, height, corners: getComputedStyle(shape).borderRadius };
+  }
+
   /** One growth from the top edge, 300 ms, no bounce. The words are laid out at their final
    * width from the start and come in at the end, so they never slide or wrap on the way.
-   * @param {DOMRect} from */
+   * @param {ReturnType<typeof look>} from */
   function animate(from) {
     for (const a of [...shape.getAnimations(), ...inner.getAnimations()]) a.cancel();
     inner.style.width = "";
@@ -209,15 +215,15 @@ export function mountPill(root, { notch, open }) {
       inner.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 120, easing: "ease-out" });
       return;
     }
-    const to = shape.getBoundingClientRect();
+    const to = look();
     const grows = to.width * to.height > from.width * from.height;
     const duration = grows ? GROW : SHRINK;
     inner.style.width = `${to.width}px`;
     inner.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 150, delay: duration - 150, fill: "backwards", easing: "ease-out" });
     const change = shape.animate(
       [
-        { width: `${from.width}px`, height: `${from.height}px` },
-        { width: `${to.width}px`, height: `${to.height}px` },
+        { width: `${from.width}px`, height: `${from.height}px`, borderRadius: from.corners },
+        { width: `${to.width}px`, height: `${to.height}px`, borderRadius: to.corners },
       ],
       { duration, easing: grows ? "cubic-bezier(.2, .8, .2, 1)" : "ease-in" },
     );
