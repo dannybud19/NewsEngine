@@ -166,7 +166,12 @@ def test_one_day(demo: Demo, open_page: Open) -> None:
         took = time.monotonic() - began
         print(f"{sig.name}: stopped after {took:.1f} s, load {os.getloadavg()[0]:.1f}")
         assert took < 5, "a very busy machine can cause this too: see the load above"
-        expect_state(page, "offline", 10_000)
+        # An alert of the replayed day may be unread again: its name stays, with a "!" beside it.
+        page.wait_for_selector("body[data-conn=offline]", timeout=10_000)
+        page.wait_for_function(
+            "() => document.querySelector('#pill').textContent.includes('offline')", timeout=5000
+        )
+        page.wait_for_timeout(400)
         assert page.is_visible("#plot svg") and page.is_visible("#notice")
         shot(f"demo-offline-{sig.name.lower()}")
         demo.start()
