@@ -1,110 +1,179 @@
 // @ts-check
-// "While you were away": what was pushed, what was held back, then the quieter rows.
+// The rows of "while you were away": what was pushed, what was held back, then the quieter
+// ones. One list. At the notch it opens inside the pill, in the terminal it is a tab.
 
 import { h, link } from "./dom.js";
-import { dot, move, outletLinks, sr } from "./parts.js";
+import { spark } from "./line.js";
+import { clock, dot, facts, move, num, outletLinks, sr, toldWith } from "./parts.js";
 import * as store from "./store.js";
 import * as t from "./text.js";
 import { state } from "./store.js";
 
 const FIRST = 5; // quieter rows before "and N more"
 
-/** @param {store.Row} row @param {"sent" | "held" | "quiet"} part */
-function digestRow(row, part) {
+/** @typedef {"" | "held back" | "quieter"} Part */
+
+/** Everything a row says, whatever surface it is on. @param {store.Row} row @param {Part} part */
+function read(row, part) {
   const a = row.alert;
   const item = row.item;
-  const now = store.clock.now();
   const syms = a ? t.symbols(a) : item.ticker.split(/[^A-Z.]+/).filter(Boolean);
   const named = !a || t.mayName(a);
   const story = named ? store.storyById(a?.story_id ?? item?.story_id, syms) : undefined;
-  const unread = store.isUnread(a);
-  const open = state.expanded.has(row.id);
-  const found = a && store.causeFound(a);
-  const m = a ? t.alertMove(a, now) : { value: item.move_pct, unit: "", rest: "" };
+  const m = a ? t.alertMove(a, store.clock.now()) : { value: item.move_pct, unit: "", rest: "" };
   // Two stories about one event, joined by the engine: "A / B" in one row, two links.
   const paired = Array.isArray(item?.urls);
-  const text = !a ? t.tidy(item.one_line) : t.why(paired ? { ...a, reason: item.one_line } : a).text;
-  const unconfirmed = item ? item.unconfirmed : a?.corroboration === "single_source";
-  const event = named && a?.kind !== "market_wide" ? t.EVENT[item?.event_type ?? story?.event_type ?? ""] : "";
-  const outlets = story?.outlets ?? [];
-  const sources = story?.sources?.length ? story.sources : (a?.sources ?? []);
-  const count = outlets.length || new Set(sources.map((/** @type {any} */ s) => s.outlet)).size;
-  let outletFact = "";
-  if (a && a.kind !== "market_wide" && count) outletFact = t.outletCount(count, unconfirmed);
-  else if (named && unconfirmed) outletFact = t.outletCount(1, true);
-  const facts = [
-    t.countsOutlets(text) ? "" : outletFact,
-    a ? t.foundLater(a, story) : "",
-  ].filter(Boolean);
-  const name = syms.length > 3 ? t.shortSymbols({ tickers: syms }) : syms.join(" ");
-  return h(
+  const w = a
+    ? toldWith(paired ? { ...a, reason: item.one_line, reason_text: null } : a, story)
+    : { grade: "News", text: t.tidy(item.one_line), latest: "", claude: false,
+        basis: item.unconfirmed ? t.outletCount(1, true) : "" };
+  const found = a ? t.foundLater(a, story) : "";
+  return {
+    id: row.id, a, item, syms, story, m, paired, w,
+    unread: store.isUnread(a),
+    open: state.expanded.has(row.id),
+    name: syms.length > 3 ? t.shortSymbols({ tickers: syms }) : syms.join(" "),
+    // "today" needs no word. Everything else is said.
+    unit: m.value === null || m.unit !== "today" ? m.unit : "",
+    basis: [
+      w.basis,
+      w.claude ? "written by Claude" : "",
+      a && store.causeFound(a) ? "cause found" : "",
+      item?.critical ? "critical" : "",
+      part,
+      found,
+    ],
+    at: a ? clock(a.created_at) : null,
+    sources: story?.sources?.length ? story.sources : (a?.sources ?? []),
+  };
+}
+
+/** What an opened row adds: every outlet, and the way to the chart.
+ * @param {ReturnType<typeof read>} r */
+const more = (r) =>
+  h(
+    "div",
+    { class: "more" },
+    r.syms.length > 3 ? h("p", {}, t.list(r.syms)) : null,
+    r.m.rest ? h("p", {}, r.m.rest.replace(/^\(|\)$/g, "")) : null,
+    r.paired
+      ? h("p", { class: "links" }, r.item.urls.map((/** @type {string} */ u, /** @type {number} */ i) =>
+            link(u, [i ? "Second story" : "First story"], { class: "outlet" })))
+      : r.sources.length
+        ? h("p", { class: "links" }, outletLinks(r.sources, r.story?.outlets ?? [], true))
+        : r.item?.url
+          ? h("p", { class: "links" }, link(r.item.url, ["Open the story"], { class: "outlet" }))
+          : null,
+    store.inTab() ? null : h("button", { class: "btn", "data-act": "show", "data-id": r.id }, `Show ${r.syms[0]} on the chart`),
+  );
+
+/** @param {ReturnType<typeof read>} r @param {any[]} children */
+const line = (r, ...children) =>
+  h(
     "li",
-    { "data-key": row.id, "data-id": row.id, class: `row ${part}${unread ? " unread" : ""}` },
-    h(
-      "button",
-      { class: "open", "data-act": "expand", "data-id": row.id, "aria-expanded": open ? "true" : "false" },
-      dot(unread ? "unread" : "none"),
-      h(
-        "span",
-        { class: "head" },
-        unread ? sr("Unread. ") : null,
-        h("b", {}, name),
-        m.value === null ? null : move(m.value, a ? t.upTo(a) : ""),
-        h("span", { class: "dim unit" }, m.unit),
-        found ? h("span", { class: "tag strong" }, "cause found") : null,
-        item?.critical ? h("span", { class: "tag strong" }, "critical") : null,
-      ),
-      h("span", { class: "dim at" }, a ? t.when(a.created_at, now) : ""),
-      h("bdi", { class: `say ${open ? "" : "clamp2"}` }, text),
-    ),
-    facts.length || event
-      ? h(
-          "p",
-          { class: "facts" },
-          event ? h("span", { class: "tag" }, event) : null,
-          facts.map((f) => h("span", {}, f)),
-        )
-      : null,
-    open
-      ? h(
-          "div",
-          { class: "more" },
-          syms.length > 3 ? h("p", { class: "dim" }, t.list(syms)) : null,
-          m.rest ? h("p", { class: "dim" }, m.rest.replace(/^\(|\)$/g, "")) : null,
-          paired
-            ? h("p", { class: "links" }, item.urls.map((/** @type {string} */ u, /** @type {number} */ i) =>
-                  link(u, [i ? "Second story" : "First story"], { class: "outlet" })))
-            : sources.length
-              ? h("p", { class: "links" }, outletLinks(sources, outlets, true))
-              : item?.url
-                ? h("p", { class: "links" }, link(item.url, ["Open the story"], { class: "outlet" }))
-                : null,
-          h("button", { class: "btn", "data-act": "show", "data-id": row.id }, `Show ${syms[0]} on the chart`),
-        )
-      : null,
+    { "data-key": r.id, "data-id": r.id, class: `row${r.unread ? " unread" : ""}${r.open ? " on" : ""}` },
+    h("button", { class: "open", "data-act": "expand", "data-id": r.id, "aria-expanded": r.open ? "true" : "false" },
+      dot(r.unread ? "unread" : "none"), children),
+    r.open ? more(r) : null,
+  );
+
+/** The sentence of a row. With no cause there may be a headline, named as only the latest.
+ * @param {ReturnType<typeof read>} r @param {string} clamp */
+const sentence = (r, clamp) =>
+  r.w.text || r.w.latest
+    ? h("bdi", { class: `say ${r.open ? "" : clamp}` }, r.w.text || `Latest headline: ${r.w.latest}`)
+    : null;
+
+/** One event at the notch: symbol, move, its day, then the grade and the sentence.
+ * @param {store.Row} row @param {Part} part */
+function card(row, part) {
+  const r = read(row, part);
+  return line(
+    r,
+    h("span", { class: "head" }, r.unread ? sr("Unread. ") : null, h("b", { class: "sym" }, r.name),
+      r.m.value === null ? null : move(r.m.value, r.a ? t.upTo(r.a) : ""),
+      r.unit ? h("span", { class: "unit" }, r.unit) : null),
+    r.syms.length === 1 && !r.unit ? spark(r.syms[0], "row") : h("span", { class: "spark" }),
+    h("span", { class: "at" }, r.at),
+    h("span", { class: "grade" }, h("b", {}, r.w.grade), facts(r.basis, true)),
+    sentence(r, "clamp2"),
   );
 }
 
-/** @param {string} title @param {string} note @param {any[]} rows @param {any} [after] */
-const part = (title, note, rows, after) =>
-  rows.length
-    ? h(
-        "section",
-        { "data-key": title, "aria-label": title },
-        h("h3", {}, title, h("span", { class: "n" }, String(rows.length)), h("span", { class: "note" }, note)),
-        h("ul", {}, rows),
-        after,
-      )
-    : null;
+/** The same event on one line, for the tab in the terminal.
+ * @param {store.Row} row @param {Part} part */
+function tabRow(row, part) {
+  const r = read(row, part);
+  return line(
+    r,
+    h("span", { class: "at" }, r.at),
+    h("span", { class: "head" }, r.unread ? sr("Unread. ") : null, h("b", { class: "sym" }, r.syms.length > 1 ? t.shortSymbols({ tickers: r.syms }) : r.name),
+      r.m.value === null ? null : move(r.m.value, r.a ? t.upTo(r.a) : ""),
+      r.unit ? h("span", { class: "unit" }, r.unit) : null),
+    h("span", { class: "grade" }, h("b", {}, r.w.grade)),
+    sentence(r, "cut") ?? h("span", { class: "say" }),
+    h("span", { class: "basis" }, facts(r.basis)),
+  );
+}
 
-/** @param {boolean} notch */
-export function digest(notch) {
+/** @param {(row: store.Row, part: Part) => any} draw */
+function rows(draw) {
   const d = store.digestView();
-  const now = store.clock.now();
   const shown = state.allQuieter ? d.quieter : d.quieter.slice(0, FIRST);
   const rest = d.quieter.length - shown.length;
-  const empty = !d.sent.length && !d.held.length && !d.quieter.length;
+  return [
+    d.sent.map((r) => draw(r, "")),
+    d.held.map((r) => draw(r, "held back")),
+    shown.map((r) => draw(r, "quieter")),
+    rest > 0
+      ? h("li", { "data-key": "rest", class: "rest" }, h("button", { class: "all", "data-act": "all" }, `and ${rest} more`))
+      : null,
+  ].flat();
+}
+
+export const alertCount = () => {
+  const d = store.digestView();
+  return d.sent.length + d.held.length + d.quieter.length;
+};
+/** @param {string[]} names */
+const nothingFrom = (names) => (names.length ? `Nothing from ${t.list(names)}` : "");
+
+/** `since Thu 16:21` */
+export const since = () => ["since ", clock(store.awayFrom())];
+
+/** The tab in the terminal. */
+export function alertsTab() {
+  const quiet = store.digestView().quiet;
+  return alertCount()
+    ? [...rows(tabRow), h("li", { "data-key": "quiet", class: "rest" }, nothingFrom(quiet))]
+    : [h("li", { "data-key": "none", class: "rest" }, "No alerts, ", since())];
+}
+
+/** `Market closes 21:00`. Half days come from the engine's calendar. */
+export function nextChange() {
+  const at = state.health?.next_session_change;
+  const word = t.NEXT[state.tickers[0]?.session];
+  return at && word ? [`${word} `, clock(at)] : null;
+}
+
+/** A calm day: all five stocks, a line each. */
+const calmRow = (/** @type {any} */ k) => {
+  const n = store.newsFor(k.symbol).length;
+  return h(
+    "li",
+    { "data-key": k.symbol, class: "calm" },
+    h("button", { class: "open", "data-act": "other", "data-sym": k.symbol },
+      h("b", { class: "sym" }, k.symbol), move(k.move_day_pct), spark(k.symbol, "calm"),
+      h("span", { class: "at" }, n ? t.plural(n, "story").replace("storys", "stories") : "no news")),
+  );
+};
+
+/** The opened pill. @param {boolean} notch */
+export function digest(notch) {
+  const d = store.digestView();
+  const empty = !alertCount();
   const problem = notice();
+  const starting = state.conn === "starting" && !state.tickers.length;
   return h(
     "div",
     { class: "digest", role: "dialog", "aria-label": t.T.awayTitle, "data-key": "digest" },
@@ -112,31 +181,22 @@ export function digest(notch) {
     h(
       "header",
       {},
-      h("h2", { tabindex: "-1", id: "digest-title" }, t.T.awayTitle),
-      h("span", { class: "dim" }, `since ${t.when(store.awayFrom(), now)} UK`),
-      h("button", { class: "x", "data-act": "back", "aria-label": "Close the digest" }, "esc"),
+      h("h2", { tabindex: "-1", id: "digest-title" }, empty ? t.T.nothing : t.T.awayTitle),
+      h("span", { class: "since" }, since()),
+      h("button", { class: "x", "data-act": "back", "aria-label": "Close the digest" }),
     ),
     h(
       "div",
       { class: "scroll", "data-scroll": "" },
-      problem ? h("p", { class: "notice" }, h("b", { "aria-hidden": "true" }, "!"), problem) : null,
-      empty
-        ? h("p", { class: "empty" }, state.conn === "starting" ? t.T.starting : t.T.nothing)
-        : null,
-      part("Alerts", "", d.sent.map((r) => digestRow(r, "sent"))),
-      part("Held back", "outside work hours or over the limit", d.held.map((r) => digestRow(r, "held"))),
-      part(
-        "Quieter",
-        "",
-        shown.map((r) => digestRow(r, "quiet")),
-        rest > 0 ? h("button", { class: "all", "data-act": "all" }, `and ${rest} more`) : null,
-      ),
+      problem ? h("p", { class: "notice" }, problem) : null,
+      starting ? h("p", { class: "empty" }, t.T.starting) : null,
+      h("ul", {}, empty ? state.tickers.map(calmRow) : rows(card)),
     ),
     h(
       "footer",
       {},
-      h("span", { class: "dim quiet" }, d.quiet.length && !empty ? `Nothing from ${t.list(d.quiet)}` : ""),
-      h("button", { class: "btn", "data-act": "readall", disabled: empty }, "Mark all read"),
+      h("span", { class: "quiet" }, empty ? nextChange() : nothingFrom(d.quiet)),
+      empty ? null : h("button", { class: "btn", "data-act": "readall" }, "Mark all read"),
       state.host === "pill" ? h("button", { class: "btn", "data-act": "terminal" }, "Terminal") : null,
     ),
   );
@@ -158,10 +218,10 @@ const seen = new Set();
 /** @type {IntersectionObserver | null} */
 let watcher = null;
 
-/** Note which rows were really on screen, and mark them read when the digest closes, so the
- * dots stay while he reads. @param {HTMLElement} root */
-export function watchRows(root) {
-  const scroll = root.querySelector("[data-scroll]");
+/** Note which rows were really on screen, and mark them read when the list closes, so the dots
+ * stay while he reads. */
+export function watchRows() {
+  const scroll = document.querySelector("[data-scroll]:not([hidden])");
   if (!scroll) {
     if (watcher) {
       watcher.disconnect();

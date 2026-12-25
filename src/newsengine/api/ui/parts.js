@@ -2,21 +2,51 @@
 // Small pieces that more than one surface uses.
 
 import { h, link } from "./dom.js";
+import * as store from "./store.js";
 import * as t from "./text.js";
 
-/** An arrow in colour beside a white number. Never colour alone.
+/** An arrow and a signed number in the colour of the direction. Never colour alone.
  * @param {number | null | undefined} v @param {string} [lead] words before the number */
 export const move = (v, lead = "") =>
   typeof v === "number"
     ? h(
         "span",
-        { class: "move" },
+        { class: `move ${t.arrow(v)}` },
         h("i", { class: `arrow ${t.arrow(v)}`, "aria-hidden": "true" }),
         sr(t.arrow(v) === "flat" ? "flat " : `${t.arrow(v)} `),
-        lead && `${lead} `,
+        lead && h("span", { class: "lead" }, `${lead} `),
         t.pct(v),
       )
-    : h("span", { class: "move" }, "--");
+    : h("span", { class: "move flat" }, "--");
+
+/** A time, price or key inside a sentence. @param {string} text */
+export const num = (text) => h("span", { class: "num" }, text);
+
+/** `16:03`, or `Fri 16:03` when it was another day. @param {any} at */
+export const clock = (at) => {
+  const [first, second] = t.when(at, store.clock.now()).split(" ");
+  return second ? h("span", {}, `${first} `, num(second)) : num(first);
+};
+
+export const sep = () => h("i", { class: "sep", "aria-hidden": "true" }, "·");
+
+/** Small facts on one line with a middle dot between them.
+ * @param {any[]} list @param {boolean} [after] something stands before the first one */
+export const facts = (list, after = false) =>
+  list.filter(Boolean).map((f, i) => h("span", { class: "fact" }, i || after ? sep() : null, f));
+
+/**
+ * The grade of a reason and what it rests on, for the small line above it.
+ * @param {any} a @param {any} [story] @returns {t.Told & { basis: string }}
+ */
+export function toldWith(a, story) {
+  const w = t.told(a);
+  const outlets = new Set((a.sources ?? []).map((/** @type {any} */ s) => s.outlet).filter(Boolean)).size;
+  const count = w.outlets || (story?.outlets?.length ?? 0) || (a.outlet_count ?? outlets);
+  const silent = a.kind === "market_wide" || !t.mayName(a) || !count || w.grade.startsWith("No clear");
+  const alone = count === 1 && (story ? story.unconfirmed : a.corroboration === "single_source");
+  return { ...w, basis: silent ? "" : t.outletCount(count, alone) };
+}
 
 /** @param {string} kind */
 export const dot = (kind) => h("i", { class: `dot ${kind}`, "aria-hidden": "true" });

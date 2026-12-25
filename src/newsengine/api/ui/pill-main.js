@@ -31,7 +31,7 @@ mountActions({ press: pill.press, goTo });
 
 onChange(() => {
   pill.draw();
-  watchRows(byId("pill"));
+  watchRows();
   announceAlerts();
 });
 

@@ -1,20 +1,21 @@
 // @ts-check
-// One trading day as a step line, with the news on it as numbered buttons. Prices are asked
-// for once a minute, so they are joined with steps and not slopes.
+// One trading day as a line from the open, filled to the last close, with the news on it as
+// numbered buttons in a lane of their own below.
 
 import { byId, h, svg, update } from "./dom.js";
+import { paints, range, trace } from "./line.js";
 import * as store from "./store.js";
 import { state } from "./store.js";
 import * as t from "./text.js";
 
 const MIN = 60_000;
-export const GAP = 10 * MIN; // no price for longer than this is a hole in the line
-const RIGHT = 76; // price labels
-const BOTTOM = 26; // time labels
-const TOP = 26;
-const ROOM = 48; // above the highest price, for a marker
-const APART = 28; // markers closer than this become one
+const RIGHT = 88; // price labels, and the margin of the panel
+const EDGE = 24; // the margin on the left: the line itself runs to the edge of the panel
+const TOP = 28;
+const LANE = 32; // the numbered news
+const TIMES = 32;
 const MARK = 24;
+const IDLE_MS = 3000; // a mouse at rest takes its crosshair away
 
 /** Round steps for an axis. @param {number} span @param {number} wanted @param {number[]} steps */
 const step = (span, wanted, steps) => steps.find((s) => span / s <= wanted) ?? steps[steps.length - 1];
@@ -24,6 +25,9 @@ const TIME_STEPS = [5, 10, 15, 30, 60, 120, 180, 240].map((m) => m * MIN);
 /** The drawn chart, kept for the crosshair. @type {any} */
 let model = null;
 let cursor = -1;
+let byKey = false; // the crosshair is moved with the keyboard
+/** @type {ReturnType<typeof setTimeout> | undefined} */
+let idle;
 
 /** The price at a moment. @param {{t: number, p: number}[]} line @param {number} at */
 function priceAt(line, at) {
@@ -38,22 +42,17 @@ function priceAt(line, at) {
 /** @param {{t: number, p: number, s: string}[]} line */
 function layout(line, /** @type {any} */ tick, /** @type {number} */ width, /** @type {number} */ height) {
   const w = width - RIGHT;
-  const bottom = height - BOTTOM;
+  const bottom = height - LANE - TIMES;
   const first = line[0].t;
   const lastT = line[line.length - 1].t;
   // While the market runs the axis reaches "now", so an old price shows as an empty end.
   const now = tick?.session === "closed" ? lastT : Math.max(lastT, Math.min(store.clock.now(), lastT + 6 * 60 * MIN));
   const end = Math.max(now, first + 60 * MIN);
   const ref = tick?.ref_price ?? line[0].p;
-  // At least 1% each side of the close: a quiet day has to look quiet.
-  let lo = ref * 0.99;
-  let hi = ref * 1.01;
-  for (const { p } of line) {
-    lo = Math.min(lo, p);
-    hi = Math.max(hi, p);
-  }
-  lo -= (hi - lo) * 0.1;
-  hi += ((hi - lo) * ROOM) / Math.max(ROOM, bottom - TOP - ROOM);
+  let [lo, hi] = range(line, ref);
+  const room = (hi - lo) * 0.08;
+  lo -= room;
+  hi += room;
   const x = (/** @type {number} */ at) => ((at - first) / (end - first)) * w;
   const y = (/** @type {number} */ p) => TOP + ((hi - p) / (hi - lo)) * (bottom - TOP);
   return { w, bottom, first, end, lastT, ref, lo, hi, x, y, line, width, height };
@@ -72,9 +71,9 @@ function drawing(m, /** @type {any} */ tick) {
       const from = x(line[i].t);
       const to = j < line.length ? x(line[j].t) : x(m.lastT);
       parts.push(svg("rect", { class: "band", x: from, y: TOP, width: Math.max(0, to - from), height: bottom - TOP }));
-      if (to - from > 90) {
-        const name = { pre: "pre-market", post: "after hours" }[line[i].s] ?? "closed";
-        parts.push(svg("text", { class: "band-name", x: from + 8, y: TOP + 16 }, name));
+      if (to - from > 120) {
+        const name = { pre: "Pre-market", post: "After hours" }[line[i].s] ?? "Closed";
+        parts.push(svg("text", { class: "band-name", x: from + (from < EDGE ? EDGE : 12), y: bottom - 12 }, name));
       }
     }
     i = j;
@@ -85,35 +84,52 @@ function drawing(m, /** @type {any} */ tick) {
   const refY = y(m.ref);
   let lastY = y(last);
   // Below the close there is one more word to clear.
-  if (lastY - refY < 34 && lastY >= refY) lastY = refY + 34;
-  else if (refY - lastY < 22 && lastY < refY) lastY = refY - 22;
+  if (lastY - refY < 36 && lastY >= refY) lastY = refY + 36;
+  else if (refY - lastY < 24 && lastY < refY) lastY = refY - 24;
   const s = step(m.hi - m.lo, 4.5, PRICE_STEPS);
   for (let p = Math.ceil(m.lo / s) * s; p <= m.hi; p += s) {
     const at = y(p);
-    if (at > bottom - 6 || at < TOP + 24) continue;
+    if (at > bottom - 8 || at < TOP + 4 || Math.abs(at - refY) < 6) continue;
     parts.push(svg("line", { class: "grid", x1: 0, x2: w, y1: at, y2: at }));
-    if ((at < refY - 16 || at > refY + 30) && Math.abs(at - lastY) > 18) {
-      parts.push(svg("text", { class: "axis", x: w + 10, y: at + 4 }, t.price(p)));
+    if ((at < refY - 18 || at > refY + 32) && Math.abs(at - lastY) > 20) {
+      parts.push(svg("text", { class: "axis", x: w + 12, y: at + 4 }, t.price(p)));
     }
   }
 
   // Times: whole quarters and hours.
-  const every = step(m.end - m.first, Math.max(2, Math.min(8, w / 90)), TIME_STEPS);
+  const every = step(m.end - m.first, Math.max(2, Math.min(8, w / 110)), TIME_STEPS);
+  const start = beforeOpen(m).length ? 190 : EDGE + 18;
   for (let at = Math.ceil(m.first / every) * every; at <= m.end; at += every) {
     const px = x(at);
-    if (px < 18 || px > w - 18) continue;
-    parts.push(svg("line", { class: "tick", x1: px, x2: px, y1: bottom, y2: bottom + 5 }));
-    parts.push(svg("text", { class: "axis", x: px, y: bottom + 19, "text-anchor": "middle" }, t.time(at)));
+    if (px < start || px > w - 18) continue;
+    parts.push(svg("text", { class: "axis", x: px, y: bottom + LANE + 20, "text-anchor": "middle" }, t.time(at)));
   }
   parts.push(svg("line", { class: "floor", x1: 0, x2: w, y1: bottom, y2: bottom }));
 
   // Prices of another day say which one.
   const lineDay = t.nyDay(m.lastT);
   if (lineDay !== t.nyDay(store.clock.now())) {
-    parts.push(svg("text", { class: "day", x: 0, y: TOP - 10 }, `Prices from ${lineDay}`));
+    parts.push(svg("text", { class: "day", x: EDGE, y: TOP - 10 }, `Prices from ${lineDay}`));
   }
 
-  // Where an alert went out. Names that would touch go one line up.
+  // The last close, then the day itself.
+  const ys = line.map((p) => y(p.p));
+  parts.push(paints("day", Math.min(...ys), refY, Math.max(...ys)));
+  if (tick?.ref_price) {
+    parts.push(svg("line", { class: "close", x1: 0, x2: w, y1: refY, y2: refY }));
+    parts.push(svg("text", { class: "axis ref", x: w + 12, y: refY + 4 }, t.price(m.ref)));
+    parts.push(svg("text", { class: "ref-name", x: w + 12, y: refY + 19 }, "last close"));
+  }
+  // Colour belongs to market hours. Other hours are grey, unless there is nothing else yet.
+  const open = line.some((p) => p.s === "regular");
+  const pieces = split(line, open);
+  for (const { points, on } of pieces) {
+    const d = trace(points, x, y, refY);
+    if (on) parts.push(svg("path", { class: "area", d: d.area, fill: "url(#day-fill)" }));
+    parts.push(svg("path", { class: `line${on ? "" : " ext"}`, d: d.line, ...(on ? { stroke: "url(#day-line)" } : {}) }));
+  }
+
+  // Where an alert went out. Names that would touch go one line down.
   /** @type {number[][]} */
   const rows = [];
   for (const a of store.interrupts()) {
@@ -125,92 +141,93 @@ function drawing(m, /** @type {any} */ tick) {
     let row = rows.findIndex((r) => r.every((x0) => Math.abs(x0 - from) > 96));
     if (row < 0) row = rows.push([]) - 1;
     rows[row].push(from);
-    parts.push(svg("line", { class: "alert-line", x1: px, x2: px, y1: TOP, y2: bottom }));
+    const unread = store.isUnread(a) ? " unread" : "";
+    parts.push(svg("line", { class: `alert-line${unread}`, x1: px, x2: px, y1: TOP - 14 + row * 18, y2: bottom }));
     parts.push(
-      svg("text", { class: "alert-name", x: px + (flip ? -6 : 6), y: bottom - 8 - row * 16, "text-anchor": flip ? "end" : "start" }, `alert ${t.time(at)}`),
+      svg("text", { class: `alert-name${unread}`, x: px + (flip ? -8 : 8), y: TOP - 5 + row * 18, "text-anchor": flip ? "end" : "start" },
+        svg("tspan", {}, "alert "), svg("tspan", { class: "num" }, t.time(at))),
     );
   }
 
-  // The previous close.
-  if (tick?.ref_price) {
-    parts.push(svg("line", { class: "close", x1: 0, x2: w, y1: refY, y2: refY }));
-    parts.push(svg("text", { class: "axis ref", x: w + 10, y: refY + 4 }, t.price(m.ref)));
-    parts.push(svg("text", { class: "ref-name", x: w + 10, y: refY + 17 }, "last close"));
-  }
-
-  // The line: a soft area under it, light in market hours and grey outside them.
-  let area = "";
-  /** @type {Record<string, string>} */
-  const paths = { regular: "", other: "" };
-  for (let i = 0; i < line.length; i++) {
-    const a = line[i];
-    const b = line[i + 1];
-    const from = x(a.t);
-    if (!b) {
-      if (i === 0) paths[a.s === "regular" ? "regular" : "other"] += `M${from} ${y(a.p)}h3`;
-      break;
-    }
-    if (b.t - a.t > GAP) {
-      paths[a.s === "regular" ? "regular" : "other"] += `M${from} ${y(a.p)}h2`;
-      continue;
-    }
-    const to = x(b.t);
-    paths[a.s === "regular" ? "regular" : "other"] += `M${from} ${y(a.p)}H${to}V${y(b.p)}`;
-    area += `M${from} ${y(a.p)}H${to}V${bottom}H${from}Z`;
-  }
-  parts.push(svg("path", { class: "area", d: area }));
-  parts.push(svg("path", { class: "line ext", d: paths.other }), svg("path", { class: "line", d: paths.regular }));
-
-  // The price now, on the axis.
-  parts.push(svg("circle", { class: "last-dot", cx: x(m.lastT), cy: y(last), r: 3.5 }));
+  // The price now: a dot on the line and its number on the axis.
+  const side = last === m.ref ? "flat" : last > m.ref ? "up" : "down";
+  const lx = x(m.lastT);
+  const ly = y(last);
+  parts.push(svg("circle", { class: `halo ${side}`, cx: lx, cy: ly, r: 8 }), svg("circle", { class: `last-dot ${side}`, cx: lx, cy: ly, r: 3.5 }));
   parts.push(
-    svg("rect", { class: "last-box", x: w + 4, y: lastY - 10, width: RIGHT - 6, height: 20, rx: 3 }),
-    svg("text", { class: "last", x: w + 10, y: lastY + 4 }, t.price(last)),
+    svg("rect", { class: "last-box", x: w + 4, y: lastY - 11, width: t.price(last).length * 7.2 + 16, height: 22, rx: 11 }),
+    svg("text", { class: "last", x: w + 12, y: lastY + 4 }, t.price(last)),
   );
   return svg("svg", { width: m.width, height: m.height, "aria-hidden": "true", focusable: "false" }, parts);
 }
+
+/** Market hours and the rest, each piece with the point where the next one starts.
+ * @param {{t: number, p: number, s: string}[]} line @param {boolean} open */
+function split(line, open) {
+  /** @type {{ points: typeof line, on: boolean }[]} */
+  const out = [];
+  const on = (/** @type {{ s: string }} */ p) => !open || p.s === "regular";
+  for (let i = 0; i < line.length; ) {
+    let j = i;
+    while (j < line.length && on(line[j]) === on(line[i])) j++;
+    out.push({ points: line.slice(i, Math.min(line.length, j + 1)), on: on(line[i]) });
+    i = j;
+  }
+  return out;
+}
+
+/** News from before the first price on the chart. @param {ReturnType<typeof layout>} m */
+const beforeOpen = (m) => store.newsFor(state.sel).filter((s) => Date.parse(s.first_seen) < m.first);
 
 /** Numbered buttons. Close ones share a button that steps through its stories.
  * @param {ReturnType<typeof layout>} m */
 function markers(m) {
   const news = store.newsFor(state.sel);
-  const before = news.filter((s) => Date.parse(s.first_seen) < m.first);
-  const placed = news
-    .map((s, i) => ({ s, n: i + 1, at: Date.parse(s.first_seen) }))
-    .filter((o) => o.at >= m.first)
-    .map((o) => ({ ...o, x: Math.max(MARK / 2, Math.min(m.w - MARK / 2, m.x(o.at))) }))
-    .sort((a, b) => a.x - b.x);
-  /** @type {{ x: number, all: typeof placed }[]} */
+  const before = beforeOpen(m);
+  /** @typedef {{ s: any, n: number, at: number, x: number }} Placed */
+  /** @type {{ x: number, all: Placed[] }[]} */
   const groups = [];
+  const label = (/** @type {{ all: Placed[] }} */ g) =>
+    g.all.length > 1 ? `${g.all[g.all.length - 1].n}-${g.all[0].n}` : String(g.all[0].n);
+  const wide = (/** @type {{ all: Placed[] }} */ g) => Math.max(MARK, label(g).length * 7.5 + 14);
+  const placed = news
+    .map((s, i) => ({ s, n: i + 1, at: Date.parse(s.first_seen), x: 0 }))
+    .filter((o) => o.at >= m.first)
+    .map((o) => ({ ...o, x: Math.max(EDGE + MARK / 2, Math.min(m.w - MARK / 2, m.x(o.at))) }))
+    .sort((a, b) => a.x - b.x);
   for (const o of placed) {
-    const g = groups[groups.length - 1];
-    if (g && o.x - g.x < APART) g.all.push(o);
-    else groups.push({ x: o.x, all: [o] });
+    let g = { x: o.x, all: [o] };
+    // A wider label can reach the one before it, so join until nothing touches.
+    for (let last = groups.at(-1); last && g.x - last.x < (wide(g) + wide(last)) / 2 + 4; last = groups.at(-1)) {
+      groups.pop();
+      g = { x: last.x, all: [...last.all, ...g.all] };
+    }
+    groups.push(g);
   }
   const out = groups.map((g) => {
     const chosen = g.all.find((o) => o.s.id === state.story);
     const newest = g.all[g.all.length - 1];
     const on = m.y(priceAt(m.line, g.all[0].at));
-    const label =
-      g.all.length === 1
-        ? `News ${newest.n}: ${t.tidy(newest.s.headline)}, ${t.time(newest.at)}`
-        : `${g.all.length} stories, news ${newest.n} to ${g.all[0].n}${chosen ? `. Showing ${chosen.n}: ${t.tidy(chosen.s.headline)}` : ""}`;
+    const many = g.all.length > 1;
     return h(
       "button",
       {
-        class: `marker${g.all.length > 1 ? " many" : ""}`,
+        class: `marker${many ? " many" : ""}`,
         "data-key": `m${g.all[0].s.id}`,
         "data-act": "marker",
         "data-ids": [...g.all].reverse().map((o) => o.s.id).join(" "),
         "aria-pressed": chosen ? "true" : "false",
-        "aria-label": label,
-        title: g.all.length === 1 ? t.tidy(newest.s.headline) : `${g.all.length} stories`,
-        style: { left: `${g.x}px`, top: `${on - 40}px` },
+        "aria-label": many
+          ? `${g.all.length} stories, news ${newest.n} to ${g.all[0].n}${chosen ? `. Showing ${chosen.n}: ${t.tidy(chosen.s.headline)}` : ""}`
+          : `News ${newest.n}: ${t.tidy(newest.s.headline)}, ${t.time(newest.at)}`,
+        title: many ? `${g.all.length} stories` : t.tidy(newest.s.headline),
+        style: { left: `${g.x}px`, top: `${m.bottom + LANE / 2}px`, "--up": `${m.bottom + LANE / 2 - MARK / 2 - on}px` },
       },
-      chosen ? String(chosen.n) : g.all.length > 1 ? `+${g.all.length}` : String(newest.n),
+      label(g),
     );
   });
   if (before.length) {
+    const open = m.line[0].s === "regular";
     out.push(
       h(
         "button",
@@ -220,9 +237,10 @@ function markers(m) {
           "data-act": "marker",
           "data-ids": before.map((s) => s.id).join(" "),
           "aria-pressed": before.some((s) => s.id === state.story) ? "true" : "false",
-          title: "News from before the first price on this chart",
+          style: { left: `${EDGE - 12}px`, top: `${m.bottom + LANE + 4}px` },
         },
-        `${before.length} earlier`,
+        h("span", { class: "num" }, String(before.length)),
+        open ? " before the open" : " earlier",
       ),
     );
   }
@@ -261,6 +279,7 @@ function table(line) {
 function point(i) {
   const cross = byId("cross");
   if (!model || i < 0) {
+    clearTimeout(idle);
     cursor = -1;
     cross.hidden = true;
     return;
@@ -271,9 +290,10 @@ function point(i) {
   cross.hidden = false;
   cross.style.left = `${px}px`;
   cross.style.setProperty("--y", `${model.y(p.p)}px`);
-  const flip = px > model.w - 150;
+  const flip = px > model.w - 200;
   cross.classList.toggle("flip", flip);
-  byId("cross-text").textContent = `${t.time(p.t)}  ${t.price(p.p)}`;
+  const ref = store.ticker(state.sel)?.ref_price;
+  byId("cross-text").textContent = [t.time(p.t), t.price(p.p), ref ? t.pct((p.p / ref - 1) * 100) : ""].join("  ").trim();
   byId("slider").setAttribute("aria-valuenow", String(cursor));
   byId("slider").setAttribute("aria-valuetext", `${t.time(p.t)}, ${t.price(p.p)}`);
 }
@@ -281,28 +301,45 @@ function point(i) {
 /** @param {HTMLElement} box */
 export function mountChart(box) {
   const slider = byId("slider");
+  const leave = () => {
+    byKey = false;
+    point(-1);
+  };
   box.addEventListener("pointermove", (e) => {
     if (!model || state.table) return;
-    const at = model.first + ((e.clientX - box.getBoundingClientRect().left) / model.w) * (model.end - model.first);
+    const { left, top } = box.getBoundingClientRect();
+    const px = e.clientX - left;
+    byKey = false;
+    if (px > model.w || e.clientY - top > model.bottom) return point(-1);
+    const at = model.first + (px / model.w) * (model.end - model.first);
     let best = 0;
     for (let i = 0; i < model.line.length && model.line[i].t <= at; i++) best = i;
-    point(e.clientX - box.getBoundingClientRect().left > model.w ? -1 : best);
+    point(best);
+    clearTimeout(idle);
+    idle = setTimeout(leave, IDLE_MS);
   });
-  box.addEventListener("pointerleave", () => document.activeElement !== slider && point(-1));
-  slider.addEventListener("focus", () => model && point(cursor < 0 ? model.line.length - 1 : cursor));
-  slider.addEventListener("blur", () => point(-1));
+  box.addEventListener("pointerleave", leave);
+  // A click must not leave the focus, and with it the crosshair, on the hidden slider.
+  slider.addEventListener("pointerdown", (e) => e.preventDefault());
+  slider.addEventListener("focus", () => {
+    if (!model) return;
+    byKey = true;
+    point(cursor < 0 ? model.line.length - 1 : cursor);
+  });
+  slider.addEventListener("blur", leave);
   slider.addEventListener("keydown", (e) => {
     const by = { ArrowLeft: -1, ArrowRight: 1, PageUp: -30, PageDown: 30, Home: -1e6, End: 1e6 }[e.key];
     if (!by || !model || e.metaKey || e.ctrlKey || e.altKey) return;
     e.preventDefault();
-    point(Math.max(0, cursor + by));
+    byKey = true;
+    point(Math.max(0, (cursor < 0 ? model.line.length - 1 : cursor) + by));
   });
   new ResizeObserver(() => drawChart(box)).observe(box);
 }
 
 /** @param {HTMLElement} box */
 export function drawChart(box) {
-  const line = state.prices[state.sel] ?? [];
+  const line = store.dayLine(state.sel, state.pre);
   const tick = store.ticker(state.sel);
   const plot = byId("plot");
   const slider = byId("slider");
@@ -325,6 +362,9 @@ export function drawChart(box) {
   slider.setAttribute("aria-valuemax", String(line.length - 1));
   slider.setAttribute("aria-label", `${state.sel} price over the day`);
   slider.style.width = `${model.w}px`;
-  if (cursor >= 0) point(cursor);
+  slider.style.height = `${model.bottom}px`;
+  byId("cross").style.height = `${model.bottom - TOP}px`;
+  if (state.layer && !byKey) point(-1);
+  else if (cursor >= 0) point(cursor);
 }
 

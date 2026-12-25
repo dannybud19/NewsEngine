@@ -61,6 +61,7 @@ def open_page(browser: Browser) -> Iterator[Open]:
         **options: Any,
     ) -> Page:
         width, height = size
+        options.setdefault("color_scheme", "dark")
         context = browser.new_context(viewport={"width": width, "height": height}, **options)
         contexts.append(context)
         page = context.new_page()

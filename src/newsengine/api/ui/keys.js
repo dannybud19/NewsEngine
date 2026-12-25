@@ -1,7 +1,7 @@
 // @ts-check
 // Everything he can do, by click or by key. One listener each, so a redraw never loses one.
 
-import { loadStock } from "./api.js";
+import { loadDay, loadStock } from "./api.js";
 import { byId, safeUrl } from "./dom.js";
 import * as store from "./store.js";
 import { state } from "./store.js";
@@ -22,7 +22,7 @@ export function pick(sym, story = null) {
   if (!store.ticker(sym)) return;
   store.set({ sel: sym, story });
   remember();
-  // The reason of its alert is on screen now, so the mark has done its job.
+  // He asked for it, so its alert is read.
   store.markRead(store.unreadFor(sym));
   void loadStock(sym).then(() => reveal(false));
   reveal(false);
@@ -44,6 +44,15 @@ function reveal(focus) {
   }, 20);
 }
 
+/** Next or previous row of the list on screen. @param {number} by */
+function step(by) {
+  if (state.layer === "digest" && store.inTab()) {
+    const rows = [.../** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll("#alerts-list .open"))];
+    const at = rows.indexOf(/** @type {HTMLElement} */ (document.activeElement));
+    rows[at < 0 ? 0 : Math.max(0, Math.min(rows.length - 1, at + by))]?.focus();
+  } else stepStory(by);
+}
+
 /** @param {number} by */
 function stepStory(by) {
   const news = store.newsFor(state.sel);
@@ -63,7 +72,13 @@ function openStory() {
 export function openLayer(layer) {
   if (!state.layer) before = /** @type {HTMLElement | null} */ (document.activeElement);
   store.set({ layer, popup: null, allQuieter: false });
-  if (layer === "digest") setTimeout(() => byId("digest-title")?.focus({ preventScroll: true }), 20);
+  if (layer === "digest") focusList();
+}
+
+/** The list has just opened, in the pill or in its tab. */
+function focusList() {
+  if (state.host === "pill") void loadDay();
+  setTimeout(() => byId(store.inTab() ? "tab-alerts" : "digest-title")?.focus({ preventScroll: true }), 20);
 }
 
 /** One step back: help, then digest, then the chosen story. */
@@ -92,14 +107,19 @@ const actions = {
   },
   expand: (el) => {
     const id = el.dataset.id ?? "";
-    if (!state.expanded.delete(id)) state.expanded.add(id);
+    const opens = !state.expanded.delete(id);
+    if (store.inTab()) state.expanded.clear(); // the panel above shows one stock at a time
+    if (opens) state.expanded.add(id);
+    if (opens && store.inTab()) pick(...rowOf(el));
     store.changed();
   },
-  show: (el) => {
-    const id = el.dataset.id ?? "";
-    const a = state.alerts.get(id);
-    const item = state.digest.find((i) => i.alert_id === id || i.story_id === id);
-    goTo(a ? symbols(a)[0] : (item?.ticker ?? ""), a?.story_id ?? item?.story_id ?? null);
+  show: (el) => goTo(...rowOf(el)),
+  other: (el) => goTo(el.dataset.sym ?? "", el.dataset.id ?? null),
+  news: () => (state.layer ? back() : undefined),
+  alerts: () => (state.layer ? undefined : openLayer("digest")),
+  pre: () => {
+    store.set({ pre: !state.pre });
+    keep("ne.pre", state.pre);
   },
   all: () => store.set({ allQuieter: true }),
   readall: () => store.markAllRead(),
@@ -107,16 +127,29 @@ const actions = {
   help: () => openLayer("help"),
   letters: () => {
     store.set({ letterKeys: !state.letterKeys });
-    try {
-      localStorage.setItem("ne.letters", state.letterKeys ? "on" : "off");
-    } catch {
-      // Lasts until the page closes.
-    }
+    keep("ne.letters", state.letterKeys);
   },
   table: () => store.set({ table: !state.table }),
   terminal: () => goTo("", null),
   back,
 };
+
+/** @param {string} key @param {boolean} on */
+function keep(key, on) {
+  try {
+    localStorage.setItem(key, on ? "on" : "off");
+  } catch {
+    // Lasts until the page closes.
+  }
+}
+
+/** The stock and the story of a digest row. @param {HTMLElement} el @returns {[string, string | null]} */
+function rowOf(el) {
+  const id = el.dataset.id ?? "";
+  const a = state.alerts.get(id);
+  const item = state.digest.find((i) => i.alert_id === id || i.story_id === id);
+  return [a ? symbols(a)[0] : (item?.ticker ?? "").split(/[^A-Z.]+/)[0], a?.story_id ?? item?.story_id ?? null];
+}
 
 /** Show a stock and a story. The pill page replaces this: there it opens the terminal.
  * @type {(sym: string, story: string | null) => void} */
@@ -130,6 +163,7 @@ export function mountActions({ press, goTo: other }) {
   if (other) goTo = other;
   try {
     state.letterKeys = localStorage.getItem("ne.letters") !== "off";
+    state.pre = localStorage.getItem("ne.pre") === "on";
   } catch {
     // Default.
   }
@@ -140,9 +174,9 @@ export function mountActions({ press, goTo: other }) {
     if (el?.dataset.act === "pill") {
       before = /** @type {HTMLElement} */ (el);
       press();
-      if (state.layer === "digest") setTimeout(() => byId("digest-title")?.focus({ preventScroll: true }), 20);
+      if (state.layer === "digest") focusList();
     } else if (el) actions[el.dataset.act ?? ""]?.(el);
-    if (state.layer === "digest" && target.isConnected && !target.closest(".pill, [data-act]")) back();
+    if (state.layer === "digest" && !store.inTab() && target.isConnected && !target.closest(".pill, [data-act]")) back();
     if (state.layer === "help" && target.id === "help") back(); // the area around the panel
   });
   byId("help")?.addEventListener("cancel", (e) => {
@@ -150,6 +184,10 @@ export function mountActions({ press, goTo: other }) {
     if (state.layer === "help") back();
   });
   document.addEventListener("keydown", onKey);
+  for (const kind of ["pointermove", "pointerdown", "keydown", "wheel"]) {
+    document.addEventListener(kind, store.touch, { capture: true, passive: true });
+  }
+  addEventListener("focus", store.touch);
 }
 
 /** @param {KeyboardEvent} e */
@@ -162,10 +200,10 @@ function onKey(e) {
     back();
     return;
   }
-  const inNews = Boolean(target.closest?.("#news-list"));
-  if (inNews && (e.key === "ArrowDown" || e.key === "ArrowUp") && !state.layer) {
+  const inList = Boolean(target.closest?.("#news-list, #alerts-list"));
+  if (inList && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
     e.preventDefault();
-    stepStory(e.key === "ArrowDown" ? 1 : -1);
+    step(e.key === "ArrowDown" ? 1 : -1);
     return;
   }
   if (!state.letterKeys || e.repeat) {
@@ -181,8 +219,9 @@ function onKey(e) {
     if (state.layer) back();
     if (state.story) stepStory(0);
     else stepStory(1);
-  } else if (key === "j") stepStory(1);
-  else if (key === "k") stepStory(-1);
+  } else if (key === "j") step(1);
+  else if (key === "k") step(-1);
+  else if (key === "p") actions.pre(target);
   else if (key === "o") openStory();
   else return;
   e.preventDefault();

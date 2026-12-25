@@ -31,7 +31,7 @@ onChange(() => {
   drawNews();
   drawHelp();
   pill.draw();
-  watchRows(byId("pill"));
+  watchRows();
   announceAlerts();
 });
 

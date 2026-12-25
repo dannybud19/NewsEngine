@@ -3,7 +3,7 @@
 // the engine is really alive. The stream alone is not enough: after a restart it says nothing
 // about what was missed, so every (re)connect reads everything again.
 
-import { askFrom, changed, clock, grow, set, state, useMarksFor } from "./store.js";
+import { askFrom, changed, clock, firstStock, grow, seeSelected, set, state, useMarksFor } from "./store.js";
 import { symbols } from "./text.js";
 
 const EVENTS = "snapshot,ticker,alert,alert_updated,alert_deferred,digest,status";
@@ -48,9 +48,7 @@ async function readTickers() {
   const current = turn("tickers");
   const tickers = await get("/tickers");
   if (!current()) return;
-  if (!tickers.some((/** @type {any} */ t) => t.symbol === state.sel)) {
-    state.sel = tickers[0]?.symbol ?? "";
-  }
+  if (state.sel && !tickers.some((/** @type {any} */ t) => t.symbol === state.sel)) state.sel = "";
   set({ tickers });
 }
 
@@ -74,6 +72,18 @@ async function readAlerts() {
     else recent.delete(id);
   }
   set({ alerts, digest: digest.items });
+  seeSelected();
+}
+
+const newest = (/** @type {any} */ a, /** @type {any} */ b) =>
+  Date.parse(b.first_seen) - Date.parse(a.first_seen) || (a.id < b.id ? -1 : 1);
+
+/** News of all stocks together: for the line under each stock and the quiet lists. */
+async function readRecent() {
+  const current = turn("recent");
+  const stories = await get("/stories?limit=300");
+  if (!current()) return;
+  set({ recent: stories.items.sort(newest) });
 }
 
 /** @param {string} sym */
@@ -85,10 +95,7 @@ async function readStock(sym) {
     get(`/stories?limit=100&ticker=${encodeURIComponent(sym)}`),
   ]);
   if (!current()) return;
-  stories.items.sort(
-    (/** @type {any} */ a, /** @type {any} */ b) =>
-      Date.parse(b.first_seen) - Date.parse(a.first_seen) || (a.id < b.id ? -1 : 1),
-  );
+  stories.items.sort(newest);
   state.detail[sym] = detail;
   state.stories[sym] = stories.items;
   changed();
@@ -117,19 +124,29 @@ async function readPrices(sym) {
 const symbolsNow = () => state.tickers.map((t) => t.symbol);
 
 async function readSlow() {
-  const jobs = [readAlerts()];
-  if (state.host === "terminal") {
-    jobs.push(readStock(state.sel), ...symbolsNow().map((s) => readPrices(s)));
+  if (state.host === "pill") {
+    await all(readAlerts(), state.layer ? loadDay() : Promise.resolve());
+    return;
   }
-  await all(...jobs);
+  const alerts = all(readAlerts());
+  if (!state.sel) {
+    await alerts; // they decide which stock to open with
+    set({ sel: firstStock() });
+    seeSelected();
+  }
+  await all(readStock(state.sel), ...symbolsNow().map((s) => readPrices(s)));
+  await alerts;
 }
+
+/** What the small lines need. The pill asks only when it opens. @returns {Promise<any>} */
+export const loadDay = () => all(readRecent(), ...symbolsNow().map((s) => readPrices(s)));
 
 async function readEverything() {
   await all(readHealth(), readTickers()); // the clock first: the other questions need a time
   for (const s of symbolsNow()) reread.add(s);
   await readSlow();
   if (state.host === "terminal") {
-    await all(...symbolsNow().filter((s) => s !== state.sel).map(readStock));
+    await all(readRecent(), ...symbolsNow().filter((s) => s !== state.sel).map(readStock));
   }
 }
 
@@ -163,7 +180,11 @@ async function alertCame(a, /** @type {boolean} */ isNew) {
   if (isNew) grow(a);
   changed();
   const mine = state.host === "pill" ? symbols(a).slice(0, 1) : symbols(a);
-  await all(readAlerts(), ...mine.flatMap((s) => [readStock(s)]));
+  await all(
+    readAlerts(),
+    ...mine.map(readStock),
+    ...(state.host === "terminal" ? [readRecent()] : []),
+  );
 }
 
 function connect() {
@@ -237,6 +258,7 @@ export function start({ host, say }) {
   setTimeout(() => state.health || set({ slow: true }), 3000);
   repeat(30_000, () => all(checkAlive(), readHealth(), readTickers()));
   repeat(60_000, readSlow);
+  if (host === "terminal") repeat(300_000, () => all(readRecent()));
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && opened) void readEverything();
   });

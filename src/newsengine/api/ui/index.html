@@ -3,51 +3,52 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="dark">
+    <meta name="color-scheme" content="dark light">
     <title>NewsEngine</title>
     <link rel="icon" href="favicon.svg">
+    <link rel="preload" href="fonts/geist.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="fonts/geist-mono.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="stylesheet" href="app.css">
     <script type="module" src="main.js"></script>
   </head>
   <body>
     <div id="app">
       <header id="top">
-        <b class="brand">NEWSENGINE</b>
+        <b class="brand">NewsEngine</b>
         <div id="market"></div>
-        <div class="right">
-          <span id="conn"></span>
-          <button class="btn" data-act="digest">Digest</button>
-          <button class="btn" data-act="help" aria-label="Keys and sources">?</button>
-        </div>
+        <span id="conn"></span>
       </header>
       <div id="pill"></div>
-      <nav id="watch" aria-label="Watchlist">
-        <h2>Watchlist</h2>
+      <nav id="watch" class="panel" aria-label="Watchlist">
         <ol id="watchlist"></ol>
       </nav>
-      <main id="main">
+      <main id="main" class="panel">
         <p id="notice" class="notice" hidden></p>
-        <div id="hero"></div>
-        <section id="why" aria-label="Why it moved"></section>
+        <div id="head">
+          <div id="hero"></div>
+          <section id="why" aria-label="Why it moved"></section>
+        </div>
         <div id="chart">
           <div id="plot"></div>
           <div id="slider" role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" hidden></div>
-          <div id="cross" aria-hidden="true" hidden><i></i><span id="cross-text"></span></div>
+          <div id="cross" aria-hidden="true" hidden><i></i><span id="cross-text" class="num"></span></div>
           <div id="markers"></div>
         </div>
       </main>
-      <section id="news" aria-labelledby="news-title">
-        <h2 id="news-title">News</h2>
+      <section id="news" class="panel" aria-label="News and alerts">
+        <div id="tabs"></div>
         <ol id="news-list"></ol>
+        <ol id="alerts-list" data-scroll hidden></ol>
       </section>
       <footer id="keys">
         <span><kbd>1-5</kbd> stock</span>
         <span><kbd>N</kbd> news</span>
-        <span><kbd>J K</kbd> move</span>
+        <span><kbd>J</kbd><kbd>K</kbd> move</span>
         <span><kbd>O</kbd> open</span>
-        <span><kbd>D</kbd> digest</span>
-        <span><kbd>?</kbd> keys</span>
+        <span><kbd>D</kbd> alerts</span>
+        <span><kbd>P</kbd> pre-market</span>
         <span><kbd>Esc</kbd> back</span>
+        <button data-act="help"><kbd>?</kbd> keys and sources</button>
       </footer>
     </div>
     <dialog id="help" aria-label="Keys and sources"></dialog>

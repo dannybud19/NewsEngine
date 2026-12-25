@@ -18,6 +18,7 @@ export const state = {
   /** @type {Map<string, Alert>} */ alerts: new Map(),
   /** @type {any[]} */ digest: [],
   /** @type {Record<string, any[]>} */ stories: {},
+  /** @type {any[]} */ recent: [], // news of every stock in the last 24 hours, newest first
   /** @type {Record<string, any>} */ detail: {},
   /** @type {Record<string, {t: number, p: number, s: string}[]>} */ prices: {},
   sel: "",
@@ -27,6 +28,7 @@ export const state = {
   /** @type {Set<string>} */ expanded: new Set(), // digest rows opened in place
   allQuieter: false,
   table: false, // chart shown as a table
+  pre: false, // the chart starts with pre-market
   letterKeys: true,
 };
 
@@ -52,6 +54,32 @@ export function changed() {
 export function set(patch) {
   Object.assign(state, patch);
   changed();
+}
+
+const wide = globalThis.matchMedia?.("(min-width: 901px)");
+wide?.addEventListener("change", changed);
+/** In the terminal the list of alerts is a tab beside the news. At the notch, and on a phone,
+ * the pill opens for it. */
+export const inTab = () => state.host === "terminal" && wide.matches;
+
+// ------------------------------------------------------------------ is he looking?
+let touched = 0; // the last key or pointer, since the page opened
+
+/** The page is on screen, has the focus, and he used it in the last minute. An open window on
+ * an empty chair is not "read". */
+export const isHere = () =>
+  state.host === "terminal" &&
+  !document.hidden &&
+  document.hasFocus() &&
+  performance.now() - touched < MIN;
+
+/** Its reason stands on screen in front of him, so the mark has done its job. */
+export function seeSelected() {
+  if (state.sel && isHere()) markRead(unreadFor(state.sel));
+}
+export function touch() {
+  touched = performance.now();
+  seeSelected();
 }
 
 // ------------------------------------------------------------------ the engine's clock
@@ -175,6 +203,10 @@ export function grow(a) {
   grown.add(a.id);
   if (grown.size > 500) grown.delete(/** @type {string} */ (grown.values().next().value));
   if (state.layer === "digest") return false; // he is already looking at the list
+  if (symbols(a).includes(state.sel) && isHere()) {
+    markRead([a]); // it changes in place, right in front of him
+    return false;
+  }
   const open = state.popup;
   set({ popup: { id: a.id, more: open ? open.more + 1 : 0 } });
   return true;
@@ -206,6 +238,10 @@ function inWindow(a) {
 }
 /** @param {Alert} a @param {Alert} b */
 const newestFirst = (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at);
+
+const size = (/** @type {Alert} */ a) => (a.price_stale ? 0 : Math.abs(a.move_pct ?? 0));
+/** @param {Alert} a @param {Alert} b */
+const largestFirst = (a, b) => size(b) - size(a) || newestFirst(a, b);
 
 /** Every alert that was pushed today, read or not. */
 export const interrupts = () =>
@@ -253,10 +289,11 @@ export function unread() {
   // has delivered it at the start of work, and only counted until then.
   const named = (/** @type {Row} */ r) =>
     r.alert && isUnread(r.alert) && (!r.alert.deferred || Boolean(r.alert.delivered?.digest));
+  // The one that leads: pushed before held back, then the largest move.
   const marks = [
-    ...d.sent.map((r) => r.alert).filter(isUnread),
-    ...d.held.filter(named).map((r) => r.alert),
-  ].sort(newestFirst);
+    ...d.sent.map((r) => r.alert).filter(isUnread).sort(largestFirst),
+    ...d.held.filter(named).map((r) => r.alert).sort(largestFirst),
+  ];
   const waiting = [...d.held, ...d.quieter].filter((r) => isUnread(r.alert) && !marks.includes(r.alert));
   return { marks, waiting: waiting.length };
 }
@@ -288,8 +325,25 @@ export function ownMoveAt(sym, at) {
   return (p.p / ref - 1) * 100;
 }
 
+/** The day as the chart and the small lines show it: from the open, once there was one.
+ * @param {string} sym @param {boolean} [pre] with pre-market */
+export function dayLine(sym, pre = false) {
+  const line = state.prices[sym] ?? [];
+  const open = pre ? 0 : line.findIndex((p) => p.s === "regular");
+  return open > 0 ? line.slice(open) : line;
+}
+
+/** The stock to open with: the unread alert the pill leads with, else the biggest mover. */
+export function firstStock() {
+  const lead = unread().marks[0];
+  const known = (/** @type {string} */ s) => state.tickers.some((k) => k.symbol === s);
+  const named = lead && symbols(lead).find(known);
+  const by = (/** @type {any} */ k) => (k.stale ? -1 : Math.abs(k.move_day_pct ?? -1));
+  return named || [...state.tickers].sort((a, b) => by(b) - by(a))[0]?.symbol || "";
+}
+
 /** News for one stock, newest first: the order the numbers follow. @param {string} sym */
-export const newsFor = (sym) => state.stories[sym] ?? [];
+export const newsFor = (sym) => state.stories[sym] ?? state.recent.filter((s) => s.ticker === sym);
 /** @param {string | null | undefined} id @param {string[]} syms */
 export const storyById = (id, syms) =>
   id ? syms.flatMap(newsFor).find((s) => s.id === id) : undefined;
